@@ -1,0 +1,2 @@
+# SSE events use an empty line as a frame delimiter, including the final event.
+*.sse whitespace=-blank-at-eof

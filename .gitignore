@@ -1,0 +1,18 @@
+/target/
+/reference/
+/fixtures/
+
+# Local credentials and configuration
+.env
+.env.*
+!.env.example
+/.cargo/credentials
+/.cargo/credentials.toml
+*.pem
+*.key
+
+# Editor and operating system files
+.DS_Store
+.idea/
+.vscode/
+*.log
