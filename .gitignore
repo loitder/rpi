@@ -6,6 +6,7 @@
 .env
 .env.*
 !.env.example
+/agent.local.json
 /.cargo/credentials
 /.cargo/credentials.toml
 *.pem

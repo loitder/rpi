@@ -4,11 +4,14 @@ use rpi_ai::{ContentDelta, RequestControl, RequestOptions, StreamEvent};
 use std::io::Write;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (client, model) = common::configured_client()?;
+    let (client, model) = common::configured_client(Default::default())?;
     let mut stream = client.stream(
         &model,
         common::input(),
-        RequestOptions::default(),
+        RequestOptions {
+            max_tokens: model.max_output_tokens,
+            ..Default::default()
+        },
         RequestControl::default(),
     )?;
     while let Some(event) = stream.next().await {

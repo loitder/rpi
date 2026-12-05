@@ -18,3 +18,4 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - run: cargo run -p rpi-ai --example tool_calling --features test-util --locked
       - run: cargo run -p rpi-ai --example model_handoff --locked
+      - run: cargo run -p rpi-agent --example tool_loop --locked

@@ -1,5 +1,7 @@
 use rpi_ai::*;
-pub fn configured_client() -> Result<(Client, Model), Box<dyn std::error::Error>> {
+pub fn configured_client(
+    capabilities: ModelCapabilities,
+) -> Result<(Client, Model), Box<dyn std::error::Error>> {
     let api = match std::env::var("PROTOCOL").as_deref() {
         Ok("anthropic") => ApiKind::AnthropicMessages,
         Ok("openai") | Err(_) => ApiKind::OpenAiChat,
@@ -17,6 +19,7 @@ pub fn configured_client() -> Result<(Client, Model), Box<dyn std::error::Error>
         Err(_) => Auth::None,
     };
     let mut model = Model::new("example", std::env::var("MODEL")?, api);
+    model.capabilities = capabilities;
     model.max_output_tokens = Some(
         std::env::var("MAX_TOKENS")
             .unwrap_or_else(|_| "1024".into())

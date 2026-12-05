@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/rpi-ai"]
+members = ["crates/rpi-ai", "crates/rpi-agent"]
 resolver = "3"
 
 [workspace.package]
