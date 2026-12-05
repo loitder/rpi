@@ -65,7 +65,11 @@ MODEL=my-model BASE_URL=http://localhost:8000/v1 API_KEY=local \
 cargo run -p rpi-agent --example agent -- '查看 README.md，并介绍这个项目'
 ```
 
-这个[单文件示例](crates/rpi-agent/examples/agent.rs)提供目录浏览、文件读取、文本搜索和数值计算工具，同时展示流式事件订阅与 hook。
+这个 [Agent 示例](crates/rpi-agent/examples/agent.rs)提供目录浏览、文件读取、文本搜索和数值计算工具，默认将最终回答输出到 stdout。添加 `--verbose`（或 `-v`）可同时将 event / hook 调试日志输出到 stderr：
+
+```sh
+cargo run -p rpi-agent --example agent -- --verbose '查看 README.md，并介绍这个项目'
+```
 
 ## 开发与验证
 
@@ -75,6 +79,7 @@ cargo run -p rpi-agent --example agent -- '查看 README.md，并介绍这个项
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-features --locked
+cargo test -p rpi-agent --example agent --locked
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features --locked
 ```
 

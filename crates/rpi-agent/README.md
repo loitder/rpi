@@ -32,10 +32,15 @@ Agent 由调用方 await 驱动，不启动后台任务。无需持有 Agent 实
 # 离线工具循环，无需 API
 cargo run -p rpi-agent --example tool_loop
 
-# 真实 API：文件查看、搜索、计算、彩色事件日志和 hook
+# 真实 API：文件查看、搜索、计算，默认仅输出最终回答
 cargo run -p rpi-agent --example agent
 cargo run -p rpi-agent --example agent -- '查看 README.md，并介绍这个项目'
+
+# 同时显示 event / hook 调试日志
+cargo run -p rpi-agent --example agent -- --verbose '查看 README.md，并介绍这个项目'
 ```
+
+最终回答写入 stdout；`--verbose`（或 `-v`）开启的诊断日志写入 stderr。使用 `--help` 查看参数说明。如果最后一轮没有可见正文，示例会报告结束原因；遇到输出上限时可调大配置中的 `max_tokens`。
 
 真实 API 示例从仓库根目录的 `agent.local.json` 读取配置，该文件已被 Git 忽略：
 
@@ -51,4 +56,4 @@ cargo run -p rpi-agent --example agent -- '查看 README.md，并介绍这个项
 
 `api` 支持 `openai-chat` 和 `anthropic-messages`；无需认证时，`api_key` 设为 `null`。
 
-更多用法见 [单文件示例](examples/agent.rs)，详细语义见 [设计文档](../../docs/rpi-agent-design.md)。
+更多用法见 [Agent 示例](examples/agent.rs)，参数解析和控制台输出封装在 [cli.rs](examples/agent/cli.rs) 与 [console.rs](examples/agent/console.rs) 中，详细语义见 [设计文档](../../docs/rpi-agent-design.md)。

@@ -1,23 +1,27 @@
 //! 工具、事件订阅与 hook 的单次任务示例；API 配置来自本地 agent.local.json。
 use rpi_agent::{
-    Agent, AgentContext, AgentEvent, AgentHooks, AgentLoopConfig, AgentMessage, AgentState,
-    AgentTool, AgentToolResult, AgentTurnContext, BoxFuture, CancellationToken, EventSink,
-    HookError, MessageStart, SubscriberError, ToolCallContext, ToolCallDecision, ToolContext,
-    ToolError, TurnDecision, TurnOutcome,
+    Agent, AgentContext, AgentHooks, AgentLoopConfig, AgentMessage, AgentTool, AgentToolResult,
+    AgentTurnContext, BoxFuture, CancellationToken, HookError, ToolCallContext, ToolCallDecision,
+    ToolContext, ToolError, TurnDecision,
 };
 use rpi_ai::{
-    ApiKind, Auth, Client, ContentDelta, Message, Model, ProviderConfig, RequestOptions, Secret,
-    StreamEvent, Tool, ToolCall, UserContent, UserMessage,
+    ApiKind, Auth, Client, Message, Model, ProviderConfig, RequestOptions, Secret, Tool, ToolCall,
+    UserContent, UserMessage,
 };
 use serde::Deserialize;
 use serde_json::json;
 use std::{
     fs,
-    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio::io::AsyncReadExt;
+
+#[path = "agent/cli.rs"]
+mod cli;
+#[path = "agent/console.rs"]
+mod console;
+use console::Console;
 
 #[derive(Deserialize)]
 struct Config {
@@ -185,6 +189,7 @@ fn tools(root: &Path) -> Vec<Arc<dyn AgentTool>> {
 #[derive(Debug)]
 struct Hooks {
     root: PathBuf,
+    console: Console,
 }
 
 impl AgentHooks for Hooks {
@@ -198,20 +203,18 @@ impl AgentHooks for Hooks {
             if let Some(path) = context.call.arguments.get("path").and_then(|v| v.as_str())
                 && let Err(error) = resolve(&self.root, path).await
             {
-                eprintln!(
-                    "{} blocked {}: {error}",
-                    label("[hook:before_tool_call]", 31),
-                    context.call.name
+                self.console.hook(
+                    "before_tool_call",
+                    format_args!("blocked {}: {error}", context.call.name),
                 );
                 return Ok(ToolCallDecision::Block {
                     reason: error.to_string(),
                     terminate: false,
                 });
             }
-            eprintln!(
-                "{} allow {}",
-                label("[hook:before_tool_call]", 35),
-                context.call.name
+            self.console.hook(
+                "before_tool_call",
+                format_args!("allow {}", context.call.name),
             );
             Ok(ToolCallDecision::Allow)
         })
@@ -229,7 +232,8 @@ impl AgentHooks for Hooks {
                 .iter()
                 .filter(|message| matches!(message, AgentMessage::Model(Message::Assistant(_))))
                 .count();
-            eprintln!("{} settled turn {turns}/8", label("[hook:finish_turn]", 35));
+            self.console
+                .hook("finish_turn", format_args!("settled turn {turns}/8"));
             Ok(if turns >= 8 {
                 TurnDecision::End
             } else {
@@ -239,171 +243,13 @@ impl AgentHooks for Hooks {
     }
 }
 
-// 只给 event / hook 标签着色；重定向日志或设置 NO_COLOR 时保留纯文本。
-fn label(text: &str, color: u8) -> String {
-    if io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
-        format!("\x1b[1;{color}m{text}\x1b[0m")
-    } else {
-        text.into()
-    }
-}
-
-fn message_kind(message: &AgentMessage) -> &str {
-    match message {
-        AgentMessage::Model(Message::User(_)) => "user",
-        AgentMessage::Model(Message::Assistant(_)) => "assistant",
-        AgentMessage::Model(Message::ToolResult(_)) => "tool_result",
-        AgentMessage::Custom { .. } => "custom",
-        _ => "unknown",
-    }
-}
-
-struct Console;
-impl EventSink for Console {
-    // Core 更新状态后 await 订阅者，因此这里可直接读取对应的最新状态。
-    fn on_event<'a>(
-        &'a self,
-        event: &'a AgentEvent,
-        state: &'a AgentState,
-    ) -> BoxFuture<'a, Result<(), SubscriberError>> {
-        Box::pin(async move {
-            match event {
-                AgentEvent::AgentStart => eprintln!(
-                    "{} model={}",
-                    label("[event:agent:start]", 35),
-                    state.model().key.id
-                ),
-                AgentEvent::TurnStart => eprintln!("{}", label("[event:turn:start]", 34)),
-                AgentEvent::TurnEnd(outcome) => {
-                    let summary = match outcome {
-                        TurnOutcome::Completed {
-                            assistant,
-                            tool_results,
-                        } => format!(
-                            "reason={:?} tools={}",
-                            assistant.stop_reason,
-                            tool_results.len()
-                        ),
-                        TurnOutcome::Failed(error) => format!("failed: {error}"),
-                        TurnOutcome::Cancelled { partial } => {
-                            format!("cancelled: draft={}", partial.is_some())
-                        }
-                        _ => "unknown".into(),
-                    };
-                    let color = if matches!(outcome, TurnOutcome::Failed(_)) {
-                        31
-                    } else {
-                        34
-                    };
-                    eprintln!("{} {summary}", label("[event:turn:end]", color));
-                }
-                AgentEvent::MessageStart(start) => {
-                    let kind = match start {
-                        MessageStart::Assistant => "assistant",
-                        MessageStart::Complete(message) => message_kind(message),
-                        _ => "unknown",
-                    };
-                    eprintln!("{} {kind}", label("[event:message:start]", 36));
-                }
-                AgentEvent::MessageUpdate(StreamEvent::BlockDelta {
-                    delta: ContentDelta::Text(text),
-                    ..
-                }) => {
-                    print!("{text}");
-                    io::stdout()
-                        .flush()
-                        .map_err(|e| SubscriberError::new(e.to_string()))?;
-                }
-                AgentEvent::MessageUpdate(update) => {
-                    // 其余流事件只展示元信息，不重复打印已输出的文本或完整内容块。
-                    let summary = match update {
-                        StreamEvent::Start { origin } => format!("start model={}", origin.model),
-                        StreamEvent::BlockStart { index, kind } => {
-                            format!("block_start index={index} kind={kind:?}")
-                        }
-                        StreamEvent::BlockDelta { index, delta } => format!(
-                            "block_delta index={index} kind={}",
-                            match delta {
-                                ContentDelta::Thinking(_) => "thinking",
-                                ContentDelta::ToolCall { .. } => "tool_call",
-                                ContentDelta::Text(_) => "text",
-                            }
-                        ),
-                        StreamEvent::BlockEnd { index, block } => {
-                            if matches!(block, rpi_ai::AssistantContent::Text(_)) {
-                                println!();
-                            }
-                            format!("block_end index={index}")
-                        }
-                        StreamEvent::Usage(usage) => format!(
-                            "usage input={:?} output={:?}",
-                            usage.input_tokens, usage.output_tokens
-                        ),
-                        StreamEvent::Done { reason } => format!("done reason={reason:?}"),
-                    };
-                    eprintln!("{} {summary}", label("[event:message:update]", 90));
-                }
-                AgentEvent::MessageEnd(message) => {
-                    eprintln!(
-                        "{} {} history={}",
-                        label("[event:message:end]", 36),
-                        message_kind(message),
-                        state.context().messages().len()
-                    );
-                }
-                AgentEvent::MessageFailed(error) => {
-                    println!();
-                    eprintln!(
-                        "{} {error} draft={}",
-                        label("[event:message:failed]", 31),
-                        error.partial().is_some()
-                    );
-                }
-                AgentEvent::ToolExecutionStart(call) => eprintln!(
-                    "{} {} {}",
-                    label("[event:tool:start]", 34),
-                    call.name,
-                    serde_json::Value::Object(call.arguments.clone())
-                ),
-                AgentEvent::ToolExecutionUpdate { call, update } => {
-                    eprintln!(
-                        "{} {}: {update}",
-                        label("[event:tool:progress]", 33),
-                        call.name
-                    )
-                }
-                AgentEvent::ToolExecutionEnd { call, result } => {
-                    let label = if result.is_error {
-                        label("[event:tool:error]", 31)
-                    } else {
-                        label("[event:tool:done]", 32)
-                    };
-                    eprintln!("{label} {}: details={:?}", call.name, result.details);
-                }
-                AgentEvent::AgentEnd(result) => {
-                    let summary = match result {
-                        Ok(result) => format!(
-                            "outcome={:?} new_messages={}",
-                            result.outcome,
-                            result.new_messages.len()
-                        ),
-                        Err(error) => format!("failed: {error}"),
-                    };
-                    eprintln!(
-                        "{} {summary} history={}",
-                        label("[event:agent:end]", if result.is_err() { 31 } else { 35 }),
-                        state.context().messages().len()
-                    );
-                }
-                _ => eprintln!("{}", label("[event:unknown]", 90)),
-            }
-            Ok(())
-        })
-    }
-}
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(args) = cli::Args::parse(std::env::args().skip(1))? else {
+        println!("{}", cli::USAGE);
+        return Ok(());
+    };
+    let console = Console::new(args.verbose);
     // 端点、模型和凭证均从被 Git 忽略的本地配置读取。
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -437,24 +283,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let config = AgentLoopConfig::new(client, model)
         .with_options(options)
-        .with_hooks(Arc::new(Hooks { root }));
+        .with_hooks(Arc::new(Hooks { root, console }));
     let mut agent = Agent::new(config).with_context(context)?;
-    agent.subscribe(Arc::new(Console));
-    let prompt = std::env::args().nth(1).unwrap_or_else(|| {
-        "列出项目根目录，读取 Cargo.toml 和 README.md；在 crates/rpi-agent/README.md 中搜索 hook；计算 12、18、30 的平均值，最后简要介绍这个项目和计算结果。".into()
-    });
+    agent.subscribe(Arc::new(console));
     // await 驱动整个模型 → 工具 → 模型循环，直到完成或 hook 要求结束。
     let result = agent
         .prompt(
             vec![
                 Message::User(UserMessage {
-                    content: vec![UserContent::Text(prompt)],
+                    content: vec![UserContent::Text(args.prompt)],
                 })
                 .into(),
             ],
             CancellationToken::new(),
         )
         .await?;
-    eprintln!("[result] outcome: {:?}", result.outcome);
+    console.result(&result)?;
     Ok(())
 }
