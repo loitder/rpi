@@ -10,6 +10,7 @@ license.workspace = true
 rpi-ai = { path = "../rpi-ai" }
 serde.workspace = true
 serde_json.workspace = true
+schemars = "1"
 tokio.workspace = true
 thiserror.workspace = true
 futures.workspace = true

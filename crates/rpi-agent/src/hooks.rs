@@ -2,7 +2,7 @@ use crate::{
     AgentContext, AgentMessage, AgentToolResult, BoxFuture, CancellationToken, HookError,
     TurnOutcome,
 };
-use rpi_ai::{AssistantMessage, Message, Model, RequestOptions, ToolCall};
+use rpi_ai::{AssistantMessage, Message, Model, RequestOptions, StreamError, ToolCall};
 
 /// Snapshot passed to request preparation.
 #[derive(Debug, Clone)]
@@ -14,6 +14,16 @@ pub struct RequestContext {
     pub model: Model,
     /// Current request options.
     pub options: RequestOptions,
+}
+impl RequestContext {
+    /// Combines application context with the model and generation options.
+    pub fn new(context: AgentContext, model: Model, options: RequestOptions) -> Self {
+        Self {
+            context,
+            model,
+            options,
+        }
+    }
 }
 /// Explicit, persistent updates applied before a model request.
 #[derive(Debug, Clone, Default)]
@@ -82,12 +92,47 @@ pub struct AgentTurnContext {
     pub new_messages: Vec<AgentMessage>,
 }
 
+/// A failed, uncommitted model generation eligible for an application retry policy.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ModelRetryContext {
+    /// Generation failure and its diagnostic draft, never committed as an assistant.
+    pub error: StreamError,
+    /// Number of retries already performed for this model turn; initially zero.
+    pub retries: usize,
+}
+
+/// Policy for a failed model generation, independent of completed tool execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ModelRetryDecision {
+    /// No explicit policy; the core stops unless another composed hook requests retry.
+    #[default]
+    Default,
+    /// Retry generation from committed history without repeating previous tools.
+    Retry,
+    /// End the run with the original generation failure.
+    Stop,
+}
+
 /// Asynchronous policy extension points; implement only the hooks the application needs.
 ///
 /// Futures run on the caller's task and receive the run's cancellation token.
 /// Hook failures end the run after committed tool calls are settled. Hooks should
 /// observe cancellation themselves when awaiting external work.
 pub trait AgentHooks: Send + Sync + std::fmt::Debug {
+    /// Decides whether to retry an uncommitted model stream after failed-turn events.
+    ///
+    /// Request, subscriber, hook and tool errors never reach this hook. Policies
+    /// should bound attempts and honor cancellation while waiting for backoff.
+    fn retry_model(
+        &self,
+        _context: ModelRetryContext,
+        _cancellation: CancellationToken,
+    ) -> BoxFuture<'_, Result<ModelRetryDecision, HookError>> {
+        Box::pin(async { Ok(ModelRetryDecision::Default) })
+    }
+
     /// Builds a temporary application view without changing persistent history.
     fn transform_context(
         &self,

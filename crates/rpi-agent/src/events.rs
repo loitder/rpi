@@ -1,8 +1,8 @@
 use crate::{
-    AgentError, AgentMessage, AgentState, AgentToolResult, BoxFuture, LoopResult, SubscriberError,
+    AgentError, AgentMessage, AgentState, AgentToolResult, BoxFuture, RunResult, SubscriberError,
     TurnOutcome,
 };
-use rpi_ai::{StreamEvent, ToolCall};
+use rpi_ai::{StreamError, StreamEvent, ToolCall};
 
 /// A new complete history entry or an assistant awaiting SDK streaming events.
 #[derive(Debug, Clone)]
@@ -19,8 +19,8 @@ pub enum MessageStart {
 pub enum AgentEvent {
     /// A run has entered the running state.
     AgentStart,
-    /// A run has exited the running state, with all completed tool results committed.
-    AgentEnd(Result<LoopResult, AgentError>),
+    /// A run has exited; an execution commit failure may leave history unpaired.
+    AgentEnd(Result<RunResult, AgentError>),
     /// A new turn is about to append its inputs and prepare a request.
     TurnStart,
     /// A turn has settled, after its finish-turn hook.
@@ -33,6 +33,13 @@ pub enum AgentEvent {
     MessageEnd(AgentMessage),
     /// Generation failed or was cancelled; a draft may be present on the error.
     MessageFailed(AgentError),
+    /// A failed model draft was discarded and another generation will be attempted.
+    ModelRetry {
+        /// One-based retry number within the current model turn.
+        retry: usize,
+        /// Original stream failure, including its uncommitted draft.
+        error: StreamError,
+    },
     /// A tool invocation has entered preparation/execution.
     ToolExecutionStart(ToolCall),
     /// Application progress, never inserted into model history.
@@ -53,8 +60,9 @@ pub enum AgentEvent {
 /// An asynchronous observer, awaited sequentially with a read-only state reference.
 ///
 /// Returning an error stops event delivery and fails the run. Committed tool
-/// calls still receive history results; observers should use [`crate::AgentHandle`]
-/// to enqueue input instead of mutating the state.
+/// calls still receive history results unless the execution owner fails;
+/// observers should use [`crate::AgentHandle`] to enqueue input instead of
+/// mutating the state. Reliable ownership belongs to [`crate::ExecutionSink`].
 pub trait EventSink: Send + Sync {
     /// Observes the event after its corresponding state transition.
     fn on_event<'a>(

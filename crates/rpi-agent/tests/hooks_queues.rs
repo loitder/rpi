@@ -2,9 +2,9 @@
 mod common;
 use common::*;
 use rpi_agent::{
-    Agent, AgentContext, AgentErrorKind, AgentEvent, AgentHandle, AgentHooks, AgentMessage,
+    Agent, AgentErrorKind, AgentEvent, AgentHandle, AgentHooks, AgentMessage, AgentOptions,
     AgentState, AgentToolResult, AgentTurnContext, BoxFuture, CancellationToken, EventSink,
-    HookError, LoopOutcome, NextTurnUpdate, QueueMode, RequestContext, RequestUpdate,
+    HookError, NextTurnUpdate, QueueMode, RequestContext, RequestUpdate, RunOutcome,
     SubscriberError, ToolCallContext, ToolCallDecision, TurnDecision, TurnOutcome,
 };
 use rpi_ai::{Message, RequestOptions, StopReason};
@@ -108,12 +108,12 @@ impl AgentHooks for Pipeline {
 }
 #[tokio::test]
 async fn hooks_run_in_order_and_temporary_conversion_does_not_rewrite_history() {
-    let (config, adapter) = setup(vec![
+    let (options, adapter) = setup(vec![
         calls(&[("1", "echo", json!({"text":"a"}))], StopReason::ToolUse),
         text("done"),
     ]);
     let log = Arc::new(Mutex::new(Vec::new()));
-    let tool = Arc::new(tool("echo", {
+    let tool = rpi_agent::RegisteredTool::from(tool("echo", {
         let log = log.clone();
         move |_, _| {
             let log = log.clone();
@@ -123,15 +123,19 @@ async fn hooks_run_in_order_and_temporary_conversion_does_not_rewrite_history() 
             })
         }
     }));
-    let mut agent = Agent::new(config.with_hooks(Arc::new(Pipeline { log: log.clone() })))
-        .with_context(AgentContext::new().with_tools(vec![tool]).unwrap())
-        .unwrap();
+    let mut agent = Agent::new(AgentOptions {
+        hooks: Arc::new(Pipeline { log: log.clone() }),
+        tools: vec![tool],
+        ..options
+    })
+    .unwrap();
     let custom = AgentMessage::Custom {
         kind: "custom".into(),
         data: json!({}),
     };
     let result = agent
-        .prompt(vec![custom.clone()], CancellationToken::new())
+        .prompt(vec![custom.clone()])
+        .cancellation(CancellationToken::new())
         .await
         .unwrap();
     assert_eq!(
@@ -197,18 +201,22 @@ impl AgentHooks for Block {
 }
 #[tokio::test]
 async fn blocked_tools_skip_execution_and_after_hook_and_can_end_automatic_turns() {
-    let (config, adapter) = setup(vec![calls(
+    let (options, adapter) = setup(vec![calls(
         &[("1", "echo", json!({"text":"a"}))],
         StopReason::ToolUse,
     )]);
     let hooks = Arc::new(Block {
         after: AtomicUsize::new(0),
     });
-    let mut agent = Agent::new(config.with_hooks(hooks.clone()))
-        .with_context(AgentContext::new().with_tools(vec![echo()]).unwrap())
-        .unwrap();
+    let mut agent = Agent::new(AgentOptions {
+        hooks: hooks.clone(),
+        tools: vec![echo()],
+        ..options
+    })
+    .unwrap();
     let result = agent
-        .prompt(vec![user("go")], CancellationToken::new())
+        .prompt(vec![user("go")])
+        .cancellation(CancellationToken::new())
         .await
         .unwrap();
     assert_eq!(adapter.calls(), 1);
@@ -219,7 +227,7 @@ async fn blocked_tools_skip_execution_and_after_hook_and_can_end_automatic_turns
 #[tokio::test]
 async fn termination_requires_every_result_to_agree() {
     for terminate_second in [true, false] {
-        let (config, adapter) = setup(vec![
+        let (options, adapter) = setup(vec![
             calls(
                 &[
                     ("1", "echo", json!({"text":"a"})),
@@ -229,7 +237,7 @@ async fn termination_requires_every_result_to_agree() {
             ),
             text("done"),
         ]);
-        let tool = Arc::new(tool("echo", move |call, _| {
+        let tool = rpi_agent::RegisteredTool::from(tool("echo", move |call, _| {
             Box::pin(async move {
                 Ok(AgentToolResult {
                     terminate: call.id == "1" || terminate_second,
@@ -237,11 +245,14 @@ async fn termination_requires_every_result_to_agree() {
                 })
             })
         }));
-        let mut agent = Agent::new(config)
-            .with_context(AgentContext::new().with_tools(vec![tool]).unwrap())
-            .unwrap();
+        let mut agent = Agent::new(AgentOptions {
+            tools: vec![tool],
+            ..options
+        })
+        .unwrap();
         agent
-            .prompt(vec![user("go")], CancellationToken::new())
+            .prompt(vec![user("go")])
+            .cancellation(CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(adapter.calls(), if terminate_second { 1 } else { 2 });
@@ -276,24 +287,29 @@ impl EventSink for EnqueueOnAssistant {
 #[tokio::test]
 async fn steering_precedes_tool_continuation_and_follow_up_with_independent_fifo_modes() {
     for mode in [QueueMode::OneAtATime, QueueMode::All] {
-        let (config, adapter) = setup(vec![
+        let (options, adapter) = setup(vec![
             calls(&[("1", "echo", json!({"text":"a"}))], StopReason::ToolUse),
             text("two"),
             text("three"),
             text("four"),
             text("five"),
         ]);
-        let mut agent = Agent::new(config)
-            .with_context(AgentContext::new().with_tools(vec![echo()]).unwrap())
-            .unwrap();
+        let mut agent = Agent::new(AgentOptions {
+            tools: vec![echo()],
+            ..options
+        })
+        .unwrap();
         let handle = agent.handle();
         handle.set_modes(mode, mode);
-        agent.subscribe(Arc::new(EnqueueOnAssistant {
+        let mut events = Observers::default();
+        events.0.push(Arc::new(EnqueueOnAssistant {
             handle,
             fired: AtomicUsize::new(0),
         }));
         agent
-            .prompt(vec![user("go")], CancellationToken::new())
+            .prompt(vec![user("go")])
+            .cancellation(CancellationToken::new())
+            .events(&events)
             .await
             .unwrap();
         let requests = adapter.requests();
@@ -349,24 +365,22 @@ impl AgentHooks for Decisions {
 }
 #[tokio::test]
 async fn finish_end_does_not_consume_queues() {
-    let (config, adapter) = setup(vec![text("done")]);
-    let handle = AgentHandle::default();
+    let (options, adapter) = setup(vec![text("done")]);
+    let mut agent = Agent::new(options).unwrap();
+    let handle = agent.handle();
     let hooks = Arc::new(Decisions {
         handle: handle.clone(),
         count: AtomicUsize::new(0),
         decision: TurnDecision::End,
     });
-    let result = rpi_agent::agent_loop(
-        vec![user("go")],
-        AgentContext::new(),
-        config.with_hooks(hooks),
-        &handle,
-        CancellationToken::new(),
-        &(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(result.outcome, LoopOutcome::EndedByHook);
+    let result = agent
+        .prompt(vec![user("go")])
+        .hooks(hooks)
+        .cancellation(CancellationToken::new())
+        .events(&())
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, RunOutcome::EndedByHook);
     assert_eq!(adapter.calls(), 1);
     assert_eq!(handle.pending().steering_len(), 1);
     assert_eq!(handle.pending().follow_up_len(), 1);
@@ -396,12 +410,16 @@ async fn explicit_continue_guarantees_one_request_and_shares_tool_scheduling() {
         } else {
             text("first")
         };
-        let (config, adapter) = setup(vec![first, text("second")]);
-        let mut agent = Agent::new(config.with_hooks(Arc::new(ContinueOnce(AtomicUsize::new(0)))))
-            .with_context(AgentContext::new().with_tools(vec![echo()]).unwrap())
-            .unwrap();
+        let (options, adapter) = setup(vec![first, text("second")]);
+        let mut agent = Agent::new(AgentOptions {
+            hooks: Arc::new(ContinueOnce(AtomicUsize::new(0))),
+            tools: vec![echo()],
+            ..options
+        })
+        .unwrap();
         agent
-            .prompt(vec![user("go")], CancellationToken::new())
+            .prompt(vec![user("go")])
+            .cancellation(CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(adapter.calls(), 2);
@@ -429,23 +447,25 @@ impl AgentHooks for LateSteering {
 }
 #[tokio::test]
 async fn steering_arriving_during_next_turn_preparation_is_taken_before_request() {
-    let (config, adapter) = setup(vec![
+    let (options, adapter) = setup(vec![
         calls(&[("1", "echo", json!({"text":"a"}))], StopReason::ToolUse),
         text("done"),
     ]);
-    let handle = AgentHandle::default();
-    rpi_agent::agent_loop(
-        vec![user("go")],
-        AgentContext::new().with_tools(vec![echo()]).unwrap(),
-        config.with_hooks(Arc::new(LateSteering {
-            handle: handle.clone(),
-        })),
-        &handle,
-        CancellationToken::new(),
-        &(),
-    )
-    .await
+    let mut agent = Agent::new(AgentOptions {
+        tools: vec![echo()],
+        ..options
+    })
     .unwrap();
+    let handle = agent.handle();
+    agent
+        .prompt(vec![user("go")])
+        .hooks(Arc::new(LateSteering {
+            handle: handle.clone(),
+        }))
+        .cancellation(CancellationToken::new())
+        .events(&())
+        .await
+        .unwrap();
     assert_eq!(adapter.calls(), 2);
     assert_eq!(
         user_texts(&adapter.requests()[1].context.messages),
@@ -495,7 +515,7 @@ impl AgentHooks for FailToolHook {
 #[tokio::test]
 async fn tool_hook_failures_still_settle_all_calls_before_finish_turn() {
     for after in [true, false] {
-        let (config, _) = setup(vec![calls(
+        let (options, _) = setup(vec![calls(
             &[
                 ("1", "echo", json!({"text":"a"})),
                 ("2", "echo", json!({"text":"b"})),
@@ -506,13 +526,19 @@ async fn tool_hook_failures_still_settle_all_calls_before_finish_turn() {
             after,
             finishes: AtomicUsize::new(0),
         });
-        let mut agent = Agent::new(config.with_hooks(hooks.clone()))
-            .with_context(AgentContext::new().with_tools(vec![echo()]).unwrap())
-            .unwrap();
+        let mut agent = Agent::new(AgentOptions {
+            hooks: hooks.clone(),
+            tools: vec![echo()],
+            ..options
+        })
+        .unwrap();
         let recorder = Arc::new(Recorder::default());
-        agent.subscribe(recorder.clone());
+        let mut events = Observers::default();
+        events.0.push(recorder.clone());
         let error = agent
-            .prompt(vec![user("go")], CancellationToken::new())
+            .prompt(vec![user("go")])
+            .cancellation(CancellationToken::new())
+            .events(&events)
             .await
             .unwrap_err();
         assert!(matches!(error.kind(), AgentErrorKind::Hook(_)));
@@ -531,7 +557,7 @@ async fn tool_hook_failures_still_settle_all_calls_before_finish_turn() {
 
 #[tokio::test]
 async fn cancellation_awaits_all_active_parallel_tools() {
-    let (config, _) = setup(vec![calls(
+    let (options, _) = setup(vec![calls(
         &[
             ("1", "echo", json!({"text":"a"})),
             ("2", "echo", json!({"text":"b"})),
@@ -540,7 +566,7 @@ async fn cancellation_awaits_all_active_parallel_tools() {
     )]);
     let barrier = Arc::new(tokio::sync::Barrier::new(3));
     let finished = Arc::new(AtomicUsize::new(0));
-    let tool = Arc::new(tool("echo", {
+    let tool = rpi_agent::RegisteredTool::from(tool("echo", {
         let barrier = barrier.clone();
         let finished = finished.clone();
         move |_, cx| {
@@ -555,16 +581,21 @@ async fn cancellation_awaits_all_active_parallel_tools() {
             })
         }
     }));
-    let mut agent = Agent::new(config)
-        .with_context(AgentContext::new().with_tools(vec![tool]).unwrap())
-        .unwrap();
+    let mut agent = Agent::new(AgentOptions {
+        tools: vec![tool],
+        ..options
+    })
+    .unwrap();
     let token = CancellationToken::new();
-    let (result, ()) = tokio::join!(agent.prompt(vec![user("go")], token.clone()), async {
-        barrier.wait().await;
-        token.cancel();
-    });
+    let (result, ()) = tokio::join!(
+        agent.prompt(vec![user("go")]).cancellation(token.clone()),
+        async {
+            barrier.wait().await;
+            token.cancel();
+        }
+    );
     let result = result.unwrap();
-    assert_eq!(result.outcome, LoopOutcome::Cancelled);
+    assert_eq!(result.outcome, RunOutcome::Cancelled);
     assert_eq!(finished.load(Ordering::SeqCst), 2);
     assert_eq!(tool_results(&result.new_messages).len(), 2);
 }
@@ -572,7 +603,11 @@ async fn cancellation_awaits_all_active_parallel_tools() {
 #[test]
 fn public_run_futures_are_send() {
     fn assert_send<T: Send>(_: T) {}
-    let (config, _) = setup(vec![]);
-    let mut agent = Agent::new(config);
-    assert_send(agent.prompt(vec![user("go")], CancellationToken::new()));
+    let (options, _) = setup(vec![]);
+    let mut agent = Agent::new(options).unwrap();
+    assert_send(
+        agent
+            .prompt(vec![user("go")])
+            .cancellation(CancellationToken::new()),
+    );
 }

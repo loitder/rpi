@@ -1,8 +1,7 @@
-use crate::{AgentError, AgentHooks, AgentTool, NoHooks, ToolExecutionMode, ToolRegistrationError};
+use crate::{AgentError, RegisteredTool, ToolRegistrationError};
 use rpi_ai::message::PartialAssistantMessage;
-use rpi_ai::{AssistantMessage, Client, Message, Model, RequestOptions};
+use rpi_ai::{AssistantMessage, Message};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 
 /// An application history entry, independently convertible to model input.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,7 +28,7 @@ impl From<Message> for AgentMessage {
 pub struct AgentContext {
     pub(crate) system_prompt: Option<String>,
     pub(crate) messages: Vec<AgentMessage>,
-    pub(crate) tools: Vec<Arc<dyn AgentTool>>,
+    pub(crate) tools: Vec<RegisteredTool>,
 }
 impl AgentContext {
     /// Creates an empty context.
@@ -50,12 +49,33 @@ impl AgentContext {
     ///
     /// # Errors
     /// Rejects duplicate or invalid names and invalid JSON schemas.
-    pub fn with_tools(
-        mut self,
-        tools: Vec<Arc<dyn AgentTool>>,
-    ) -> Result<Self, ToolRegistrationError> {
+    pub fn with_tools(mut self, tools: Vec<RegisteredTool>) -> Result<Self, ToolRegistrationError> {
         crate::tool::validate_tools(&tools)?;
         self.tools = tools;
+        Ok(self)
+    }
+    /// Appends a typed tool, generating its schema and validating the full set.
+    ///
+    /// # Errors
+    /// Rejects invalid schemas or invalid/duplicate tool names.
+    pub fn with_tool<T: crate::Tool + 'static>(
+        mut self,
+        tool: T,
+    ) -> Result<Self, ToolRegistrationError> {
+        self.tools.push(RegisteredTool::new(tool));
+        crate::tool::validate_tools(&self.tools)?;
+        Ok(self)
+    }
+    /// Appends a runtime-defined tool and validates the full set.
+    ///
+    /// # Errors
+    /// Rejects invalid schemas or invalid/duplicate tool names.
+    pub fn with_dynamic_tool(
+        mut self,
+        tool: crate::DynamicTool,
+    ) -> Result<Self, ToolRegistrationError> {
+        self.tools.push(tool.into());
+        crate::tool::validate_tools(&self.tools)?;
         Ok(self)
     }
     /// Current system instruction.
@@ -67,60 +87,15 @@ impl AgentContext {
         &self.messages
     }
     /// Executable tools, in registration order.
-    pub fn tools(&self) -> &[Arc<dyn AgentTool>] {
+    pub fn tools(&self) -> &[RegisteredTool] {
         &self.tools
-    }
-}
-
-/// Immutable per-run configuration; hooks can explicitly replace request settings.
-#[derive(Debug, Clone)]
-pub struct AgentLoopConfig {
-    pub(crate) client: Client,
-    pub(crate) model: Model,
-    pub(crate) options: RequestOptions,
-    pub(crate) tool_execution: ToolExecutionMode,
-    pub(crate) hooks: Arc<dyn AgentHooks>,
-}
-impl AgentLoopConfig {
-    /// Uses default request options, parallel tools and no policy hooks.
-    pub fn new(client: Client, model: Model) -> Self {
-        Self {
-            client,
-            model,
-            options: RequestOptions::default(),
-            tool_execution: ToolExecutionMode::Parallel,
-            hooks: Arc::new(NoHooks),
-        }
-    }
-    /// Sets model request options.
-    pub fn with_options(mut self, options: RequestOptions) -> Self {
-        self.options = options;
-        self
-    }
-    /// Sets the batch execution default.
-    pub fn with_tool_execution(mut self, mode: ToolExecutionMode) -> Self {
-        self.tool_execution = mode;
-        self
-    }
-    /// Installs asynchronous application policy.
-    pub fn with_hooks(mut self, hooks: Arc<dyn AgentHooks>) -> Self {
-        self.hooks = hooks;
-        self
-    }
-    /// Model used at the start of this run.
-    pub fn model(&self) -> &Model {
-        &self.model
-    }
-    /// Initial generation options.
-    pub fn options(&self) -> &RequestOptions {
-        &self.options
     }
 }
 
 /// Why a successfully settled run stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum LoopOutcome {
+pub enum RunOutcome {
     /// No further model work or queued input remained.
     Completed,
     /// Cancellation was observed and committed tool calls were settled.
@@ -131,11 +106,11 @@ pub enum LoopOutcome {
 /// Messages committed during one run and its final scheduling outcome.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
-pub struct LoopResult {
+pub struct RunResult {
     /// Entries committed during this run, excluding existing history.
     pub new_messages: Vec<AgentMessage>,
     /// Final scheduling outcome.
-    pub outcome: LoopOutcome,
+    pub outcome: RunOutcome,
 }
 /// A settled model turn or a failure before its assistant could be committed.
 #[derive(Debug, Clone)]

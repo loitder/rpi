@@ -1,4 +1,4 @@
-use crate::{AgentMessage, BoxFuture};
+use crate::AgentMessage;
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
@@ -62,25 +62,6 @@ impl PendingMessages {
         }
     }
 }
-/// Nonblocking asynchronous input source for the low-level loop.
-///
-/// Each method returns the currently available batch or an empty vector. Sources
-/// should not wait for future input; a run ends once no work remains.
-pub trait QueueSource: Send + Sync {
-    /// Takes the currently available steering batch.
-    fn take_steering(&self) -> BoxFuture<'_, Vec<AgentMessage>>;
-    /// Takes the currently available follow-up batch.
-    fn take_follow_up(&self) -> BoxFuture<'_, Vec<AgentMessage>>;
-}
-/// An empty source for standalone loops without interactive input.
-impl QueueSource for () {
-    fn take_steering(&self) -> BoxFuture<'_, Vec<AgentMessage>> {
-        Box::pin(async { Vec::new() })
-    }
-    fn take_follow_up(&self) -> BoxFuture<'_, Vec<AgentMessage>> {
-        Box::pin(async { Vec::new() })
-    }
-}
 /// Cloneable input handle, usable while the agent's run future is borrowed.
 #[derive(Debug, Clone, Default)]
 pub struct AgentHandle(Arc<Mutex<PendingMessages>>);
@@ -114,20 +95,15 @@ impl AgentHandle {
     pub fn clear(&self) {
         self.0.lock().expect("agent queues poisoned").clear();
     }
-}
-impl QueueSource for AgentHandle {
-    fn take_steering(&self) -> BoxFuture<'_, Vec<AgentMessage>> {
-        Box::pin(async {
-            let mut p = self.0.lock().expect("agent queues poisoned");
-            let mode = p.steering_mode;
-            PendingMessages::take(&mut p.steering, mode)
-        })
+
+    pub(crate) fn take_steering(&self) -> Vec<AgentMessage> {
+        let mut pending = self.0.lock().expect("agent queues poisoned");
+        let mode = pending.steering_mode;
+        PendingMessages::take(&mut pending.steering, mode)
     }
-    fn take_follow_up(&self) -> BoxFuture<'_, Vec<AgentMessage>> {
-        Box::pin(async {
-            let mut p = self.0.lock().expect("agent queues poisoned");
-            let mode = p.follow_up_mode;
-            PendingMessages::take(&mut p.follow_up, mode)
-        })
+    pub(crate) fn take_follow_up(&self) -> Vec<AgentMessage> {
+        let mut pending = self.0.lock().expect("agent queues poisoned");
+        let mode = pending.follow_up_mode;
+        PendingMessages::take(&mut pending.follow_up, mode)
     }
 }

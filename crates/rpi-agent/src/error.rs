@@ -42,6 +42,9 @@ pub enum AgentErrorKind {
     /// An event subscriber failed.
     #[error(transparent)]
     Subscriber(#[from] SubscriberError),
+    /// The execution owner rejected a fact; continuing requires state recovery.
+    #[error(transparent)]
+    Commit(#[from] ExecutionCommitError),
 }
 /// Failed run retaining its original cause, committed messages and optional SDK draft.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -73,6 +76,14 @@ impl AgentError {
     pub fn new_messages(&self) -> &[AgentMessage] {
         &self.new_messages
     }
+    /// Transforms retained application messages while preserving the failure,
+    /// source chain and model draft. Hosts can remove internal input envelopes
+    /// before exposing an execution error to their callers.
+    #[must_use]
+    pub fn map_messages(mut self, transform: impl FnMut(AgentMessage) -> AgentMessage) -> Self {
+        self.new_messages = self.new_messages.into_iter().map(transform).collect();
+        self
+    }
     /// Incomplete SDK response, never inserted into history or executed.
     pub fn partial(&self) -> Option<&PartialAssistantMessage> {
         self.partial.as_deref()
@@ -84,12 +95,22 @@ pub(crate) fn invalid(message: &str) -> AgentError {
 }
 
 /// Execution failure, converted into a model-visible error result by the core.
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("{message}")]
+#[derive(Debug, Clone)]
 pub struct ToolError {
     message: String,
-    #[source]
     source: Option<Arc<dyn Error + Send + Sync>>,
+}
+impl std::fmt::Display for ToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl Error for ToolError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        // Expose the concrete cause, not its shared-ownership wrapper, so typed
+        // deserialization failures remain downcastable at the dispatch boundary.
+        self.source.as_deref().map(|source| source as &dyn Error)
+    }
 }
 impl ToolError {
     /// Creates a tool failure with model-visible diagnostic text.
@@ -137,6 +158,31 @@ pub struct SubscriberError {
     #[source]
     source: Option<Arc<dyn Error + Send + Sync>>,
 }
+
+/// Execution barrier failure preserving the owner's concrete cause.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("execution commit failed: {message}")]
+pub struct ExecutionCommitError {
+    message: String,
+    #[source]
+    source: Option<Arc<dyn Error + Send + Sync>>,
+}
+
+impl ExecutionCommitError {
+    /// Creates an execution barrier failure with a diagnostic.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    /// Attaches the concrete execution owner's error.
+    pub fn with_source(mut self, source: impl Error + Send + Sync + 'static) -> Self {
+        self.source = Some(Arc::new(source));
+        self
+    }
+}
 impl SubscriberError {
     /// Creates a subscriber failure with a diagnostic.
     pub fn new(message: impl Into<String>) -> Self {
@@ -150,4 +196,9 @@ impl SubscriberError {
         self.source = Some(Arc::new(source));
         self
     }
+}
+
+// Centralize construction so typed decoding keeps the concrete serde error source.
+pub(crate) fn tool_failure(context: &str, error: impl Error + Send + Sync + 'static) -> ToolError {
+    ToolError::new(format!("{context}: {error}")).with_source(error)
 }

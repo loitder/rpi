@@ -1,0 +1,794 @@
+//! Exercise the actual executable, local config, protocol and signal handling.
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    process::{Command, Stdio},
+    thread,
+};
+
+fn binary() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_rpi"))
+}
+
+fn config(root: &std::path::Path, url: &str) {
+    std::fs::write(
+        root.join("agent.local.json"),
+        json!({
+            "api":"openai-chat", "base_url":url,"model":"fixture","api_key":null,"max_tokens":128,
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn serve(listener: TcpListener, responses: Vec<Value>) -> thread::JoinHandle<Vec<Value>> {
+    thread::spawn(move || {
+        let mut requests = Vec::new();
+        for response in responses {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            loop {
+                let mut chunk = [0; 4096];
+                let n = socket.read(&mut chunk).unwrap();
+                assert_ne!(n, 0, "client closed before sending request");
+                bytes.extend_from_slice(&chunk[..n]);
+                if let Some(end) = bytes.windows(4).position(|s| s == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
+                    let size: usize = headers
+                        .lines()
+                        .find_map(|s| s.strip_prefix("content-length: "))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    if bytes.len() >= end + 4 + size {
+                        requests
+                            .push(serde_json::from_slice(&bytes[end + 4..end + 4 + size]).unwrap());
+                        break;
+                    }
+                }
+            }
+            let body = format!("data: {response}\n\ndata: [DONE]\n\n");
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+        requests
+    })
+}
+
+#[test]
+fn help_version_and_bad_arguments_work_without_configuration() {
+    let root = tempfile::tempdir().unwrap();
+    for flag in ["--help", "--version"] {
+        let output = binary()
+            .arg(flag)
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+    }
+    for args in [
+        vec!["-p"],
+        vec!["-p", " "],
+        vec!["-p", "task", "--max-requests", "0"],
+        vec!["-p", "task", "--api", "unknown"],
+        vec!["-p", "one", "-p", "two"],
+        vec!["--tui", "--json"],
+        vec!["--tui", "-p", "task"],
+        vec!["--tools", "read,unknown"],
+        vec!["--tools", "read,read"],
+    ] {
+        let output = binary()
+            .args(&args)
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "args: {args:?}");
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn tui_rejects_nonterminal_input_without_creating_a_session() {
+    let root = tempfile::tempdir().unwrap();
+    let output = binary()
+        .arg("--tui")
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires a terminal"));
+    assert!(!root.path().join(".rpi").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn tui_pty_restores_terminal_mode_after_commands_and_exit() {
+    let root = tempfile::tempdir().unwrap();
+    config(root.path(), "http://127.0.0.1:1/v1");
+    let script = r#"
+import errno, fcntl, os, pty, select, struct, subprocess, sys, termios, time
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 100, 0, 0))
+before = termios.tcgetattr(slave)
+child = subprocess.Popen([sys.argv[1], '--cwd', sys.argv[2], '--tui'], stdin=slave, stdout=slave, stderr=slave)
+output = bytearray()
+deadline = time.monotonic() + 10
+sent = False
+while time.monotonic() < deadline:
+    ready, _, _ = select.select([master], [], [], 0.05)
+    if ready:
+        try:
+            output.extend(os.read(master, 65536))
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+    if b'\x1b[?1049h' in output and not sent:
+        os.write(master, b'/help\r/new\r/status\r/exit\r')
+        sent = True
+    if child.poll() is not None:
+        break
+else:
+    child.kill()
+    raise AssertionError('TUI did not exit before the deadline: ' + repr(output[-1000:]))
+assert child.wait() == 0, repr(output)
+while select.select([master], [], [], 0)[0]:
+    try:
+        output.extend(os.read(master, 65536))
+    except OSError:
+        break
+assert termios.tcgetattr(slave) == before, 'TUI did not restore the terminal mode'
+assert b'\x1b[?1049h' in output, 'alternate screen was not opened'
+assert b'\x1b[?1049l' in output, 'alternate screen was not closed'
+assert b'Sessions (Tab)' in output, 'session sidebar missing'
+assert b'/help' in output, 'command help missing'
+os.close(master)
+os.close(slave)
+"#;
+    let output = Command::new("python3")
+        .args([
+            "-c",
+            script,
+            env!("CARGO_BIN_EXE_rpi"),
+            root.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn tui_ctrl_c_cancels_a_running_tool_and_settles_before_exit() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    config(
+        root.path(),
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+    );
+    let arguments =
+        json!({"command":"(sleep 1; printf leaked > leaked) & printf ready > ready; wait"})
+            .to_string();
+    let server = serve(
+        listener,
+        vec![
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"bash-pty","type":"function","function":{"name":"bash","arguments":arguments}}]},"finish_reason":"tool_calls"}]}),
+        ],
+    );
+    let script = r#"
+import errno, fcntl, os, pty, select, struct, subprocess, sys, termios, time
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 100, 0, 0))
+before = termios.tcgetattr(slave)
+child = subprocess.Popen([sys.argv[1], '--cwd', sys.argv[2], '--tui'], stdin=slave, stdout=slave, stderr=slave)
+output = bytearray()
+deadline = time.monotonic() + 10
+phase = 0
+while time.monotonic() < deadline:
+    if select.select([master], [], [], 0.02)[0]:
+        try:
+            output.extend(os.read(master, 65536))
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+    if phase == 0 and b'\x1b[?1049h' in output:
+        os.write(master, b'wait for cancellation\r')
+        phase = 1
+    elif phase == 1 and os.path.exists(os.path.join(sys.argv[2], 'ready')):
+        os.write(master, b'\x03')
+        phase = 2
+    elif phase == 2 and b'Cancelled' in output:
+        os.write(master, b'\x04')
+        phase = 3
+    if child.poll() is not None:
+        break
+else:
+    child.kill()
+    raise AssertionError('TUI did not cancel and settle before deadline: ' + repr(output[-1500:]))
+assert child.wait() == 0, repr(output[-1500:])
+assert phase == 3, 'TUI exited before displaying a settled cancellation'
+assert termios.tcgetattr(slave) == before, 'terminal mode was not restored after cancellation'
+os.close(master)
+os.close(slave)
+"#;
+    let output = Command::new("python3")
+        .args([
+            "-c",
+            script,
+            env!("CARGO_BIN_EXE_rpi"),
+            root.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(
+        !root.path().join("leaked").exists(),
+        "cancelled TUI tool left a running descendant"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn json_print_and_resume_preserve_history_and_session_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    config(
+        root.path(),
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+    );
+    let server = serve(
+        listener,
+        vec![
+            json!({"choices":[{"index":0,"delta":{"content":"First answer."},"finish_reason":"stop"}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"Second answer."},"finish_reason":"stop"}]}),
+        ],
+    );
+    let first = binary()
+        .args([
+            "--cwd",
+            root.path().to_str().unwrap(),
+            "--json",
+            "-p",
+            "remember the first task",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let records: Vec<Value> = String::from_utf8(first.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let accepted = records
+        .iter()
+        .find(|record| record["type"] == "accepted")
+        .unwrap();
+    let id = accepted["session_id"].as_str().unwrap();
+    let result = records
+        .iter()
+        .find(|record| record["type"] == "result")
+        .unwrap();
+    assert_eq!(result["result"]["text"], "First answer.");
+    assert!(
+        root.path()
+            .join(".rpi/sessions")
+            .join(format!("{id}.jsonl"))
+            .exists()
+    );
+    let second = binary()
+        .args([
+            "--cwd",
+            root.path().to_str().unwrap(),
+            "--resume",
+            id,
+            "--json",
+            "-p",
+            "continue the saved task",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let records: Vec<Value> = String::from_utf8(second.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let result = records
+        .iter()
+        .find(|record| record["type"] == "result")
+        .unwrap();
+    assert_eq!(result["session_id"], id);
+    assert_eq!(result["result"]["run_id"], 2);
+    let requests = server.join().unwrap();
+    let messages = requests[1]["messages"].to_string();
+    assert!(messages.contains("remember the first task"));
+    assert!(messages.contains("First answer."));
+    assert!(messages.contains("continue the saved task"));
+}
+
+#[test]
+fn repl_runs_a_piped_task_and_settles_after_stdin_eof() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    config(
+        root.path(),
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+    );
+    let server = serve(
+        listener,
+        vec![
+            json!({"choices":[{"index":0,"delta":{"content":"Piped task completed."},"finish_reason":"stop"}]}),
+        ],
+    );
+    let mut child = binary()
+        .args(["--cwd", root.path().to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"finish this task\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Piped task completed.\n"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn repl_history_commands_and_new_sessions_need_no_model_request() {
+    let root = tempfile::tempdir().unwrap();
+    config(root.path(), "http://127.0.0.1:1/v1");
+    let mut child = binary()
+        .args(["--cwd", root.path().to_str().unwrap(), "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/help\n/tree\n/branch root\n/status\n/new\n/status\n/exit\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        !records.iter().any(|record| record["type"] == "error"),
+        "{records:?}"
+    );
+    let sessions: Vec<_> = records
+        .iter()
+        .filter(|record| record["type"] == "session")
+        .collect();
+    assert_eq!(sessions.len(), 2);
+    assert_ne!(
+        sessions[0]["snapshot"]["session_id"],
+        sessions[1]["snapshot"]["session_id"]
+    );
+    assert!(records.iter().any(|record| record["type"] == "tree"));
+    assert!(records.iter().any(|record| record["type"] == "snapshot"));
+}
+
+#[test]
+fn repl_loads_skills_and_expands_templates_into_model_context() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join(".agents/skills/review")).unwrap();
+    std::fs::create_dir_all(root.path().join(".rpi/prompts")).unwrap();
+    std::fs::write(
+        root.path().join(".agents/skills/review/SKILL.md"),
+        "---\nname: review\ndescription: Code review\n---\nInspect code carefully.",
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join(".rpi/prompts/check.md"),
+        "Check {{arguments}} using the project tests.",
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    config(
+        root.path(),
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+    );
+    let server = serve(
+        listener,
+        vec![
+            json!({"choices":[{"index":0,"delta":{"content":"Reviewed."},"finish_reason":"stop"}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"Checked."},"finish_reason":"stop"}]}),
+        ],
+    );
+    let mut child = binary()
+        .args(["--cwd", root.path().to_str().unwrap(), "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (settled, receipt) = std::sync::mpsc::channel();
+    let stdout = child.stdout.take().unwrap();
+    let reader = thread::spawn(move || {
+        BufReader::new(stdout)
+            .lines()
+            .map(|line| {
+                let record: Value = serde_json::from_str(&line.unwrap()).unwrap();
+                if record["type"] == "result" {
+                    settled.send(()).unwrap();
+                }
+                record
+            })
+            .collect::<Vec<_>>()
+    });
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(b"/skills\n/templates\n/skill review inspect foo\n")
+        .unwrap();
+    // A running input is steering. Wait for the first task to settle so the
+    // template exercises a separate run, independent of actor scheduling.
+    receipt
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("skill run must settle before submitting the template");
+    stdin.write_all(b"/template check bar\n").unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records = reader.join().unwrap();
+    assert!(
+        !records.iter().any(|record| record["type"] == "error"),
+        "{records:?}"
+    );
+    assert!(
+        records
+            .iter()
+            .any(|record| record["type"] == "skills" && record["skills"][0]["name"] == "review")
+    );
+    assert!(
+        records.iter().any(
+            |record| record["type"] == "templates" && record["templates"][0]["name"] == "check"
+        )
+    );
+    let requests = server.join().unwrap();
+    assert!(
+        requests[0]["messages"]
+            .to_string()
+            .contains("Inspect code carefully.")
+    );
+    assert!(
+        requests[1]["messages"]
+            .to_string()
+            .contains("Check bar using the project tests.")
+    );
+}
+
+#[test]
+fn configured_mcp_server_tools_are_available_to_the_model() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    config(
+        root.path(),
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+    );
+    let config_path = root.path().join("agent.local.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["mcp_servers"] = json!([{
+        "name":"fixture", "command":"python3",
+        "args":["-u", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp_echo.py")],
+        "timeout_seconds":10,
+    }]);
+    std::fs::write(config_path, config.to_string()).unwrap();
+    let server = serve(
+        listener,
+        vec![
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"echo-1","type":"function","function":{"name":"fixture_echo","arguments":"{\"text\":\"from CLI\"}"}}]},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"MCP completed."},"finish_reason":"stop"}]}),
+        ],
+    );
+    let output = binary()
+        .args([
+            "--cwd",
+            root.path().to_str().unwrap(),
+            "-p",
+            "use the MCP echo tool",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "MCP completed.\n"
+    );
+    let requests = server.join().unwrap();
+    assert!(
+        requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "fixture_echo")
+    );
+    assert!(requests[1]["messages"].to_string().contains("mcp:from CLI"));
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_configuration_failure_stops_the_server_and_its_workers() {
+    let root = tempfile::tempdir().unwrap();
+    config(root.path(), "http://127.0.0.1:1/v1");
+    let path = root.path().join("agent.local.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["mcp_servers"] = json!([{
+        "name":"fixture", "command":"python3",
+        "args":["-u", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp_echo.py")],
+        "env":{"MCP_TEST_INVALID_TOOLS":"1", "MCP_TEST_SPAWN_MARKER":root.path().join("mcp-leaked")},
+        "timeout_seconds":10,
+    }]);
+    std::fs::write(path, config.to_string()).unwrap();
+    let output = binary()
+        .args(["--cwd", root.path().to_str().unwrap(), "-p", "task"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid or duplicate MCP tool name"));
+    thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(
+        !root.path().join("mcp-leaked").exists(),
+        "failed CLI initialization left an MCP worker running"
+    );
+}
+
+#[test]
+fn print_modifies_files_and_emits_only_final_answer_with_config_overrides() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    config(root.path(), &url);
+    let server = serve(
+        listener,
+        vec![
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"write-1","type":"function","function":{"name":"write","arguments":"{\"path\":\"result.txt\",\"content\":\"written\"}"}}]},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"Created result.txt."},"finish_reason":"stop"}]}),
+        ],
+    );
+    let output = binary()
+        .args([
+            "--cwd",
+            root.path().to_str().unwrap(),
+            "--model",
+            "overridden",
+            "--max-tokens",
+            "64",
+            "-p",
+            "write a file",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "Created result.txt.\n"
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("result.txt")).unwrap(),
+        "written"
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests[0]["model"], "overridden");
+    assert_eq!(requests[0]["max_tokens"], 64);
+    assert!(
+        requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool" && m["tool_call_id"] == "write-1")
+    );
+}
+
+#[test]
+fn configuration_and_model_failures_have_nonzero_status() {
+    let root = tempfile::tempdir().unwrap();
+    let output = binary()
+        .args(["--cwd", root.path().to_str().unwrap(), "-p", "task"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("agent.local.json"));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    config(root.path(), &url);
+    let server = serve(
+        listener,
+        vec![json!({"error":{"message":"model unavailable"}})],
+    );
+    let output = binary()
+        .args(["--cwd", root.path().to_str().unwrap(), "-p", "task"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    server.join().unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    config(
+        root.path(),
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+    );
+    let server = serve(
+        listener,
+        vec![
+            json!({"choices":[{"index":0,"delta":{"content":"unfinished"},"finish_reason":"length"}]}),
+        ],
+    );
+    let output = binary()
+        .args(["--cwd", root.path().to_str().unwrap(), "-p", "task"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Length"));
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_waits_for_tool_cleanup_and_exits_130() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    config(root.path(), &url);
+    let args = json!({"command":"(sleep 1; printf leaked > leaked) & printf ready > ready; wait"})
+        .to_string();
+    let server = serve(
+        listener,
+        vec![
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"bash-1","type":"function","function":{"name":"bash","arguments":args}}]},"finish_reason":"tool_calls"}]}),
+        ],
+    );
+    let mut child = binary()
+        .args([
+            "--cwd",
+            root.path().to_str().unwrap(),
+            "-p",
+            "wait for cancellation",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !root.path().join("ready").exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "CLI exited before tool started"
+        );
+        assert!(std::time::Instant::now() < deadline, "tool did not start");
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    while child.try_wait().unwrap().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cancel did not settle"
+        );
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(130),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("waiting for tools"));
+    thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(!root.path().join("leaked").exists());
+    server.join().unwrap();
+}
+
+#[test]
+fn builtin_tool_selection_uses_configuration_and_cli_overrides() {
+    for (configured, flags, expected) in [
+        (json!(["read"]), vec![], vec!["read"]),
+        (
+            Value::Null,
+            vec!["--tools", "read,grep,find,ls"],
+            vec!["read", "grep", "find", "ls"],
+        ),
+        (json!(["read", "grep"]), vec!["--tools", ""], vec![]),
+        (
+            json!(["read", "grep"]),
+            vec!["--tools", "ls,read"],
+            vec!["ls", "read"],
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        std::fs::write(root.path().join("agent.local.json"), json!({
+            "api":"openai-chat", "base_url":format!("http://{}/v1", listener.local_addr().unwrap()),
+            "model":"fixture", "api_key":null, "builtin_tools":configured,
+        }).to_string()).unwrap();
+        let server = serve(
+            listener,
+            vec![
+                json!({"choices":[{"index":0,"delta":{"content":"Inspected."},"finish_reason":"stop"}]}),
+            ],
+        );
+        let output = binary()
+            .arg("--cwd")
+            .arg(root.path())
+            .args(&flags)
+            .args(["-p", "inspect"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "flags {flags:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let requests = server.join().unwrap();
+        let actual: Vec<_> = requests[0]["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|tool| tool["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(actual, expected);
+    }
+}

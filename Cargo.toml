@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/rpi-ai", "crates/rpi-agent"]
+members = ["crates/rpi-ai", "crates/rpi-agent", "crates/rpi-protocol", "crates/rpi-harness", "apps/rpi-cli"]
 resolver = "3"
 
 [workspace.package]
@@ -14,6 +14,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
 thiserror = "2"
 futures = { package = "futures-util", version = "0.3" }
+tempfile = "3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

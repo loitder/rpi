@@ -1,0 +1,26 @@
+[package]
+name = "rpi-harness"
+description = "Embedded single-session coding agent with local workspace tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rpi-ai = { path = "../rpi-ai" }
+rpi-agent = { path = "../rpi-agent" }
+rpi-protocol = { path = "../rpi-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+schemars = "1"
+base64 = "0.22"
+tokio = { workspace = true, features = ["fs", "process"] }
+thiserror.workspace = true
+tempfile.workspace = true
+similar = "2"
+
+[dev-dependencies]
+rpi-ai = { path = "../rpi-ai", features = ["test-util"] }
+
+[lints]
+workspace = true

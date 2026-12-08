@@ -1,34 +1,58 @@
 //! A deterministic two-request agent/tool loop with no network access.
 use rpi_agent::{
-    Agent, AgentContext, AgentLoopConfig, AgentTool, AgentToolResult, BoxFuture, CancellationToken,
-    ToolContext, ToolError,
+    Agent, AgentOptions, AgentToolResult, BoxFuture, ExecutionCommitError, ExecutionFact,
+    ExecutionSink, RegisteredTool, Tool, ToolContext, ToolError,
 };
 use rpi_ai::{
     ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderConfig, StopReason,
-    Tool, ToolCall, UserContent, UserMessage,
     api::scripted::{ScriptStep, ScriptedAdapter},
     stream::AdapterEvent,
 };
+use schemars::JsonSchema;
+use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
+/// Demonstrates the awaited ownership interface without persisting data.
+/// A durable host must synchronize its record before returning success here.
 #[derive(Debug)]
-struct Echo(Tool);
-impl AgentTool for Echo {
-    fn declaration(&self) -> &Tool {
-        &self.0
+struct ExecutionAudit;
+impl ExecutionSink for ExecutionAudit {
+    fn commit<'a>(
+        &'a self,
+        fact: ExecutionFact<'a>,
+    ) -> BoxFuture<'a, Result<(), ExecutionCommitError>> {
+        Box::pin(async move {
+            eprintln!("accepted execution fact: {fact:?}");
+            Ok(())
+        })
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct EchoParams {
+    /// Text to return unchanged.
+    text: String,
+}
+#[derive(Debug)]
+struct Echo;
+impl Tool for Echo {
+    type Params = EchoParams;
+    fn name(&self) -> &str {
+        "echo"
+    }
+    fn description(&self) -> &str {
+        "Return the supplied text"
     }
     fn execute(
         &self,
-        call: ToolCall,
+        params: EchoParams,
         cx: ToolContext,
     ) -> BoxFuture<'_, Result<AgentToolResult, ToolError>> {
         Box::pin(async move {
             cx.on_update.send(json!({"status":"echoing"})).await?;
-            let text = call.arguments["text"]
-                .as_str()
-                .ok_or_else(|| ToolError::new("text must be a string"))?;
-            Ok(AgentToolResult::text(text))
+            Ok(AgentToolResult::text(params.text))
         })
     }
 }
@@ -91,21 +115,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .model(model.clone())
         .adapter(adapter)
         .build()?;
-    let context = AgentContext::new().with_tools(vec![Arc::new(Echo(Tool {
-        name: "echo".into(), description: "Return the supplied text".into(),
-        parameters: json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}),
-    }))])?;
-    let mut agent = Agent::new(AgentLoopConfig::new(client, model)).with_context(context)?;
+    let mut agent = Agent::new(AgentOptions {
+        tools: vec![RegisteredTool::new(Echo)],
+        ..AgentOptions::new(client, model)
+    })?;
     let result = agent
-        .prompt(
-            vec![
-                Message::User(UserMessage {
-                    content: vec![UserContent::Text("echo hello".into())],
-                })
-                .into(),
-            ],
-            CancellationToken::new(),
-        )
+        .prompt("echo hello")
+        .execution_sink(Arc::new(ExecutionAudit))
         .await?;
     for message in result.new_messages {
         if let rpi_agent::AgentMessage::Model(Message::Assistant(assistant)) = message

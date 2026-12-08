@@ -1,0 +1,171 @@
+//! JSONL ownership, locking, synchronization and physical tail repair.
+use super::{identity::fresh_id, record::Record};
+use crate::{SessionError, error};
+use std::{
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug)]
+pub(crate) enum Storage {
+    Memory,
+    Jsonl(FileLog),
+}
+#[derive(Debug)]
+pub(crate) struct FileLog {
+    file: File,
+    path: PathBuf,
+}
+pub(crate) struct Loaded {
+    pub records: Vec<Record>,
+    pub tail: Option<Tail>,
+}
+pub(crate) struct Tail {
+    valid_end: u64,
+    bytes: Vec<u8>,
+}
+
+impl Storage {
+    pub fn create(path: &Path) -> Result<Self, SessionError> {
+        create_durable_directories(parent(path))?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|source| error::io(path, source))?;
+        lock_file(&file, path)?;
+        Ok(Self::Jsonl(FileLog {
+            file,
+            path: path.into(),
+        }))
+    }
+    pub fn open(path: &Path) -> Result<(Self, Loaded), SessionError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|source| error::io(path, source))?;
+        lock_file(&file, path)?;
+        let mut log = FileLog {
+            file,
+            path: path.into(),
+        };
+        let mut bytes = Vec::new();
+        log.file
+            .read_to_end(&mut bytes)
+            .map_err(|source| error::io(path, source))?;
+        let valid_end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let mut records = Vec::new();
+        for (index, line) in bytes[..valid_end.saturating_sub(1)]
+            .split(|b| *b == b'\n')
+            .filter(|_| valid_end > 0)
+            .enumerate()
+        {
+            records.push(Record::decode(line, index as u64 + 1)?);
+        }
+        let tail = (valid_end < bytes.len()).then(|| Tail {
+            valid_end: valid_end as u64,
+            bytes: bytes[valid_end..].to_vec(),
+        });
+        Ok((Self::Jsonl(log), Loaded { records, tail }))
+    }
+    pub fn append(&mut self, record: &Record) -> Result<(), SessionError> {
+        let bytes = record.encode()?;
+        if let Self::Jsonl(log) = self {
+            log.file
+                .write_all(&bytes)
+                .and_then(|()| log.file.sync_data())
+                .map_err(|source| error::io(&log.path, source))?;
+        }
+        Ok(())
+    }
+    pub fn sync_parent(&self) -> Result<(), SessionError> {
+        if let Self::Jsonl(log) = self {
+            sync_directory(parent(&log.path))?;
+        }
+        Ok(())
+    }
+    pub fn repair_tail(&mut self, tail: Option<Tail>) -> Result<(), SessionError> {
+        if let Self::Jsonl(log) = self {
+            if let Some(tail) = tail {
+                let backup = log
+                    .path
+                    .with_extension(format!("tail-{}.jsonl", fresh_id()));
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&backup)
+                    .map_err(|source| error::io(&backup, source))?;
+                file.write_all(&tail.bytes)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|source| error::io(&backup, source))?;
+                sync_directory(parent(&log.path))?;
+                log.file
+                    .set_len(tail.valid_end)
+                    .and_then(|()| log.file.sync_data())
+                    .map_err(|source| error::io(&log.path, source))?;
+            }
+            log.file
+                .seek(SeekFrom::End(0))
+                .map_err(|source| error::io(&log.path, source))?;
+        }
+        Ok(())
+    }
+}
+fn parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+fn sync_directory(path: &Path) -> Result<(), SessionError> {
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|source| error::io(path, source))
+}
+impl Drop for FileLog {
+    fn drop(&mut self) {
+        // A fork can briefly inherit this open file description before exec.
+        let _ = self.file.unlock();
+    }
+}
+fn create_durable_directories(directory: &Path) -> Result<(), SessionError> {
+    let mut missing = Vec::new();
+    let mut candidate = directory;
+    loop {
+        match std::fs::metadata(candidate) {
+            Ok(_) => break,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(candidate.to_owned());
+                candidate = candidate
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+            }
+            Err(source) => return Err(error::io(candidate, source)),
+        }
+    }
+    std::fs::create_dir_all(directory).map_err(|source| error::io(directory, source))?;
+    for created in missing.iter().rev() {
+        let parent = created
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(parent)
+            .and_then(|file| file.sync_all())
+            .map_err(|source| error::io(parent, source))?;
+        File::open(created)
+            .and_then(|file| file.sync_all())
+            .map_err(|source| error::io(created, source))?;
+    }
+    Ok(())
+}
+
+fn lock_file(file: &File, path: &Path) -> Result<(), SessionError> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(std::fs::TryLockError::WouldBlock) => Err(SessionError::Locked(path.into())),
+        Err(std::fs::TryLockError::Error(source)) => Err(error::io(path, source)),
+    }
+}

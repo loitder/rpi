@@ -1,7 +1,7 @@
 //! 最终回答写入 stdout；可选的 event / hook 诊断写入 stderr。
 use rpi_agent::{
-    AgentEvent, AgentMessage, AgentState, BoxFuture, EventSink, LoopOutcome, LoopResult,
-    MessageStart, SubscriberError, TurnOutcome,
+    AgentEvent, AgentMessage, AgentState, BoxFuture, EventSink, MessageStart, RunOutcome,
+    RunResult, SubscriberError, TurnOutcome,
 };
 use rpi_ai::{AssistantMessage, ContentDelta, Message, StopReason, StreamEvent};
 use std::{
@@ -44,13 +44,13 @@ impl Console {
         }
     }
 
-    pub fn result(&self, result: &LoopResult) -> io::Result<()> {
+    pub fn result(&self, result: &RunResult) -> io::Result<()> {
         write_answer(&result.new_messages, &mut io::stdout().lock())?;
         let assistant = last_assistant(&result.new_messages)?;
         if assistant.stop_reason == StopReason::Length {
             eprintln!("回答达到输出上限，可能不完整；可调大 agent.local.json 中的 max_tokens。");
         }
-        if result.outcome != LoopOutcome::Completed {
+        if result.outcome != RunOutcome::Completed {
             eprintln!(
                 "Agent 提前结束：{:?}，以上为最后一轮返回的正文。",
                 result.outcome

@@ -10,6 +10,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.94.0
         with:
           components: rustfmt, clippy
+      - name: Install search test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ripgrep fd-find
+          mkdir -p "$RUNNER_TEMP/rpi-test-bin"
+          ln -s /usr/bin/fdfind "$RUNNER_TEMP/rpi-test-bin/fd"
+          echo "$RUNNER_TEMP/rpi-test-bin" >> "$GITHUB_PATH"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo test --workspace --all-features --locked
@@ -20,3 +27,5 @@ jobs:
       - run: cargo run -p rpi-ai --example tool_calling --features test-util --locked
       - run: cargo run -p rpi-ai --example model_handoff --locked
       - run: cargo run -p rpi-agent --example tool_loop --locked
+      - run: cargo run -p rpi-harness --example typed_tools --locked
+      - run: cargo run -p rpi-cli --locked -- --help

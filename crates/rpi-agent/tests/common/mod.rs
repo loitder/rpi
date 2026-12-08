@@ -1,6 +1,6 @@
 use rpi_agent::{
-    AgentEvent, AgentLoopConfig, AgentMessage, AgentState, AgentTool, AgentToolResult, BoxFuture,
-    EventSink, SubscriberError, ToolContext, ToolError, ToolExecutionMode,
+    AgentEvent, AgentMessage, AgentOptions, AgentState, AgentToolResult, BoxFuture, DynamicTool,
+    EventSink, RegisteredTool, SubscriberError, ToolContext, ToolError, ToolExecutionMode,
 };
 use rpi_ai::{
     ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderConfig, StopReason,
@@ -64,7 +64,7 @@ pub fn calls(calls: &[(&str, &str, Value)], reason: StopReason) -> Vec<ScriptSte
     events.push(AdapterEvent::Done { reason });
     events.into_iter().map(ScriptStep::Event).collect()
 }
-pub fn setup(scripts: Vec<Vec<ScriptStep>>) -> (AgentLoopConfig, ScriptedAdapter) {
+pub fn setup(scripts: Vec<Vec<ScriptStep>>) -> (AgentOptions, ScriptedAdapter) {
     let adapter = ScriptedAdapter::new(ApiKind::OpenAiChat, scripts);
     let mut model = Model::new("offline", "test", ApiKind::OpenAiChat);
     model.capabilities.tool_calling = true;
@@ -78,7 +78,7 @@ pub fn setup(scripts: Vec<Vec<ScriptStep>>) -> (AgentLoopConfig, ScriptedAdapter
         .adapter(adapter.clone())
         .build()
         .unwrap();
-    (AgentLoopConfig::new(client, model), adapter)
+    (AgentOptions::new(client, model), adapter)
 }
 type Execute = dyn Fn(ToolCall, ToolContext) -> BoxFuture<'static, Result<AgentToolResult, ToolError>>
     + Send
@@ -96,19 +96,15 @@ impl std::fmt::Debug for TestTool {
             .finish_non_exhaustive()
     }
 }
-impl AgentTool for TestTool {
-    fn declaration(&self) -> &Tool {
-        &self.declaration
-    }
-    fn execution_mode(&self) -> Option<ToolExecutionMode> {
-        self.mode
-    }
-    fn execute(
-        &self,
-        call: ToolCall,
-        context: ToolContext,
-    ) -> BoxFuture<'_, Result<AgentToolResult, ToolError>> {
-        (self.run)(call, context)
+impl From<TestTool> for RegisteredTool {
+    fn from(tool: TestTool) -> Self {
+        let mut dynamic = DynamicTool::new(tool.declaration, move |call, context| {
+            (tool.run)(call, context)
+        });
+        if let Some(mode) = tool.mode {
+            dynamic = dynamic.with_execution_mode(mode);
+        }
+        dynamic.into()
     }
 }
 pub fn tool(
@@ -128,8 +124,8 @@ pub fn tool(
         run: Arc::new(run),
     }
 }
-pub fn echo() -> Arc<TestTool> {
-    Arc::new(tool("echo", |call, _| {
+pub fn echo() -> RegisteredTool {
+    RegisteredTool::from(tool("echo", |call, _| {
         Box::pin(async move {
             Ok(AgentToolResult::text(
                 call.arguments["text"].as_str().unwrap(),
@@ -176,4 +172,21 @@ pub fn user_texts(messages: &[Message]) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+#[derive(Default)]
+pub struct Observers(pub Vec<Arc<dyn EventSink>>);
+impl EventSink for Observers {
+    fn on_event<'a>(
+        &'a self,
+        event: &'a AgentEvent,
+        state: &'a AgentState,
+    ) -> BoxFuture<'a, Result<(), SubscriberError>> {
+        Box::pin(async move {
+            for observer in &self.0 {
+                observer.on_event(event, state).await?;
+            }
+            Ok(())
+        })
+    }
 }

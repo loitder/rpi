@@ -1,0 +1,218 @@
+//! Session registration, task ownership and coordinated shutdown.
+use crate::{
+    RuntimeError, SessionError, SessionHandle, SessionPersistence, SessionSpec, SessionStatus,
+    session::{Session, owner::Source},
+};
+use rpi_agent::CancellationToken;
+use rpi_protocol::SessionId;
+use std::{collections::BTreeMap, path::Path, sync::Arc};
+use tokio::{sync::Mutex, task::JoinHandle};
+
+#[derive(Default)]
+struct Registry {
+    sessions: BTreeMap<SessionId, SessionHandle>,
+    tasks: Vec<Arc<SessionTask>>,
+}
+/// Execution host owning every session task until shutdown has joined it.
+#[derive(Default)]
+pub struct Runtime {
+    registry: Mutex<Registry>,
+    shutdown: CancellationToken,
+}
+impl std::fmt::Debug for Runtime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Runtime")
+            .field("shutting_down", &self.shutdown.is_cancelled())
+            .finish_non_exhaustive()
+    }
+}
+#[derive(Default)]
+struct TaskState {
+    task: Option<JoinHandle<Result<(), SessionError>>>,
+    outcome: Option<Result<(), Arc<SessionError>>>,
+}
+/// Shared completion waits for the actual task, including concurrent closers.
+#[derive(Default)]
+pub(crate) struct SessionTask {
+    state: Mutex<TaskState>,
+}
+impl std::fmt::Debug for SessionTask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionTask").finish_non_exhaustive()
+    }
+}
+impl SessionTask {
+    pub async fn join(&self) -> Result<(), RuntimeError> {
+        // Keep the lock across join: another closer must observe the cached
+        // outcome, never an absent handle while the first closer is awaiting it.
+        let mut state = self.state.lock().await;
+        if state.outcome.is_none() {
+            if let Some(task) = state.task.as_mut() {
+                let outcome = match task.await {
+                    Ok(result) => result,
+                    Err(error) => Err(SessionError::Faulted(format!(
+                        "session task failed: {error}"
+                    ))),
+                };
+                state.task.take();
+                state.outcome = Some(outcome.map_err(Arc::new));
+            } else {
+                return Err(RuntimeError::Closed);
+            }
+        }
+        state
+            .outcome
+            .as_ref()
+            .expect("joined session task has an outcome")
+            .clone()
+            .map_err(RuntimeError::RunFailed)
+    }
+}
+impl Runtime {
+    /// Creates an empty host; session creation requires a Tokio runtime.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Creates a new conversation and transfers it to its unique owner task.
+    ///
+    /// # Errors
+    /// Rejects invalid setup, existing log paths, duplicate identities or shutdown.
+    pub async fn create_session(
+        &self,
+        spec: SessionSpec,
+        persistence: SessionPersistence,
+    ) -> Result<SessionHandle, RuntimeError> {
+        self.ensure_open()?;
+        let source = match persistence {
+            SessionPersistence::Memory => Source::Memory,
+            SessionPersistence::Jsonl(path) => Source::Create(path),
+        };
+        let session = Session::build(spec, source).await?;
+        self.register(session).await
+    }
+    /// Recovers an existing log before registering its unique owner task.
+    ///
+    /// # Errors
+    /// Rejects locked/corrupt logs, unsafe recovery, invalid setup or shutdown.
+    pub async fn open_session(
+        &self,
+        spec: SessionSpec,
+        path: impl AsRef<Path>,
+    ) -> Result<SessionHandle, RuntimeError> {
+        self.ensure_open()?;
+        let session = Session::build(spec, Source::Open(path.as_ref().to_owned())).await?;
+        self.register(session).await
+    }
+    fn ensure_open(&self) -> Result<(), RuntimeError> {
+        if self.shutdown.is_cancelled() {
+            Err(RuntimeError::ShuttingDown)
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(test)]
+    pub(crate) async fn register_test(
+        &self,
+        session: Session,
+    ) -> Result<SessionHandle, RuntimeError> {
+        self.register(session).await
+    }
+    async fn register(&self, session: Session) -> Result<SessionHandle, RuntimeError> {
+        let mut registry = self.registry.lock().await;
+        // Setup and recovery happen before this lock. If shutdown won the race,
+        // dropping the unregistered owner releases its newly opened writer.
+        self.ensure_open()?;
+        let id = session.id().clone();
+        if registry
+            .sessions
+            .get(&id)
+            .is_some_and(|handle| handle.snapshot().status != SessionStatus::Closed)
+        {
+            return Err(RuntimeError::DuplicateSession(id));
+        }
+        let task = Arc::new(SessionTask::default());
+        let (handle, join) = session.launch(self.shutdown.clone(), task.clone());
+        task.state.lock().await.task = Some(join);
+        registry.tasks.push(task);
+        registry.sessions.insert(id, handle.clone());
+        Ok(handle)
+    }
+    /// Looks up a registered conversation, including its final closed view.
+    /// # Errors
+    /// Returns unknown-session for an unregistered identity.
+    pub async fn session(&self, id: &SessionId) -> Result<SessionHandle, RuntimeError> {
+        self.registry
+            .lock()
+            .await
+            .sessions
+            .get(id)
+            .cloned()
+            .ok_or_else(|| RuntimeError::UnknownSession(id.clone()))
+    }
+    /// Lists immutable published snapshots in stable session identity order.
+    pub async fn list(&self) -> Vec<crate::SessionView> {
+        self.registry
+            .lock()
+            .await
+            .sessions
+            .values()
+            .map(SessionHandle::snapshot)
+            .collect()
+    }
+    /// Cancels and joins every task before returning the first shutdown error.
+    ///
+    /// # Errors
+    /// Reports a task that failed, after all other registered tasks have joined.
+    pub async fn shutdown(&self) -> Result<(), RuntimeError> {
+        self.shutdown.cancel();
+        let tasks = self.registry.lock().await.tasks.clone();
+        let mut first = None;
+        for task in tasks {
+            if let Err(error) = task.join().await {
+                first.get_or_insert(error);
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn cancelled_join_waiter_preserves_the_task_for_concurrent_closers() {
+        let release = Arc::new(Notify::new());
+        let pending = release.clone();
+        let task = Arc::new(SessionTask::default());
+        task.state.lock().await.task = Some(tokio::spawn(async move {
+            pending.notified().await;
+            Ok(())
+        }));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), task.join())
+                .await
+                .is_err()
+        );
+        assert!(task.state.lock().await.task.is_some());
+        let left = task.join();
+        let right = task.join();
+        release.notify_one();
+        let (left, right) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(left, right) })
+                .await
+                .unwrap();
+        left.unwrap();
+        right.unwrap();
+        let state = task.state.lock().await;
+        assert!(state.task.is_none());
+        assert!(state.outcome.as_ref().unwrap().is_ok());
+    }
+}

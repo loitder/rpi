@@ -1,7 +1,9 @@
 # rpi-agent 设计
 
 > 状态：Core 已实现，使用方式见 [`rpi-agent` README](../crates/rpi-agent/README.md)。职责与 `pi-agent-core` 对齐，Rust 接口不要求逐项兼容。
+> 整体架构：[会话、执行循环与数据归属](architecture.md)。独立 Core 可复用同一个 Agent；Harness 当前每次 Run 从会话投影创建 Agent。
 > 参考：Pi 提交 [`800bd82733d8`][pi-agent]；以下类型是结构示意，省略构造器、派生和回调的 Future 包装。
+> 执行循环：[Agent Loop 状态机](rpi-agent-state-machine-design.md)，定义 Session / Run 边界、四个执行阶段与 Next / Terminal 转换。
 
 ## 1. 定位与边界
 
@@ -17,7 +19,7 @@ Core 提供机制和回调，harness 实现策略。例如 `before_tool_call` �
 
 | Pi 设计思想 | rpi-agent 对应设计 |
 | --- | --- |
-| 小内核、按需组合 | `Agent` 封装状态，`agent_loop` 执行通用闭环 |
+| 小内核、按需组合 | `Agent` 封装状态，私有 `AgentLoopDriver::agent_loop` 执行通用闭环 |
 | 应用历史与模型输入分离 | `AgentMessage → transform_context → convert_to_llm → Message` |
 | 执行过程可观察 | Agent、turn、message、tool 四层事件 |
 | 工具结果面向两类消费者 | `content` 给模型，`details` 给应用 |
@@ -31,7 +33,7 @@ Core 提供机制和回调，harness 实现策略。例如 `before_tool_call` �
 ┌────────────────────────────────────────────────────────────────────────┐
 │ 上层 harness：tools / hooks / Session / UI                             │
 └────────────┬───────────────────────────────────────────────▲───────────┘
-             │ prompt / continue / steer / follow_up          │ events
+             │ prompt / steer / follow_up          │ events
 ┌────────────▼───────────────────────────────────────────────┴───────────┐
 │ rpi-agent / Agent                                                      │
 │ ┌────────────────────┐  ┌────────────────────┐  ┌────────────────────┐ │
@@ -40,16 +42,16 @@ Core 提供机制和回调，harness 实现策略。例如 `before_tool_call` �
 │ └────────────────────┘  └────────────────────┘  └────────────────────┘ │
 │            ▲                       │                       ▲           │
 │ ┌──────────┴───────────────────────▼───────────────────────┴─────────┐ │
-│ │ agent_loop: prepare → model → tools → schedule                     │ │
+│ │ agent_loop: prepare → model → tools → finish                      │ │
 │ └──────────┬───────────────────────────────────────────────┬─────────┘ │
 └────────────┼───────────────────────────────────────────────┼───────────┘
 ┌────────────▼───────────┐                      ┌────────────▼───────────┐
-│ rpi-ai::Client         │                      │ AgentTool              │
+│ rpi-ai::Client         │                      │ Tool / RegisteredTool  │
 │ AssistantStream        │                      │ 声明 + execute         │
 └────────────────────────┘                      └────────────────────────┘
 ```
 
-`agent_loop` 可独立使用，接收上下文、配置、队列来源和事件接收器；`Agent` 在其上提供有状态的便捷 API。一次 **run** 可含多个 **turn**；一个 turn 是一次模型生成及其整批工具结果。
+`Agent::new(options)` 校验统一的 AgentOptions 并构造有状态 Agent；`prompt` 返回借用 Agent 的 AgentLoopRequest，配置本次依赖后 await，进入唯一的私有 `AgentLoopDriver::agent_loop`。同一个 Agent 的多次 prompt 复用历史。一次 **run** 可含多个 **turn**；一个 turn 是一次模型生成及其整批工具结果。
 
 ## 3. 核心数据结构
 
@@ -64,7 +66,7 @@ enum AgentMessage {
 struct AgentContext {
     system_prompt: Option<String>,
     messages: Vec<AgentMessage>,
-    tools: Vec<Arc<dyn AgentTool>>,
+    tools: Vec<RegisteredTool>,
 }
 
 struct AgentState {
@@ -91,10 +93,12 @@ struct AgentState {
 ### 3.2 工具
 
 ```rust
-trait AgentTool: Send + Sync + Debug {
-    fn declaration(&self) -> &rpi_ai::Tool;
+trait Tool: Send + Sync + Debug {
+    type Params: DeserializeOwned + JsonSchema + Send;
+    fn name(&self) -> &str;
+    fn description(&self) -> &str;
     fn execution_mode(&self) -> Option<ToolExecutionMode>;
-    fn execute(&self, call: rpi_ai::ToolCall, cx: ToolContext)
+    fn execute(&self, params: Self::Params, cx: ToolContext)
         -> BoxFuture<'_, Result<AgentToolResult, ToolError>>;
 }
 
@@ -115,7 +119,7 @@ enum ToolExecutionMode { Sequential, Parallel }
 
 | 类型/字段 | 作用 |
 | --- | --- |
-| `AgentTool` | 将模型可见声明与执行实现绑定，按名称查找；注册时校验名称唯一和 Schema 有效 |
+| `Tool / RegisteredTool` | Tool 描述类型化参数与执行；RegisteredTool 统一擦除类型并绑定声明，构建时校验名称唯一和 Schema 有效 |
 | `ToolContext` | 当前调用的取消与进度出口；进度只用于事件，不追加历史 |
 | `content / is_error` | 转为 SDK 的文本 `ToolResultMessage`；执行返回 `ToolError` 时生成错误结果 |
 | `details` | 保留给应用和事件，不隐式传给模型 |
@@ -124,16 +128,27 @@ enum ToolExecutionMode { Sequential, Parallel }
 
 默认模式与 Pi 对齐为 Parallel；完成事件按实际完成顺序发出，工具结果消息按 assistant 调用顺序写入。工具进度出口在调用结束后失效。
 
-### 3.3 循环配置与回调
+### 3.3 Agent 构造、运行请求与回调
 
 ```rust
-struct AgentLoopConfig {
-    client: rpi_ai::Client,
-    model: rpi_ai::Model,
-    options: rpi_ai::RequestOptions,
-    tool_execution: ToolExecutionMode,
-    hooks: AgentHooks,
-}
+// 初始配置只有 AgentOptions 一个入口。
+let options = AgentOptions {
+    system_prompt,
+    messages,
+    tools,
+    request_options: model_options,
+    hooks: default_hooks,
+    ..AgentOptions::new(client, model)
+};
+let mut agent = Agent::new(options)?;
+
+// AgentLoopRequest 只绑定本次依赖，await 时开始执行。
+let result = agent.prompt(input)
+    .cancellation(token)
+    .events(&observer)
+    .execution_sink(owner)
+    .hooks(run_hooks)
+    .await?;
 
 struct AgentTurnContext {
     context: AgentContext,
@@ -144,7 +159,7 @@ struct AgentTurnContext {
 enum TurnDecision { Default, Continue, End }
 ```
 
-`AgentLoopConfig` 是本次循环的配置；`AgentState` 是 Agent 持有的当前状态。启动时从 state 生成配置快照，回调返回的变更由循环显式应用并同步回 state。
+`AgentOptions` 统一配置模型、工具、调度方式和默认 hook；`AgentState` 保存当前工作上下文、模型与选项。`AgentLoopRequest` 持有本次取消令牌、观察者、提交端点和 hook，不复制历史。运行 hook 替换本次默认 hook；回调明确返回的设置与上下文更新仍同步到 state，并持久影响后续运行。
 
 `AgentHooks` 中的回调均可异步执行，接收取消令牌并返回 `Result`；未注册时采用默认行为。
 
@@ -183,22 +198,24 @@ struct PendingMessages {
     follow_up_mode: QueueMode,
 }
 
-struct LoopResult {
+struct RunResult {
     new_messages: Vec<AgentMessage>,
-    outcome: LoopOutcome, // Completed / Cancelled / EndedByHook
+    outcome: RunOutcome, // Completed / Cancelled / EndedByHook
 }
 ```
 
 两个队列独立 FIFO，默认每次取一条；`All` 取当前已排队的一批。低层循环通过 `QueueSource` 的两个异步取消息回调读取输入，独立使用时可接自定义来源；`Agent` 将自己的队列适配为该接口。
 
-`LoopResult` 只包含本次运行新增消息和结束原因；`AgentError` 保留底层错误、已提交消息和可选失败草稿。不生成 Session 报告、费用报表或持久化恢复状态。
+一次被 await 的 prompt 请求对应一个 Run，私有的上下文启动模式同样建立一个 Run；其中每次模型生成及其工具批次对应一个 Turn。Steering 在安全边界优先进入下一 Turn；follow-up 在没有 steering 和工具自动续轮时进入下一 Turn。二者均延续当前 Run，宿主不为它们新建 RunId；AgentEnd 仅在 Run 结束时发送。空闲入队不自动启动执行。
+
+`RunResult` 只包含本次运行新增消息和结束原因；`AgentError` 保留底层错误、已提交消息和可选失败草稿。不生成 Session 报告、费用报表或持久化恢复状态。
 
 ## 4. 执行流程
 
 ### 4.1 一轮执行与后续调度
 
 ```text
-prompt(new messages) / continue(existing context)
+prompt(new messages) / 私有上下文启动模式
                      │
                      ▼
                  AgentStart
@@ -239,7 +256,7 @@ prompt(new messages) / continue(existing context)
 
 `Continue` 只保证一个下一请求；工具、队列已触发的请求可满足它，不额外多调用一次。`End` 不消费队列。Steering 在整批工具完成后生效；follow-up 仅在没有工具续轮和 steering 时消费。非首轮准备期间新到的 steering，若尚未选中一批，可在请求前再取一次。
 
-`prompt` 追加新输入；`continue_run` 复用已有历史，不重发旧消息事件。空历史不能继续；assistant 结尾先取一批 steering，其次 follow-up，无排队输入则报错。
+`prompt` 接受字符串、单条消息或消息批次，追加新输入；多次调用同一个 Agent 复用历史，不重发旧消息事件。Core 保留私有的现有上下文启动模式：空历史不能继续，assistant 结尾先取 steering，其次 follow-up，无输入则报错。该模式不提供公开的 continue_run 方法。
 
 上下文转换生成请求副本，不改写历史；模型输入的工具声明来自当前可执行工具集合。模型协议转换与调用/结果配对校验继续由 `rpi-ai` 完成。
 
@@ -275,7 +292,7 @@ prompt(new messages) / continue(existing context)
 
 | 事件 | 核心载荷/作用 |
 | --- | --- |
-| `AgentStart / AgentEnd` | 运行边界；结束载荷为 LoopResult 或 AgentError |
+| `AgentStart / AgentEnd` | 运行边界；结束载荷为 RunResult 或 AgentError |
 | `TurnStart / TurnEnd` | 回合边界；结束载荷为 TurnOutcome |
 | `MessageStart / MessageEnd` | 输入、assistant、工具结果的生命周期；End 表示已写入内存历史 |
 | `MessageUpdate` | assistant 的 SDK StreamEvent；不复制完整消息 |
@@ -286,12 +303,13 @@ prompt(new messages) / continue(existing context)
 
 | 入口 | 作用 |
 | --- | --- |
-| `agent_loop / agent_loop_continue` | 无 Agent 实例的低层循环；输入 AgentContext/配置/QueueSource/取消令牌/事件接收器 |
-| `Agent::prompt / continue_run` | 驱动循环并维护 AgentState；同一 Agent 同时只运行一次 |
-| `Agent::state / subscribe` | 只读状态与事件订阅 |
+| `AgentOptions / Agent::new` | 统一初始配置并校验工具，构造有状态 Agent |
+| `Agent::prompt` | 返回 AgentLoopRequest；await 时驱动执行，同一 Agent 同时只运行一次 |
+| `AgentLoopRequest::cancellation / events / execution_sink / hooks` | 配置本次依赖；未轮询时无运行副作用 |
+| `Agent::state` | 只读状态；事件观察者同样读取当前状态 |
 | `AgentHandle::steer / follow_up` | 运行中投递消息；Idle 入队不会自动启动执行 |
-| 取消令牌 | 取消当前运行，与消息队列独立 |
-| `Agent::reset / replace_messages / set_model / set_tools` | Idle 时修改内存状态，reset 同时清空队列 |
+| 取消令牌 | 绑定本次请求，取消后继续 await 至工具收尾 |
+| `Agent::reset / replace_context / replace_messages / set_model / set_tools` | Idle 时修改内存状态，reset 同时清空队列 |
 
 Rust 采用单一状态所有者，由调用方 await 运行 Future；Core 不自动启动后台任务。配置和状态字段保持私有，上述结构只展示逻辑组成。
 
@@ -304,7 +322,7 @@ Rust 采用单一状态所有者，由调用方 await 运行 Future；Core 不�
 | 工具结果 | SDK 当前支持文本；details 留在 Core 事件中 |
 | 模型注入 | 使用显式 Client，测试复用 `test-util` feature 的 ScriptedAdapter |
 
-验证核心契约：模型/工具闭环；转换先后顺序；队列优先级；回调时机；并行完成与历史顺序；取消/截断时不执行无效调用；事件与状态一致。模块按 `agent / loop / types / tool / events` 组织，先实现完整 Core，不引入 harness 模块。
+验证核心契约：模型/工具闭环；转换先后顺序；队列优先级；回调时机；并行完成与历史顺序；取消/截断时不执行无效调用；事件与状态一致。模块按 `agent / options / input / loop / types / tool / hooks / events / execution / queue / error` 组织，`AgentLoopRequest` 与驱动器同在 `loop.rs`；Core 不依赖 Harness。
 
 [philosophy]: https://mariozechner.at/posts/2025-11-30-pi-coding-agent/
 [pi-agent]: https://github.com/earendil-works/pi/tree/800bd82733d8ef7bbface0d9dc687b9bb857af19/packages/agent

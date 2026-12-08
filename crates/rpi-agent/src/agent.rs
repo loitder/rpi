@@ -1,8 +1,8 @@
 use crate::{
-    AgentContext, AgentError, AgentEvent, AgentHandle, AgentLoopConfig, AgentMessage, AgentTool,
-    BoxFuture, CancellationToken, EventSink, LoopResult, SubscriberError, ToolRegistrationError,
+    AgentContext, AgentError, AgentHandle, AgentHooks, AgentInput, AgentLoopRequest, AgentMessage,
+    AgentOptions, RegisteredTool, ToolRegistrationError, ToolScheduling,
 };
-use rpi_ai::{Model, RequestOptions};
+use rpi_ai::{Client, Model, RequestOptions};
 use std::{collections::BTreeSet, sync::Arc};
 
 /// Read-only in-memory state, updated before every observable event.
@@ -16,11 +16,11 @@ pub struct AgentState {
     pub(crate) error: Option<AgentError>,
 }
 impl AgentState {
-    pub(crate) fn new(context: AgentContext, config: &AgentLoopConfig) -> Self {
+    pub(crate) fn new(context: AgentContext, model: Model, options: RequestOptions) -> Self {
         Self {
             context,
-            model: config.model.clone(),
-            options: config.options.clone(),
+            model,
+            options,
             is_running: false,
             pending_tool_calls: BTreeSet::new(),
             error: None,
@@ -52,109 +52,74 @@ impl AgentState {
     }
 }
 /// Single-owner stateful agent; no background tasks are started by core.
+#[derive(Debug)]
 pub struct Agent {
-    state: AgentState,
-    config: AgentLoopConfig,
-    handle: AgentHandle,
-    subscribers: Vec<Arc<dyn EventSink>>,
+    pub(crate) state: AgentState,
+    pub(crate) client: Client,
+    pub(crate) tool_scheduling: ToolScheduling,
+    pub(crate) hooks: Arc<dyn AgentHooks>,
+    pub(crate) handle: AgentHandle,
 }
-impl std::fmt::Debug for Agent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Agent")
-            .field("state", &self.state)
-            .field("config", &self.config)
-            .field("handle", &self.handle)
-            .field("subscribers", &self.subscribers.len())
-            .finish()
-    }
-}
-struct Subscribers<'a>(&'a [Arc<dyn EventSink>]);
-impl EventSink for Subscribers<'_> {
-    fn on_event<'a>(
-        &'a self,
-        event: &'a AgentEvent,
-        state: &'a AgentState,
-    ) -> BoxFuture<'a, Result<(), SubscriberError>> {
-        Box::pin(async move {
-            for subscriber in self.0 {
-                subscriber.on_event(event, state).await?;
-            }
-            Ok(())
-        })
-    }
-}
+
 impl Agent {
-    /// Creates an agent with empty application history and default queue modes.
-    pub fn new(config: AgentLoopConfig) -> Self {
-        Self {
-            state: AgentState::new(AgentContext::default(), &config),
-            config,
-            handle: AgentHandle::default(),
-            subscribers: Vec::new(),
-        }
-    }
-    /// Replaces the initial context, validating executable tool registrations.
+    /// Validates initial options and creates an idle agent without performing I/O.
     ///
     /// # Errors
-    /// Returns invalid tool names or schemas.
-    pub fn with_context(mut self, context: AgentContext) -> Result<Self, ToolRegistrationError> {
-        crate::tool::validate_tools(&context.tools)?;
-        self.state.context = context;
-        Ok(self)
+    /// Rejects duplicate or invalid tool names and invalid schemas.
+    pub fn new(options: AgentOptions) -> Result<Self, ToolRegistrationError> {
+        crate::tool::validate_tools(&options.tools)?;
+        Ok(Self {
+            state: AgentState::new(
+                AgentContext {
+                    system_prompt: options.system_prompt,
+                    messages: options.messages,
+                    tools: options.tools,
+                },
+                options.model,
+                options.request_options,
+            ),
+            client: options.client,
+            tool_scheduling: options.tool_scheduling,
+            hooks: options.hooks,
+            handle: AgentHandle::default(),
+        })
     }
-    /// Returns current read-only state while idle; subscribers see state during runs.
+
+    /// Returns current state while idle; the run observer sees it during execution.
     pub fn state(&self) -> &AgentState {
         &self.state
     }
-    /// Returns a cloneable handle for steering and follow-up delivery during runs.
+
+    /// Returns an input handle that remains usable while a request borrows the agent.
     pub fn handle(&self) -> AgentHandle {
         self.handle.clone()
     }
-    /// Adds an observer, invoked in subscription order and awaited before proceeding.
-    pub fn subscribe(&mut self, subscriber: Arc<dyn EventSink>) {
-        self.subscribers.push(subscriber);
-    }
-    /// Appends new inputs and drives model/tool turns to completion.
+
+    /// Builds a request that appends input and drives model/tool turns when awaited.
+    ///
+    /// Strings become user messages. A message or message batch preserves its roles.
+    /// Repeated calls share history while each awaited request starts a new run.
     ///
     /// # Errors
-    /// Returns request, generation, hook or subscriber failures with committed history.
-    /// Keep awaiting after cancelling so committed tool calls can be settled.
-    pub async fn prompt(
-        &mut self,
-        messages: Vec<AgentMessage>,
-        cancellation: CancellationToken,
-    ) -> Result<LoopResult, AgentError> {
-        self.run(Some(messages), cancellation).await
+    /// Awaiting an empty input batch fails validation. Execution can fail with request,
+    /// stream, hook, subscriber or commit errors, retaining already accepted messages.
+    /// Recover history from its execution owner after a commit failure. After requesting
+    /// cancellation, keep awaiting the run so started tools can settle.
+    pub fn prompt(&mut self, input: impl Into<AgentInput>) -> AgentLoopRequest<'_> {
+        AgentLoopRequest::new(self, input.into())
     }
-    /// Continues existing history without re-emitting old message events.
+
+    /// Atomically replaces the idle working context after validating its tools.
     ///
     /// # Errors
-    /// Rejects empty history or an assistant ending without queued input, and
-    /// propagates run failures with committed history and optional SDK draft.
-    pub async fn continue_run(
-        &mut self,
-        cancellation: CancellationToken,
-    ) -> Result<LoopResult, AgentError> {
-        self.run(None, cancellation).await
+    /// Rejects invalid or duplicate tools without changing the current context.
+    pub fn replace_context(&mut self, context: AgentContext) -> Result<(), ToolRegistrationError> {
+        crate::tool::validate_tools(&context.tools)?;
+        self.state.context = context;
+        self.state.pending_tool_calls.clear();
+        Ok(())
     }
-    async fn run(
-        &mut self,
-        inputs: Option<Vec<AgentMessage>>,
-        cancellation: CancellationToken,
-    ) -> Result<LoopResult, AgentError> {
-        let mut config = self.config.clone();
-        config.model = self.state.model.clone();
-        config.options = self.state.options.clone();
-        crate::r#loop::run(
-            &mut self.state,
-            config,
-            inputs,
-            &self.handle,
-            cancellation,
-            &Subscribers(&self.subscribers),
-        )
-        .await
-    }
+
     /// Clears history, run diagnostics and both queues, preserving settings and tools.
     pub fn reset(&mut self) {
         self.state.context.messages.clear();
@@ -182,10 +147,7 @@ impl Agent {
     ///
     /// # Errors
     /// Returns invalid or duplicate names and invalid JSON schemas.
-    pub fn set_tools(
-        &mut self,
-        tools: Vec<Arc<dyn AgentTool>>,
-    ) -> Result<(), ToolRegistrationError> {
+    pub fn set_tools(&mut self, tools: Vec<RegisteredTool>) -> Result<(), ToolRegistrationError> {
         crate::tool::validate_tools(&tools)?;
         self.state.context.tools = tools;
         Ok(())

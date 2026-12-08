@@ -2,9 +2,9 @@
 mod common;
 use common::*;
 use rpi_agent::{
-    Agent, AgentContext, AgentErrorKind, AgentEvent, AgentMessage, AgentToolResult, BoxFuture,
-    CancellationToken, EventSink, LoopOutcome, MessageStart, SubscriberError, ToolError,
-    ToolExecutionMode,
+    Agent, AgentContext, AgentErrorKind, AgentEvent, AgentMessage, AgentOptions, AgentToolResult,
+    BoxFuture, CancellationToken, EventSink, MessageStart, RunOutcome, SubscriberError, ToolError,
+    ToolExecutionMode, ToolScheduling,
 };
 use rpi_ai::{
     Message, StopReason, StreamErrorKind, api::scripted::ScriptStep, error::GenerationError,
@@ -17,20 +17,25 @@ use std::sync::{
 
 #[tokio::test]
 async fn tool_loop_events_are_ordered_and_state_is_already_updated() {
-    let (config, adapter) = setup(vec![
+    let (options, adapter) = setup(vec![
         calls(
             &[("1", "echo", json!({"text":"hello"}))],
             StopReason::ToolUse,
         ),
         text("done"),
     ]);
-    let mut agent = Agent::new(config)
-        .with_context(AgentContext::new().with_tools(vec![echo()]).unwrap())
-        .unwrap();
+    let mut agent = Agent::new(AgentOptions {
+        tools: vec![echo()],
+        ..options
+    })
+    .unwrap();
     let recorder = Arc::new(Recorder::default());
-    agent.subscribe(recorder.clone());
+    let mut events = Observers::default();
+    events.0.push(recorder.clone());
     let result = agent
-        .prompt(vec![user("go")], CancellationToken::new())
+        .prompt(vec![user("go")])
+        .cancellation(CancellationToken::new())
+        .events(&events)
         .await
         .unwrap();
     assert_eq!(adapter.calls(), 2);
@@ -86,7 +91,7 @@ async fn tool_loop_events_are_ordered_and_state_is_already_updated() {
 
 #[tokio::test]
 async fn parallel_completion_order_differs_from_history_order_and_progress_expires() {
-    let (config, _) = setup(vec![
+    let (options, _) = setup(vec![
         calls(
             &[
                 ("1", "echo", json!({"text":"first"})),
@@ -98,7 +103,7 @@ async fn parallel_completion_order_differs_from_history_order_and_progress_expir
     ]);
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let saved = Arc::new(Mutex::new(None));
-    let tool = Arc::new(tool("echo", {
+    let tool = rpi_agent::RegisteredTool::from(tool("echo", {
         let gate = gate.clone();
         let saved = saved.clone();
         move |call, cx| {
@@ -120,13 +125,18 @@ async fn parallel_completion_order_differs_from_history_order_and_progress_expir
             })
         }
     }));
-    let mut agent = Agent::new(config)
-        .with_context(AgentContext::new().with_tools(vec![tool]).unwrap())
-        .unwrap();
+    let mut agent = Agent::new(AgentOptions {
+        tools: vec![tool],
+        ..options
+    })
+    .unwrap();
     let recorder = Arc::new(Recorder::default());
-    agent.subscribe(recorder.clone());
+    let mut events = Observers::default();
+    events.0.push(recorder.clone());
     let result = agent
-        .prompt(vec![user("go")], CancellationToken::new())
+        .prompt(vec![user("go")])
+        .cancellation(CancellationToken::new())
+        .events(&events)
         .await
         .unwrap();
     assert_eq!(
@@ -170,7 +180,7 @@ async fn per_tool_mode_overrides_global_and_any_sequential_tool_serializes_batch
         ),
         (ToolExecutionMode::Sequential, None, 1),
     ] {
-        let (config, _) = setup(vec![
+        let (options, _) = setup(vec![
             calls(
                 &[
                     ("1", "echo", json!({"text":"a"})),
@@ -197,15 +207,15 @@ async fn per_tool_mode_overrides_global_and_any_sequential_tool_serializes_batch
             }
         });
         tool.mode = override_mode;
-        let mut agent = Agent::new(config.with_tool_execution(global))
-            .with_context(
-                AgentContext::new()
-                    .with_tools(vec![Arc::new(tool)])
-                    .unwrap(),
-            )
-            .unwrap();
+        let mut agent = Agent::new(AgentOptions {
+            tool_scheduling: ToolScheduling::PerTool(global),
+            tools: vec![tool.into()],
+            ..options
+        })
+        .unwrap();
         agent
-            .prompt(vec![user("go")], CancellationToken::new())
+            .prompt(vec![user("go")])
+            .cancellation(CancellationToken::new())
             .await
             .unwrap();
         assert_eq!(
@@ -218,7 +228,7 @@ async fn per_tool_mode_overrides_global_and_any_sequential_tool_serializes_batch
 
 #[tokio::test]
 async fn invalid_unknown_and_failed_tools_become_error_results() {
-    let (config, _) = setup(vec![
+    let (options, _) = setup(vec![
         calls(
             &[
                 ("1", "missing", json!({})),
@@ -230,18 +240,21 @@ async fn invalid_unknown_and_failed_tools_become_error_results() {
         text("done"),
     ]);
     let executed = Arc::new(AtomicUsize::new(0));
-    let tool = Arc::new(tool("echo", {
+    let tool = rpi_agent::RegisteredTool::from(tool("echo", {
         let executed = executed.clone();
         move |_, _| {
             executed.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Err(ToolError::new("execution failed")) })
         }
     }));
-    let mut agent = Agent::new(config)
-        .with_context(AgentContext::new().with_tools(vec![tool]).unwrap())
-        .unwrap();
+    let mut agent = Agent::new(AgentOptions {
+        tools: vec![tool],
+        ..options
+    })
+    .unwrap();
     let result = agent
-        .prompt(vec![user("go")], CancellationToken::new())
+        .prompt(vec![user("go")])
+        .cancellation(CancellationToken::new())
         .await
         .unwrap();
     let results = tool_results(&result.new_messages);
@@ -254,23 +267,26 @@ async fn invalid_unknown_and_failed_tools_become_error_results() {
 
 #[tokio::test]
 async fn length_response_calls_are_settled_without_execution() {
-    let (config, adapter) = setup(vec![
+    let (options, adapter) = setup(vec![
         calls(&[("1", "echo", json!({"text":"a"}))], StopReason::Length),
         text("recovered"),
     ]);
     let executed = Arc::new(AtomicUsize::new(0));
-    let tool = Arc::new(tool("echo", {
+    let tool = rpi_agent::RegisteredTool::from(tool("echo", {
         let executed = executed.clone();
         move |_, _| {
             executed.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(AgentToolResult::text("bad")) })
         }
     }));
-    let mut agent = Agent::new(config)
-        .with_context(AgentContext::new().with_tools(vec![tool]).unwrap())
-        .unwrap();
+    let mut agent = Agent::new(AgentOptions {
+        tools: vec![tool],
+        ..options
+    })
+    .unwrap();
     let result = agent
-        .prompt(vec![user("go")], CancellationToken::new())
+        .prompt(vec![user("go")])
+        .cancellation(CancellationToken::new())
         .await
         .unwrap();
     assert_eq!(executed.load(Ordering::SeqCst), 0);
@@ -285,14 +301,19 @@ async fn failed_stream_keeps_sdk_draft_without_committing_or_executing_it() {
     script.push(ScriptStep::Error(GenerationError::new(
         StreamErrorKind::Truncated,
     )));
-    let (config, _) = setup(vec![script]);
-    let mut agent = Agent::new(config)
-        .with_context(AgentContext::new().with_tools(vec![echo()]).unwrap())
-        .unwrap();
+    let (options, _) = setup(vec![script]);
+    let mut agent = Agent::new(AgentOptions {
+        tools: vec![echo()],
+        ..options
+    })
+    .unwrap();
     let recorder = Arc::new(Recorder::default());
-    agent.subscribe(recorder.clone());
+    let mut events = Observers::default();
+    events.0.push(recorder.clone());
     let error = agent
-        .prompt(vec![user("go")], CancellationToken::new())
+        .prompt(vec![user("go")])
+        .cancellation(CancellationToken::new())
+        .events(&events)
         .await
         .unwrap_err();
     assert!(matches!(error.kind(), AgentErrorKind::Stream(_)));
@@ -324,7 +345,7 @@ async fn cancellation_during_stream_returns_draft_without_failed_history() {
     let mut script = text("partial");
     script.pop();
     script.push(ScriptStep::Barrier(gate));
-    let (config, _) = setup(vec![script]);
+    let (options, _) = setup(vec![script]);
     let token = CancellationToken::new();
     struct CancelOnDelta(CancellationToken);
     impl EventSink for CancelOnDelta {
@@ -344,12 +365,18 @@ async fn cancellation_during_stream_returns_draft_without_failed_history() {
             })
         }
     }
-    let mut agent = Agent::new(config);
+    let mut agent = Agent::new(options).unwrap();
     let recorder = Arc::new(Recorder::default());
-    agent.subscribe(recorder.clone());
-    agent.subscribe(Arc::new(CancelOnDelta(token.clone())));
-    let result = agent.prompt(vec![user("go")], token).await.unwrap();
-    assert_eq!(result.outcome, LoopOutcome::Cancelled);
+    let mut events = Observers::default();
+    events.0.push(recorder.clone());
+    events.0.push(Arc::new(CancelOnDelta(token.clone())));
+    let result = agent
+        .prompt(vec![user("go")])
+        .cancellation(token)
+        .events(&events)
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, RunOutcome::Cancelled);
     assert_eq!(result.new_messages, [user("go")]);
     assert!(agent.state().error().is_none());
     assert!(
@@ -361,7 +388,7 @@ async fn cancellation_during_stream_returns_draft_without_failed_history() {
 
 #[tokio::test]
 async fn sequential_cancellation_settles_unstarted_calls_and_awaits_active_tool() {
-    let (config, adapter) = setup(vec![calls(
+    let (options, adapter) = setup(vec![calls(
         &[
             ("1", "echo", json!({"text":"a"})),
             ("2", "echo", json!({"text":"b"})),
@@ -369,7 +396,7 @@ async fn sequential_cancellation_settles_unstarted_calls_and_awaits_active_tool(
         StopReason::ToolUse,
     )]);
     let executed = Arc::new(AtomicUsize::new(0));
-    let tool = Arc::new(tool("echo", {
+    let tool = rpi_agent::RegisteredTool::from(tool("echo", {
         let executed = executed.clone();
         move |_, cx| {
             let executed = executed.clone();
@@ -381,14 +408,18 @@ async fn sequential_cancellation_settles_unstarted_calls_and_awaits_active_tool(
             })
         }
     }));
-    let mut agent = Agent::new(config.with_tool_execution(ToolExecutionMode::Sequential))
-        .with_context(AgentContext::new().with_tools(vec![tool]).unwrap())
-        .unwrap();
+    let mut agent = Agent::new(AgentOptions {
+        tool_scheduling: ToolScheduling::PerTool(ToolExecutionMode::Sequential),
+        tools: vec![tool],
+        ..options
+    })
+    .unwrap();
     let result = agent
-        .prompt(vec![user("go")], CancellationToken::new())
+        .prompt(vec![user("go")])
+        .cancellation(CancellationToken::new())
         .await
         .unwrap();
-    assert_eq!(result.outcome, LoopOutcome::Cancelled);
+    assert_eq!(result.outcome, RunOutcome::Cancelled);
     assert_eq!(executed.load(Ordering::SeqCst), 1);
     assert_eq!(adapter.calls(), 1);
     let results = tool_results(&result.new_messages);
@@ -400,7 +431,7 @@ async fn sequential_cancellation_settles_unstarted_calls_and_awaits_active_tool(
 
 #[tokio::test]
 async fn subscriber_failure_after_assistant_commit_still_pairs_every_call() {
-    let (config, adapter) = setup(vec![calls(
+    let (options, adapter) = setup(vec![calls(
         &[
             ("1", "echo", json!({"text":"a"})),
             ("2", "echo", json!({"text":"b"})),
@@ -426,19 +457,24 @@ async fn subscriber_failure_after_assistant_commit_still_pairs_every_call() {
         }
     }
     let executed = Arc::new(AtomicUsize::new(0));
-    let tool = Arc::new(tool("echo", {
+    let tool = rpi_agent::RegisteredTool::from(tool("echo", {
         let executed = executed.clone();
         move |_, _| {
             executed.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(AgentToolResult::text("bad")) })
         }
     }));
-    let mut agent = Agent::new(config)
-        .with_context(AgentContext::new().with_tools(vec![tool]).unwrap())
-        .unwrap();
-    agent.subscribe(Arc::new(Fail));
+    let mut agent = Agent::new(AgentOptions {
+        tools: vec![tool],
+        ..options
+    })
+    .unwrap();
+    let mut events = Observers::default();
+    events.0.push(Arc::new(Fail));
     let error = agent
-        .prompt(vec![user("go")], CancellationToken::new())
+        .prompt(vec![user("go")])
+        .cancellation(CancellationToken::new())
+        .events(&events)
         .await
         .unwrap_err();
     assert!(matches!(error.kind(), AgentErrorKind::Subscriber(_)));
@@ -450,29 +486,30 @@ async fn subscriber_failure_after_assistant_commit_still_pairs_every_call() {
 }
 
 #[tokio::test]
-async fn continue_does_not_repeat_old_events_and_reset_clears_queues() {
-    let (config, adapter) = setup(vec![text("one"), text("two")]);
-    let mut agent = Agent::new(config);
-    assert!(agent.continue_run(CancellationToken::new()).await.is_err());
-    agent.replace_messages(vec![user("old")]);
-    let recorder = Arc::new(Recorder::default());
-    agent.subscribe(recorder.clone());
-    let result = agent.continue_run(CancellationToken::new()).await.unwrap();
-    assert_eq!(result.new_messages.len(), 1);
-    assert!(
-        !recorder
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(e, _)| matches!(e, AgentEvent::MessageStart(MessageStart::Complete(_))))
-    );
-    assert!(agent.continue_run(CancellationToken::new()).await.is_err());
-    assert_eq!(adapter.calls(), 1);
-    agent.handle().follow_up(user("new"));
-    let result = agent.continue_run(CancellationToken::new()).await.unwrap();
+async fn prompt_reuses_history_without_reemitting_old_entries_and_reset_clears_queues() {
+    let (options, adapter) = setup(vec![text("one"), text("two")]);
+    let mut agent = Agent::new(AgentOptions {
+        messages: vec![user("old")],
+        ..options
+    })
+    .unwrap();
+    let recorder = Recorder::default();
+    let result = agent.prompt("new").events(&recorder).await.unwrap();
     assert_eq!(result.new_messages.len(), 2);
+    assert_eq!(
+        user_texts(&adapter.requests()[0].context.messages),
+        ["old", "new"]
+    );
+    let old_starts = recorder.0.lock().unwrap().iter().filter(|(event, _)| {
+        matches!(event, AgentEvent::MessageStart(MessageStart::Complete(message)) if **message == user("old"))
+    }).count();
+    assert_eq!(old_starts, 0);
+    agent.prompt("another").await.unwrap();
     assert_eq!(adapter.calls(), 2);
+    assert_eq!(
+        user_texts(&adapter.requests()[1].context.messages),
+        ["old", "new", "another"]
+    );
     agent.handle().steer(user("queued"));
     agent.handle().follow_up(user("queued too"));
     agent.reset();
@@ -491,10 +528,136 @@ fn tools_reject_invalid_names_duplicates_and_schemas() {
     let bad = tool("bad name", |_, _| {
         Box::pin(async { Ok(AgentToolResult::default()) })
     });
-    assert!(AgentContext::new().with_tools(vec![Arc::new(bad)]).is_err());
+    assert!(AgentContext::new().with_tools(vec![bad.into()]).is_err());
     let mut bad = tool("bad", |_, _| {
         Box::pin(async { Ok(AgentToolResult::default()) })
     });
     bad.declaration.parameters = json!({"type":"nonsense"});
-    assert!(AgentContext::new().with_tools(vec![Arc::new(bad)]).is_err());
+    assert!(AgentContext::new().with_tools(vec![bad.into()]).is_err());
+}
+
+mod typed_registration {
+    use super::common::{calls, setup, text, tool_results, user};
+    use rpi_agent::{
+        Agent, AgentContext, AgentOptions, AgentToolResult, BoxFuture, CancellationToken,
+        DynamicTool, Tool, ToolContext, ToolError, ToolExecutionMode,
+    };
+    use rpi_ai::{StopReason, Tool as ToolDeclaration};
+    use schemars::JsonSchema;
+    use serde::Deserialize;
+    use serde_json::json;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Debug, Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    struct EchoParams {
+        text: String,
+    }
+    #[derive(Debug)]
+    struct Echo(Arc<AtomicUsize>);
+    impl Tool for Echo {
+        type Params = EchoParams;
+        fn name(&self) -> &str {
+            "typed"
+        }
+        fn description(&self) -> &str {
+            "Echo a string"
+        }
+        fn execution_mode(&self) -> Option<ToolExecutionMode> {
+            Some(ToolExecutionMode::Sequential)
+        }
+        fn execute(
+            &self,
+            params: EchoParams,
+            _: ToolContext,
+        ) -> BoxFuture<'_, Result<AgentToolResult, ToolError>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(AgentToolResult::text(params.text)) })
+        }
+    }
+    fn dynamic(executed: Arc<AtomicUsize>) -> DynamicTool {
+        DynamicTool::new(ToolDeclaration {
+        name: "dynamic".into(), description: "Double a number".into(),
+        parameters: json!({"type":"object","properties":{"number":{"type":"integer"}},"required":["number"],"additionalProperties":false}),
+    }, move |call, _| {
+        let executed = executed.clone();
+        Box::pin(async move {
+            executed.fetch_add(1, Ordering::SeqCst);
+            Ok(AgentToolResult::text((call.arguments["number"].as_i64().unwrap() * 2).to_string()))
+        })
+    }).with_execution_mode(ToolExecutionMode::Parallel)
+    }
+
+    #[tokio::test]
+    async fn typed_and_dynamic_tools_mix_without_adapters_and_share_validation() {
+        let executed = Arc::new(AtomicUsize::new(0));
+        let context = AgentContext::new()
+            .with_tool(Echo(executed.clone()))
+            .unwrap()
+            .with_dynamic_tool(dynamic(executed.clone()))
+            .unwrap();
+        assert_eq!(
+            context
+                .tools()
+                .iter()
+                .map(|t| t.declaration().name.as_str())
+                .collect::<Vec<_>>(),
+            ["typed", "dynamic"]
+        );
+        assert_eq!(
+            context.tools()[0].execution_mode(),
+            Some(ToolExecutionMode::Sequential)
+        );
+        assert_eq!(
+            context.tools()[1].execution_mode(),
+            Some(ToolExecutionMode::Parallel)
+        );
+        let (options, adapter) = setup(vec![
+            calls(
+                &[
+                    ("1", "typed", json!({"text":"hello"})),
+                    ("2", "dynamic", json!({"number":21})),
+                    ("3", "typed", json!({"text":42})),
+                    ("4", "dynamic", json!({"number":"wrong"})),
+                ],
+                StopReason::ToolUse,
+            ),
+            text("done"),
+        ]);
+        let mut agent = Agent::new(AgentOptions {
+            system_prompt: context.system_prompt().map(str::to_owned),
+            messages: context.messages().to_vec(),
+            tools: context.tools().to_vec(),
+            ..options
+        })
+        .unwrap();
+        agent
+            .prompt(vec![user("run")])
+            .cancellation(CancellationToken::new())
+            .await
+            .unwrap();
+        let results = tool_results(agent.state().context().messages());
+        assert_eq!(results[0].content, "hello");
+        assert_eq!(results[1].content, "42");
+        assert!(
+            results[2..]
+                .iter()
+                .all(|r| r.is_error && r.content.contains("invalid tool arguments"))
+        );
+        assert_eq!(executed.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            adapter.requests()[0].context.tools,
+            context
+                .tools()
+                .iter()
+                .map(|t| t.declaration().clone())
+                .collect::<Vec<_>>()
+        );
+        // Both authoring entrances enforce uniqueness across the entire mixed set.
+        assert!(context.clone().with_tool(Echo(executed.clone())).is_err());
+        assert!(context.with_dynamic_tool(dynamic(executed)).is_err());
+    }
 }

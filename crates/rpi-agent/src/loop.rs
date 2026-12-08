@@ -1,9 +1,22 @@
+//! 一次 Run 可包含多轮 Turn；每轮包含一次模型生成尝试和可选的工具批次。
+//!
+//! 执行主线：入口校验 → AgentStart → PreparingTurn → Generating
+//! → 可选的 ExecutingTools → FinishingTurn → 下一轮 PreparingTurn 或结束 Run。
+//! FinishingTurn 先处理失败与取消，再按 steering、工具续轮、follow-up、
+//! hook 强制继续的顺序决定是否续轮；模型流失败可经重试策略回到 PreparingTurn。
+//!
+//! AgentState 保存已提交历史；各阶段只携带推进所需的数据。
+//! ExecutionSink 确认执行事实后才能推进，EventSink 则负责观察通知。
+//! 取消或失败后仍须等待已启动工具收尾，再发送 AgentEnd 并返回。
+
 use crate::{
-    AgentContext, AgentError, AgentErrorKind, AgentEvent, AgentLoopConfig, AgentMessage,
-    AgentState, AgentTool, AgentToolResult, AgentTurnContext, BoxFuture, CancellationToken,
-    EventSink, LoopOutcome, LoopResult, MessageStart, QueueSource, RequestContext, RequestUpdate,
-    ToolCallContext, ToolCallDecision, ToolContext, ToolExecutionMode, ToolUpdateSink,
-    TurnDecision, TurnOutcome,
+    Agent, AgentError, AgentErrorKind, AgentEvent, AgentHooks, AgentInput, AgentMessage,
+    AgentState, AgentToolResult, AgentTurnContext, BoxFuture, CancellationToken, EventSink,
+    ExecutionFact, ExecutionSink, MessageStart, ModelRetryContext, ModelRetryDecision,
+    RegisteredTool, RequestContext, RequestUpdate, RunOutcome, RunResult, ToolCallContext,
+    ToolCallDecision, ToolContext, ToolExecutionMode, ToolResultStage, ToolScheduling,
+    ToolUpdateSink, TurnDecision, TurnOutcome,
+    execution::Committer,
     tool::{self, ToolUpdate},
 };
 use futures::{StreamExt, stream::FuturesUnordered};
@@ -11,70 +24,100 @@ use rpi_ai::{
     AssistantContent, AssistantMessage, Context, Message, RequestControl, StopReason,
     StreamErrorKind, ToolCall, ToolResultMessage,
 };
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    future::IntoFuture,
+    sync::{Arc, atomic::Ordering},
+};
 use tokio::sync::mpsc;
 
-/// Runs new inputs against an application context without creating a persistent agent.
+/// Configures one run, borrowing its agent until the request is dropped or settled.
 ///
-/// Observers receive the current state during each event. The return value only
-/// includes newly committed messages; use an observer to retain hook replacements.
-///
-/// # Errors
-/// Returns validation, generation, hook or subscriber failures with committed messages.
-pub async fn agent_loop(
-    messages: Vec<AgentMessage>,
-    context: AgentContext,
-    config: AgentLoopConfig,
-    queues: &dyn QueueSource,
+/// Creating a request does not change history, consume queues or emit events.
+/// Await it to execute. After cancellation, keep awaiting so tools can settle.
+#[must_use = "a request does nothing until awaited"]
+pub struct AgentLoopRequest<'agent> {
+    agent: &'agent mut Agent,
+    inputs: Option<Vec<AgentMessage>>,
     cancellation: CancellationToken,
-    events: &dyn EventSink,
-) -> Result<LoopResult, AgentError> {
-    let mut state = AgentState::new(context, &config);
-    run(
-        &mut state,
-        config,
-        Some(messages),
-        queues,
-        cancellation,
-        events,
-    )
-    .await
+    events: &'agent dyn EventSink,
+    hooks: Arc<dyn AgentHooks>,
+    execution_sink: Arc<dyn ExecutionSink>,
 }
 
-/// Continues existing context, consuming queued input first if it ends in an assistant.
-///
-/// # Errors
-/// Rejects empty history and assistant-ending history without queued input, and
-/// returns validation, generation, hook or subscriber failures.
-pub async fn agent_loop_continue(
-    context: AgentContext,
-    config: AgentLoopConfig,
-    queues: &dyn QueueSource,
-    cancellation: CancellationToken,
-    events: &dyn EventSink,
-) -> Result<LoopResult, AgentError> {
-    let mut state = AgentState::new(context, &config);
-    run(&mut state, config, None, queues, cancellation, events).await
+impl std::fmt::Debug for AgentLoopRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentLoopRequest")
+            .field("agent", &self.agent)
+            .field("inputs", &self.inputs)
+            .field("cancellation", &self.cancellation)
+            .field("hooks", &self.hooks)
+            .field("execution_sink", &self.execution_sink)
+            .finish_non_exhaustive()
+    }
 }
 
+impl<'agent> AgentLoopRequest<'agent> {
+    pub(crate) fn new(agent: &'agent mut Agent, input: AgentInput) -> Self {
+        let hooks = agent.hooks.clone();
+        Self {
+            agent,
+            inputs: Some(input.0),
+            cancellation: CancellationToken::new(),
+            events: &(),
+            hooks,
+            execution_sink: Arc::new(()),
+        }
+    }
+
+    /// Sets the cancellation token for this run only.
+    pub fn cancellation(mut self, cancellation: CancellationToken) -> Self {
+        self.cancellation = cancellation;
+        self
+    }
+
+    /// Borrows the observer for this run; notifications are awaited in order.
+    pub fn events(mut self, events: &'agent dyn EventSink) -> Self {
+        self.events = events;
+        self
+    }
+
+    /// Replaces the default hook for this run without installing it on the agent.
+    ///
+    /// Context or setting updates explicitly returned by the hook still persist.
+    pub fn hooks(mut self, hooks: Arc<dyn AgentHooks>) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
+    /// Binds the single execution owner for this run; the default accepts all facts.
+    pub fn execution_sink(mut self, sink: Arc<dyn ExecutionSink>) -> Self {
+        self.execution_sink = sink;
+        self
+    }
+}
+
+impl<'agent> IntoFuture for AgentLoopRequest<'agent> {
+    type Output = Result<RunResult, AgentError>;
+    type IntoFuture = BoxFuture<'agent, Self::Output>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(AgentLoopDriver::agent_loop(self))
+    }
+}
+
+// 即使调用方直接丢弃执行 future，也要释放运行标记；正常取消仍应继续 await 收尾。
 struct RunningState<'a>(&'a mut AgentState);
 impl Drop for RunningState<'_> {
     fn drop(&mut self) {
         self.0.is_running = false;
     }
 }
-pub(crate) async fn run(
-    state: &mut AgentState,
-    config: AgentLoopConfig,
-    inputs: Option<Vec<AgentMessage>>,
-    queues: &dyn QueueSource,
-    cancellation: CancellationToken,
-    events: &dyn EventSink,
-) -> Result<LoopResult, AgentError> {
+/// 在运行启动前检查入口；拒绝请求时不消费队列、不修改状态，也不发送事件。
+fn validate(state: &AgentState, inputs: Option<&[AgentMessage]>) -> Result<(), AgentError> {
     if state.is_running {
         return Err(crate::error::invalid("agent is already running"));
     }
-    if inputs.as_ref().is_some_and(Vec::is_empty) {
+    if inputs.is_some_and(|messages| messages.is_empty()) {
         return Err(crate::error::invalid(
             "prompt requires at least one message",
         ));
@@ -83,47 +126,181 @@ pub(crate) async fn run(
         return Err(crate::error::invalid("cannot continue empty history"));
     }
     tool::validate_tools(&state.context.tools)
-        .map_err(|e| AgentError::new(AgentErrorKind::Tools(e)))?;
-    state.is_running = true;
-    state.error = None;
-    let running = RunningState(state);
-    let mut runtime = Runtime {
-        state: running.0,
-        config,
-        queues,
-        cancellation,
-        events,
-        new_messages: Vec::new(),
-        delivery_failed: false,
-        generation_active: false,
-    };
-    let result = runtime.drive(inputs).await;
-    let mut result = result.map_err(|e| runtime.enrich(e));
-    runtime.state.is_running = false;
-    runtime.state.error = result.as_ref().err().cloned();
-    if let Err(error) = runtime.emit(AgentEvent::AgentEnd(result.clone())).await {
-        let error = runtime.enrich(error);
-        runtime.state.error = Some(error.clone());
-        result = Err(error);
-    }
-    result
+        .map_err(|error| AgentError::new(AgentErrorKind::Tools(error)))
 }
 
-struct Runtime<'a> {
+/// 选择首轮输入；以 assistant 结尾的历史必须先取得排队输入才能继续。
+fn initial_inputs(
+    state: &AgentState,
+    inputs: Option<Vec<AgentMessage>>,
+    queues: &crate::AgentHandle,
+) -> Result<AgentLoopPreparation, AgentError> {
+    let requires_input = inputs.is_none()
+        && matches!(
+            state
+                .context
+                .messages
+                .iter()
+                .rev()
+                .find_map(|message| match message {
+                    AgentMessage::Model(message) => Some(message),
+                    _ => None,
+                }),
+            Some(Message::Assistant(_))
+        );
+    if !requires_input {
+        return Ok(AgentLoopPreparation::Initial {
+            inputs: inputs.unwrap_or_default(),
+            poll_steering: true,
+        });
+    }
+    // Assistant-ending continue must select input before the run can be valid.
+    let mut inputs = queues.take_steering();
+    if inputs.is_empty() {
+        inputs = queues.take_follow_up();
+        if inputs.is_empty() {
+            return Err(crate::error::invalid(
+                "assistant-ending history requires queued input",
+            ));
+        }
+    }
+    Ok(AgentLoopPreparation::Initial {
+        inputs,
+        poll_steering: false,
+    })
+}
+
+/// 每个阶段返回下一阶段或终止结果，由唯一的驱动循环推进。
+enum AgentLoopPhase {
+    /// 选择输入、执行准备 hook，构造本轮模型上下文。
+    PreparingTurn(AgentLoopPreparation),
+    /// 消费模型流；完整回复提交后，按是否包含工具调用分流。
+    Generating(Context),
+    /// 执行或合成整批工具结果，等待已启动工具完成并补齐历史。
+    ExecutingTools(Box<ToolBatch>),
+    /// 收尾本轮，决定重试、常规续轮或结束整个 Run。
+    FinishingTurn(TurnOutcome),
+}
+
+/// 区分轮次来源，避免重试重复消费输入，或续轮重复读取已选中的 steering。
+enum AgentLoopPreparation {
+    /// 首轮跳过 prepare_next_turn；入口可能已经选好排队输入。
+    Initial {
+        inputs: Vec<AgentMessage>,
+        // false 表示已在入口选好输入，本轮不再补读 steering。
+        poll_steering: bool,
+    },
+    /// 使用已提交历史重建请求；不追加输入、不读队列、不调用 prepare_next_turn。
+    Retry,
+    /// 常规续轮先调用 prepare_next_turn，再追加选中输入和 hook 返回的消息。
+    Next {
+        inputs: Vec<AgentMessage>,
+        previous: Box<AgentTurnContext>,
+        // 尚未选中 steering 时，允许补读准备 hook 执行期间到达的指令。
+        poll_steering: bool,
+    },
+}
+
+enum AgentLoopTransition {
+    Next(AgentLoopPhase),
+    Terminal(Result<RunOutcome, AgentError>),
+}
+
+struct ToolBatch {
+    assistant: AssistantMessage,
+    calls: Vec<ToolCall>,
+    // An observer can fail after the assistant was accepted. Its calls still
+    // need synthetic results, even though their implementations must not start.
+    error: Option<AgentError>,
+}
+
+struct AgentLoopDriver<'a> {
     state: &'a mut AgentState,
-    config: AgentLoopConfig,
-    queues: &'a dyn QueueSource,
+    client: &'a rpi_ai::Client,
+    tool_execution: ToolScheduling,
+    hooks: Arc<dyn crate::AgentHooks>,
+    queues: &'a crate::AgentHandle,
     cancellation: CancellationToken,
     events: &'a dyn EventSink,
     new_messages: Vec<AgentMessage>,
     delivery_failed: bool,
-    generation_active: bool,
+    step_count: usize,
+    retry_count: usize,
+    commits: Committer,
 }
-impl Runtime<'_> {
+impl AgentLoopDriver<'_> {
+    /// 管理 Run 生命周期：先校验，再驱动阶段循环，最后统一更新状态和发送 AgentEnd。
+    async fn agent_loop(request: AgentLoopRequest<'_>) -> Result<RunResult, AgentError> {
+        let AgentLoopRequest {
+            agent,
+            inputs,
+            cancellation,
+            events,
+            hooks,
+            execution_sink,
+        } = request;
+        let state = &mut agent.state;
+        validate(state, inputs.as_deref())?;
+        let preparation = initial_inputs(state, inputs, &agent.handle)?;
+        state.is_running = true;
+        state.error = None;
+        let running = RunningState(state);
+        let mut driver = AgentLoopDriver {
+            state: running.0,
+            client: &agent.client,
+            tool_execution: agent.tool_scheduling,
+            hooks,
+            queues: &agent.handle,
+            cancellation,
+            events,
+            new_messages: Vec::new(),
+            delivery_failed: false,
+            step_count: 0,
+            retry_count: 0,
+            commits: Committer::new(execution_sink),
+        };
+        let result = 'execution: {
+            if let Err(error) = driver.emit(AgentEvent::AgentStart).await {
+                break 'execution Err(error);
+            }
+            let mut phase = AgentLoopPhase::PreparingTurn(preparation);
+            loop {
+                let transition: AgentLoopTransition = match phase {
+                    AgentLoopPhase::PreparingTurn(plan) => driver.prepare_turn(plan).await,
+                    AgentLoopPhase::Generating(request) => driver.generate(request).await,
+                    AgentLoopPhase::ExecutingTools(batch) => driver.execute_tools(*batch).await,
+                    AgentLoopPhase::FinishingTurn(outcome) => driver.finish_turn(outcome).await,
+                };
+                match transition {
+                    AgentLoopTransition::Next(next) => phase = next,
+                    AgentLoopTransition::Terminal(result) => break 'execution result,
+                }
+            }
+        };
+        // Terminal 只结束阶段循环；所有出口仍在此补齐运行结果和 AgentEnd。
+        let mut result = result
+            .map(|outcome| RunResult {
+                new_messages: driver.new_messages.clone(),
+                outcome,
+            })
+            .map_err(|error| driver.enrich(error));
+        driver.state.is_running = false;
+        driver.state.error = result.as_ref().err().cloned();
+        if let Err(error) = driver.emit(AgentEvent::AgentEnd(result.clone())).await
+            && !matches!(&result, Err(error) if matches!(error.kind(), AgentErrorKind::Commit(_)))
+        {
+            let error = driver.enrich(error);
+            driver.state.error = Some(error.clone());
+            result = Err(error);
+        }
+        result
+    }
+
     fn enrich(&self, mut error: AgentError) -> AgentError {
         error.new_messages = self.new_messages.clone();
         error
     }
+    /// 观察者首次失败后停止投递，工具收尾和可靠提交仍由各阶段继续推进。
     async fn emit(&mut self, event: AgentEvent) -> Result<(), AgentError> {
         if self.delivery_failed {
             return Ok(());
@@ -134,7 +311,20 @@ impl Runtime<'_> {
         }
         Ok(())
     }
+    /// 先由执行所有者确认，再写入历史，最后通知观察者；通知失败时消息已提交。
     async fn commit(&mut self, message: AgentMessage) -> Result<(), AgentError> {
+        self.commits
+            .commit(ExecutionFact::Message(&message))
+            .await
+            .map_err(|error| AgentError::new(AgentErrorKind::Commit(error)))?;
+        if let AgentMessage::Model(Message::Assistant(assistant)) = &message {
+            self.state
+                .pending_tool_calls
+                .extend(assistant.content.iter().filter_map(|block| match block {
+                    AssistantContent::ToolCall(call) => Some(call.id.clone()),
+                    _ => None,
+                }));
+        }
         self.state.context.messages.push(message.clone());
         self.new_messages.push(message.clone());
         self.emit(AgentEvent::MessageEnd(message)).await
@@ -167,119 +357,74 @@ impl Runtime<'_> {
         }
         Ok(())
     }
-    async fn drive(&mut self, inputs: Option<Vec<AgentMessage>>) -> Result<LoopResult, AgentError> {
-        self.emit(AgentEvent::AgentStart).await?;
-        let continuing = inputs.is_none();
-        let mut inputs = inputs.unwrap_or_default();
-        let mut steering_selected;
-        if continuing
-            && matches!(
-                self.state
-                    .context
-                    .messages
-                    .iter()
-                    .rev()
-                    .find_map(|m| match m {
-                        AgentMessage::Model(m) => Some(m),
-                        _ => None,
-                    }),
-                Some(Message::Assistant(_))
-            )
-        {
-            inputs = self.queues.take_steering().await;
-            steering_selected = !inputs.is_empty();
-            if inputs.is_empty() {
-                inputs = self.queues.take_follow_up().await;
+    fn failed_turn(&mut self, error: AgentError) -> TurnOutcome {
+        let error = self.enrich(error);
+        self.state.error = Some(error.clone());
+        TurnOutcome::Failed(error)
+    }
+
+    /// PreparingTurn：按来源选择输入；TurnStart 前退出直接结束 Run，之后退出需收尾本轮。
+    async fn prepare_turn(&mut self, preparation: AgentLoopPreparation) -> AgentLoopTransition {
+        let inputs = match preparation {
+            AgentLoopPreparation::Initial {
+                mut inputs,
+                poll_steering,
+            } => {
+                // Initial steering is consumed after AgentStart, before cancellation.
+                if poll_steering {
+                    inputs.extend(self.queues.take_steering());
+                }
+                inputs
             }
-            if inputs.is_empty() {
-                return Err(crate::error::invalid(
-                    "assistant-ending history requires queued input",
-                ));
-            }
-        } else {
-            let steering = self.queues.take_steering().await;
-            steering_selected = !steering.is_empty();
-            inputs.extend(steering);
-        }
-        let mut previous = None;
-        loop {
-            if self.cancellation.is_cancelled() {
-                return Ok(self.result(LoopOutcome::Cancelled));
-            }
-            if let Some(turn) = previous.take() {
-                let update = self
-                    .config
+            AgentLoopPreparation::Retry => Vec::new(),
+            AgentLoopPreparation::Next {
+                mut inputs,
+                previous,
+                poll_steering,
+            } => {
+                if self.cancellation.is_cancelled() {
+                    return AgentLoopTransition::Terminal(Ok(RunOutcome::Cancelled));
+                }
+                let update = match self
                     .hooks
-                    .prepare_next_turn(turn, self.cancellation.clone())
+                    .prepare_next_turn(*previous, self.cancellation.clone())
                     .await
-                    .map_err(|e| AgentError::new(AgentErrorKind::Hook(e)))?;
-                self.update(update.request)?;
-                inputs.extend(update.messages);
-                if !steering_selected {
-                    let steering = self.queues.take_steering().await;
-                    inputs.extend(steering);
-                }
-            }
-            let performed = self.turn(std::mem::take(&mut inputs)).await;
-            let mut outcome = match performed {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    let error = self.enrich(error);
-                    self.state.error = Some(error.clone());
-                    if self.generation_active {
-                        self.generation_active = false;
-                        let _ = self.emit(AgentEvent::MessageFailed(error.clone())).await;
+                {
+                    Ok(update) => update,
+                    Err(error) => {
+                        return AgentLoopTransition::Terminal(Err(AgentError::new(
+                            AgentErrorKind::Hook(error),
+                        )));
                     }
-                    TurnOutcome::Failed(error)
+                };
+                if let Err(error) = self.update(update.request) {
+                    return AgentLoopTransition::Terminal(Err(error));
                 }
-            };
-            let decision = match self
-                .config
-                .hooks
-                .finish_turn(
-                    self.turn_context(outcome.clone()),
-                    self.cancellation.clone(),
-                )
-                .await
-            {
-                Ok(decision) => decision,
-                Err(error) => {
-                    let error = self.enrich(AgentError::new(AgentErrorKind::Hook(error)));
-                    self.state.error = Some(error.clone());
-                    outcome = TurnOutcome::Failed(error);
-                    TurnDecision::End
+                inputs.extend(update.messages);
+                if poll_steering {
+                    inputs.extend(self.queues.take_steering());
                 }
-            };
-            self.emit(AgentEvent::TurnEnd(outcome.clone())).await?;
-            if let TurnOutcome::Failed(error) = outcome {
-                return Err(error);
+                inputs
             }
-            if self.cancellation.is_cancelled() || matches!(outcome, TurnOutcome::Cancelled { .. })
-            {
-                return Ok(self.result(LoopOutcome::Cancelled));
-            }
-            if decision == TurnDecision::End {
-                return Ok(self.result(LoopOutcome::EndedByHook));
-            }
-            inputs = self.queues.take_steering().await;
-            steering_selected = !inputs.is_empty();
-            let tool_continuation = matches!(&outcome, TurnOutcome::Completed { tool_results, .. } if !tool_results.is_empty() && !tool_results.iter().all(|r| r.terminate));
-            if inputs.is_empty() && !tool_continuation {
-                inputs = self.queues.take_follow_up().await;
-            }
-            if inputs.is_empty() && !tool_continuation && decision != TurnDecision::Continue {
-                return Ok(self.result(LoopOutcome::Completed));
-            }
-            previous = Some(self.turn_context(outcome));
+        };
+        // Preparation before TurnStart has no turn lifecycle to finish.
+        if self.cancellation.is_cancelled() {
+            return AgentLoopTransition::Terminal(Ok(RunOutcome::Cancelled));
         }
+        let phase = match self.prepare_request(inputs).await {
+            Ok(Some(request)) => AgentLoopPhase::Generating(request),
+            Ok(None) => AgentLoopPhase::FinishingTurn(TurnOutcome::Cancelled { partial: None }),
+            Err(error) => AgentLoopPhase::FinishingTurn(self.failed_turn(error)),
+        };
+        AgentLoopTransition::Next(phase)
     }
-    fn result(&self, outcome: LoopOutcome) -> LoopResult {
-        LoopResult {
-            new_messages: self.new_messages.clone(),
-            outcome,
-        }
-    }
-    async fn turn(&mut self, inputs: Vec<AgentMessage>) -> Result<TurnOutcome, AgentError> {
+
+    /// 开始本轮并提交输入，随后执行请求准备、上下文变换和模型消息转换。
+    /// 返回 None 表示准备期间取消，此时本轮已开始，仍需进入 FinishingTurn。
+    async fn prepare_request(
+        &mut self,
+        inputs: Vec<AgentMessage>,
+    ) -> Result<Option<Context>, AgentError> {
         self.emit(AgentEvent::TurnStart).await?;
         for input in inputs {
             self.append(input).await?;
@@ -290,14 +435,13 @@ impl Runtime<'_> {
             options: self.state.options.clone(),
         };
         let update = self
-            .config
             .hooks
             .prepare_request(request, self.cancellation.clone())
             .await
             .map_err(|e| AgentError::new(AgentErrorKind::Hook(e)))?;
         self.update(update)?;
+        // prepare_request 的显式更新持久写回 state；后续两步只构造本次请求的消息副本。
         let messages = self
-            .config
             .hooks
             .transform_context(
                 self.state.context.messages.clone(),
@@ -306,15 +450,14 @@ impl Runtime<'_> {
             .await
             .map_err(|e| AgentError::new(AgentErrorKind::Hook(e)))?;
         let messages = self
-            .config
             .hooks
             .convert_to_llm(messages, self.cancellation.clone())
             .await
             .map_err(|e| AgentError::new(AgentErrorKind::Hook(e)))?;
         if self.cancellation.is_cancelled() {
-            return Ok(TurnOutcome::Cancelled { partial: None });
+            return Ok(None);
         }
-        let context = Context {
+        Ok(Some(Context {
             system_prompt: self.state.context.system_prompt.clone(),
             messages,
             tools: self
@@ -324,12 +467,86 @@ impl Runtime<'_> {
                 .iter()
                 .map(|t| t.declaration().clone())
                 .collect(),
+        }))
+    }
+
+    /// Generating：完整 assistant 回复才能进入历史并触发工具；失败草稿仅用于诊断。
+    async fn generate(&mut self, request: Context) -> AgentLoopTransition {
+        if let Err(error) = self
+            .emit(AgentEvent::MessageStart(MessageStart::Assistant))
+            .await
+        {
+            return AgentLoopTransition::Next(AgentLoopPhase::FinishingTurn(
+                self.failed_turn(error),
+            ));
+        }
+        let assistant = match self.receive_assistant(request).await {
+            Ok(assistant) => assistant,
+            Err(error) => {
+                let cancelled = matches!(error.kind(), AgentErrorKind::Stream(stream)
+                    if stream.kind() == StreamErrorKind::Cancelled);
+                let error = self.enrich(error);
+                if !cancelled {
+                    self.state.error = Some(error.clone());
+                }
+                let notification = self.emit(AgentEvent::MessageFailed(error.clone())).await;
+                let outcome = if cancelled {
+                    match notification {
+                        Ok(()) => TurnOutcome::Cancelled {
+                            partial: error.partial().cloned(),
+                        },
+                        Err(error) => self.failed_turn(error),
+                    }
+                } else {
+                    TurnOutcome::Failed(error)
+                };
+                return AgentLoopTransition::Next(AgentLoopPhase::FinishingTurn(outcome));
+            }
         };
-        self.emit(AgentEvent::MessageStart(MessageStart::Assistant))
-            .await?;
-        self.generation_active = true;
+        let calls: Vec<_> = assistant
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                AssistantContent::ToolCall(call) => Some(call.clone()),
+                _ => None,
+            })
+            .collect();
+        // 区分提交屏障失败与提交后的通知失败：前者不执行工具，后者仍须补齐工具结果。
+        let committed_count = self.new_messages.len();
+        let error = self
+            .commit(AgentMessage::Model(Message::Assistant(assistant.clone())))
+            .await
+            .err();
+        if self.new_messages.len() == committed_count {
+            return AgentLoopTransition::Next(AgentLoopPhase::FinishingTurn(self.failed_turn(
+                error.expect("failed execution barrier prevented assistant insertion"),
+            )));
+        }
+        if calls.is_empty() {
+            let outcome = match error {
+                Some(error) => self.failed_turn(error),
+                None => TurnOutcome::Completed {
+                    assistant,
+                    tool_results: Vec::new(),
+                },
+            };
+            AgentLoopTransition::Next(AgentLoopPhase::FinishingTurn(outcome))
+        } else {
+            AgentLoopTransition::Next(AgentLoopPhase::ExecutingTools(Box::new(ToolBatch {
+                assistant,
+                calls,
+                error,
+            })))
+        }
+    }
+
+    /// 转发流增量供观察，最终由 finish 验证并取得完整消息；此处不写历史。
+    async fn receive_assistant(
+        &mut self,
+        context: Context,
+    ) -> Result<AssistantMessage, AgentError> {
+        self.step_count = self.step_count.saturating_add(1);
         let mut stream = self
-            .config
             .client
             .stream(
                 &self.state.model,
@@ -342,50 +559,143 @@ impl Runtime<'_> {
             )
             .map_err(|e| AgentError::new(AgentErrorKind::Request(e)))?;
         while let Some(event) = stream.next().await {
-            match event {
-                Ok(event) => self.emit(AgentEvent::MessageUpdate(event)).await?,
-                Err(error) if error.kind() == StreamErrorKind::Cancelled => {
-                    let agent_error =
-                        self.enrich(AgentError::new(AgentErrorKind::Stream(error.clone())));
-                    self.generation_active = false;
-                    self.emit(AgentEvent::MessageFailed(agent_error)).await?;
-                    return Ok(TurnOutcome::Cancelled {
-                        partial: Some(error.into_partial()),
-                    });
-                }
-                Err(error) => return Err(AgentError::new(AgentErrorKind::Stream(error))),
-            }
+            let event = event.map_err(|error| AgentError::new(AgentErrorKind::Stream(error)))?;
+            self.emit(AgentEvent::MessageUpdate(event)).await?;
         }
-        let assistant = stream
+        stream
             .finish()
             .await
-            .map_err(|e| AgentError::new(AgentErrorKind::Stream(e)))?;
-        let calls: Vec<_> = assistant
-            .content
-            .iter()
-            .filter_map(|b| match b {
-                AssistantContent::ToolCall(call) => Some(call.clone()),
-                _ => None,
-            })
-            .collect();
-        self.state
-            .pending_tool_calls
-            .extend(calls.iter().map(|c| c.id.clone()));
-        self.generation_active = false;
-        let commit_error = self
-            .commit(AgentMessage::Model(Message::Assistant(assistant.clone())))
-            .await
-            .err();
-        let (tool_results, error) = self.tools(&assistant, calls, commit_error).await;
-        if let Some(error) = error {
-            return Err(error);
-        }
-        Ok(TurnOutcome::Completed {
-            assistant,
-            tool_results,
-        })
+            .map_err(|error| AgentError::new(AgentErrorKind::Stream(error)))
     }
 
+    /// FinishingTurn：检查提交失败 → finish hook → TurnEnd → 失败/取消判断 → 续轮选择。
+    async fn finish_turn(&mut self, mut outcome: TurnOutcome) -> AgentLoopTransition {
+        // A failed barrier bypasses policy, turn notifications and retries. The
+        // ExecutingTools phase has already awaited every started implementation.
+        if let Some(error) = self.commits.failure().await {
+            return AgentLoopTransition::Terminal(Err(AgentError::new(AgentErrorKind::Commit(
+                error,
+            ))));
+        }
+        let decision = match self
+            .hooks
+            .finish_turn(
+                self.turn_context(outcome.clone()),
+                self.cancellation.clone(),
+            )
+            .await
+        {
+            Ok(decision) => decision,
+            Err(error) => {
+                outcome = self.failed_turn(AgentError::new(AgentErrorKind::Hook(error)));
+                TurnDecision::End
+            }
+        };
+        if let Err(error) = self.emit(AgentEvent::TurnEnd(outcome.clone())).await {
+            return AgentLoopTransition::Terminal(Err(error));
+        }
+        if let TurnOutcome::Failed(error) = outcome {
+            return self.failed_decision(error, decision).await;
+        }
+        self.retry_count = 0;
+        if self.cancellation.is_cancelled() || matches!(outcome, TurnOutcome::Cancelled { .. }) {
+            return AgentLoopTransition::Terminal(Ok(RunOutcome::Cancelled));
+        }
+        if decision == TurnDecision::End {
+            return AgentLoopTransition::Terminal(Ok(RunOutcome::EndedByHook));
+        }
+        // 优先级：steering > 工具自动续轮 > follow-up > hook 强制继续。
+        // 工具结果已在历史中，工具续轮无需追加输入；仅当所有结果都 terminate 才停止自动续轮。
+        let mut inputs = self.queues.take_steering();
+        let poll_steering = inputs.is_empty();
+        let tool_continuation = matches!(&outcome, TurnOutcome::Completed { tool_results, .. }
+            if !tool_results.is_empty() && !tool_results.iter().all(|result| result.terminate));
+        if inputs.is_empty() && !tool_continuation {
+            inputs = self.queues.take_follow_up();
+        }
+        if inputs.is_empty() && !tool_continuation && decision != TurnDecision::Continue {
+            return AgentLoopTransition::Terminal(Ok(RunOutcome::Completed));
+        }
+        AgentLoopTransition::Next(AgentLoopPhase::PreparingTurn(AgentLoopPreparation::Next {
+            inputs,
+            previous: Box::new(self.turn_context(outcome)),
+            poll_steering,
+        }))
+    }
+
+    /// 失败轮只能按约定转为取消，或由 retry_model 允许重试模型流；Continue 不能抹掉错误。
+    async fn failed_decision(
+        &mut self,
+        error: AgentError,
+        decision: TurnDecision,
+    ) -> AgentLoopTransition {
+        if self.cancellation.is_cancelled()
+            && matches!(
+                error.kind(),
+                AgentErrorKind::Hook(_) | AgentErrorKind::Stream(_)
+            )
+        {
+            return AgentLoopTransition::Terminal(Ok(RunOutcome::Cancelled));
+        }
+        if decision != TurnDecision::End
+            && let AgentErrorKind::Stream(stream) = error.kind()
+        {
+            let retry = match self
+                .hooks
+                .retry_model(
+                    ModelRetryContext {
+                        error: stream.clone(),
+                        retries: self.retry_count,
+                    },
+                    self.cancellation.clone(),
+                )
+                .await
+            {
+                Ok(retry) => retry,
+                Err(error) => {
+                    return AgentLoopTransition::Terminal(Err(AgentError::new(
+                        AgentErrorKind::Hook(error),
+                    )));
+                }
+            };
+            if self.cancellation.is_cancelled() {
+                return AgentLoopTransition::Terminal(Ok(RunOutcome::Cancelled));
+            }
+            if retry == ModelRetryDecision::Retry {
+                self.retry_count = self.retry_count.saturating_add(1);
+                if let Err(error) = self
+                    .emit(AgentEvent::ModelRetry {
+                        retry: self.retry_count,
+                        error: stream.clone(),
+                    })
+                    .await
+                {
+                    return AgentLoopTransition::Terminal(Err(error));
+                }
+                // 失败轮已发 TurnEnd；重试重新发 TurnStart，但不重放已提交输入或工具。
+                self.state.error = None;
+                return AgentLoopTransition::Next(AgentLoopPhase::PreparingTurn(
+                    AgentLoopPreparation::Retry,
+                ));
+            }
+        }
+        AgentLoopTransition::Terminal(Err(error))
+    }
+
+    /// ExecutingTools：整批结算完毕后才交给 FinishingTurn，错误也不能提前丢下已启动工具。
+    async fn execute_tools(&mut self, batch: ToolBatch) -> AgentLoopTransition {
+        let (tool_results, error) = self.tools(&batch.assistant, batch.calls, batch.error).await;
+        let outcome = match error {
+            Some(error) => self.failed_turn(error),
+            None => TurnOutcome::Completed {
+                assistant: batch.assistant,
+                tool_results,
+            },
+        };
+        AgentLoopTransition::Next(AgentLoopPhase::FinishingTurn(outcome))
+    }
+
+    /// 调度整批调用，以原始下标收集结果；完成通知按完成顺序，历史按调用顺序。
     async fn tools(
         &mut self,
         assistant: &AssistantMessage,
@@ -395,16 +705,20 @@ impl Runtime<'_> {
         if calls.is_empty() {
             return (Vec::new(), error);
         }
-        let sequential = calls.iter().any(|c| {
-            self.state
-                .context
-                .tools
-                .iter()
-                .find(|t| t.declaration().name == c.name)
-                .and_then(|t| t.execution_mode())
-                .unwrap_or(self.config.tool_execution)
-                == ToolExecutionMode::Sequential
-        });
+        // 任一工具要求顺序执行时，整个批次串行，避免与其他工具的副作用交错。
+        let sequential = match self.tool_execution {
+            ToolScheduling::Sequential => true,
+            ToolScheduling::PerTool(default) => calls.iter().any(|c| {
+                self.state
+                    .context
+                    .tools
+                    .iter()
+                    .find(|t| t.declaration().name == c.name)
+                    .and_then(|t| t.execution_mode())
+                    .unwrap_or(default)
+                    == ToolExecutionMode::Sequential
+            }),
+        };
         let (sender, mut updates) = mpsc::unbounded_channel();
         let mut running: FuturesUnordered<BoxFuture<'_, FinishedTool>> = FuturesUnordered::new();
         let mut results = vec![None; calls.len()];
@@ -415,30 +729,32 @@ impl Runtime<'_> {
             {
                 error.get_or_insert(e);
             }
+            // 批次失败后不启动后续实现，仍为剩余调用合成结果以完成配对。
             let prepared = if error.is_some() {
-                Prepared::Result(AgentToolResult::error(
+                PreparedTool::Result(AgentToolResult::error(
                     "tool skipped because the run failed",
                 ))
             } else {
                 self.prepare_tool(assistant, call).await
             };
             match prepared {
-                Prepared::Failure(e) => {
+                PreparedTool::Failure(e) => {
                     let result = AgentToolResult::error(e.to_string());
                     error.get_or_insert(e);
                     self.finish_tool(index, call, result, &mut results, &mut error)
                         .await;
                 }
-                Prepared::Result(result) => {
+                PreparedTool::Result(result) => {
                     self.finish_tool(index, call, result, &mut results, &mut error)
                         .await;
                 }
-                Prepared::Execute(tool, context) => {
+                PreparedTool::Execute(tool, context) => {
                     let future = execute_tool(
                         index,
                         tool,
                         *context,
-                        self.config.hooks.clone(),
+                        self.hooks.clone(),
+                        self.commits.clone(),
                         self.cancellation.clone(),
                         sender.clone(),
                     );
@@ -450,6 +766,7 @@ impl Runtime<'_> {
                 }
             }
         }
+        // 即使取消或已有错误，也要等待所有已启动任务，并处理其进度与最终结果。
         self.drain_tools(&mut running, &mut updates, &mut results, &mut error)
             .await;
         let mut ordered = Vec::with_capacity(calls.len());
@@ -473,12 +790,14 @@ impl Runtime<'_> {
         }
         (ordered, error)
     }
-    async fn prepare_tool(&self, assistant: &AssistantMessage, call: &ToolCall) -> Prepared {
+    /// 依次检查取消、回复截断、工具注册、参数和执行前 hook。
+    /// 普通拒绝转成工具结果供模型读取；配置或 hook 故障则使整轮失败。
+    async fn prepare_tool(&self, assistant: &AssistantMessage, call: &ToolCall) -> PreparedTool {
         if self.cancellation.is_cancelled() {
-            return Prepared::Result(AgentToolResult::error("tool cancelled before execution"));
+            return PreparedTool::Result(AgentToolResult::error("tool cancelled before execution"));
         }
         if assistant.stop_reason == StopReason::Length {
-            return Prepared::Result(AgentToolResult::error(
+            return PreparedTool::Result(AgentToolResult::error(
                 "response reached its output limit; issue the complete tool call again",
             ));
         }
@@ -489,17 +808,19 @@ impl Runtime<'_> {
             .iter()
             .find(|t| t.declaration().name == call.name)
         else {
-            return Prepared::Result(AgentToolResult::error(format!(
+            return PreparedTool::Result(AgentToolResult::error(format!(
                 "unknown tool: {}",
                 call.name
             )));
         };
         let schema = match tool::compile_schema(tool.declaration()) {
             Ok(schema) => schema,
-            Err(error) => return Prepared::Failure(AgentError::new(AgentErrorKind::Tools(error))),
+            Err(error) => {
+                return PreparedTool::Failure(AgentError::new(AgentErrorKind::Tools(error)));
+            }
         };
         if let Err(error) = schema.validate(&serde_json::Value::Object(call.arguments.clone())) {
-            return Prepared::Result(AgentToolResult::error(format!(
+            return PreparedTool::Result(AgentToolResult::error(format!(
                 "invalid tool arguments: {error}"
             )));
         }
@@ -509,21 +830,22 @@ impl Runtime<'_> {
             context: self.state.context.clone(),
         };
         match self
-            .config
             .hooks
             .before_tool_call(context.clone(), self.cancellation.clone())
             .await
         {
-            Ok(ToolCallDecision::Allow) => Prepared::Execute(tool.clone(), Box::new(context)),
+            Ok(ToolCallDecision::Allow) => PreparedTool::Execute(tool.clone(), Box::new(context)),
             Ok(ToolCallDecision::Block { reason, terminate }) => {
-                Prepared::Result(AgentToolResult {
+                PreparedTool::Result(AgentToolResult {
                     terminate,
                     ..AgentToolResult::error(reason)
                 })
             }
-            Err(error) => Prepared::Failure(AgentError::new(AgentErrorKind::Hook(error))),
+            Err(error) => PreparedTool::Failure(AgentError::new(AgentErrorKind::Hook(error))),
         }
     }
+    /// 统一结算真实或合成结果：保存批次结果，提交 Final，再发送 ToolExecutionEnd。
+    /// 对应的 ToolResultMessage 在整批结束后按调用顺序追加到历史。
     async fn finish_tool(
         &mut self,
         index: usize,
@@ -535,6 +857,18 @@ impl Runtime<'_> {
         self.state.pending_tool_calls.remove(&call.id);
         results[index] = Some(result.clone());
         if let Err(e) = self
+            .commits
+            .commit(ExecutionFact::ToolResult {
+                call,
+                result: &result,
+                stage: ToolResultStage::Final,
+            })
+            .await
+        {
+            error.get_or_insert_with(|| AgentError::new(AgentErrorKind::Commit(e)));
+            return;
+        }
+        if let Err(e) = self
             .emit(AgentEvent::ToolExecutionEnd {
                 call: call.clone(),
                 result,
@@ -544,6 +878,7 @@ impl Runtime<'_> {
             error.get_or_insert(e);
         }
     }
+    /// 同时轮询工具任务和进度通道；进度发送方等待 ack，不能只等待工具完成。
     async fn drain_tools(
         &mut self,
         running: &mut FuturesUnordered<BoxFuture<'_, FinishedTool>>,
@@ -572,9 +907,11 @@ impl Runtime<'_> {
         }
     }
 }
-enum Prepared {
+enum PreparedTool {
+    /// 调用被跳过或拒绝，直接使用合成结果，不进入工具实现。
     Result(AgentToolResult),
-    Execute(Arc<dyn AgentTool>, Box<ToolCallContext>),
+    Execute(RegisteredTool, Box<ToolCallContext>),
+    /// 除了给当前调用补结果，还需停止本轮后续的新工具执行。
     Failure(AgentError),
 }
 struct FinishedTool {
@@ -589,11 +926,14 @@ impl Drop for ProgressGuard {
         self.0.close();
     }
 }
+/// 单个真实调用：提交 ToolStarted → 执行实现 → 提交 Raw → after_tool_call。
+/// 返回后由驱动器统一提交 Final；每道屏障失败都阻止其后的操作。
 async fn execute_tool(
     index: usize,
-    tool: Arc<dyn AgentTool>,
+    tool: RegisteredTool,
     context: ToolCallContext,
     hooks: Arc<dyn crate::AgentHooks>,
+    commits: Committer,
     cancellation: CancellationToken,
     sender: mpsc::UnboundedSender<ToolUpdate>,
 ) -> FinishedTool {
@@ -604,6 +944,14 @@ async fn execute_tool(
             call,
             result: AgentToolResult::error("tool cancelled before execution"),
             error: None,
+        };
+    }
+    if let Err(error) = commits.commit(ExecutionFact::ToolStarted(&call)).await {
+        return FinishedTool {
+            index,
+            call,
+            result: AgentToolResult::error(error.to_string()),
+            error: Some(AgentError::new(AgentErrorKind::Commit(error))),
         };
     }
     let progress = ProgressGuard(ToolUpdateSink::new(sender, call.clone()));
@@ -618,6 +966,21 @@ async fn execute_tool(
         .await
         .unwrap_or_else(|e| AgentToolResult::error(e.to_string()));
     drop(progress);
+    if let Err(error) = commits
+        .commit(ExecutionFact::ToolResult {
+            call: &call,
+            result: &result,
+            stage: ToolResultStage::Raw,
+        })
+        .await
+    {
+        return FinishedTool {
+            index,
+            call,
+            result,
+            error: Some(AgentError::new(AgentErrorKind::Commit(error))),
+        };
+    }
     let (result, error) = match hooks.after_tool_call(context, result, cancellation).await {
         Ok(result) => (result, None),
         Err(error) => (
@@ -630,5 +993,131 @@ async fn execute_tool(
         call,
         result,
         error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        Agent, AgentEvent, AgentLoopRequest, AgentMessage, AgentState, BoxFuture, EventSink,
+        SubscriberError,
+    };
+    use rpi_ai::{
+        ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderConfig, StopReason,
+        UserContent, UserMessage,
+        api::scripted::{ScriptStep, ScriptedAdapter},
+        stream::AdapterEvent,
+    };
+    use std::sync::Mutex;
+
+    fn user(text: &str) -> AgentMessage {
+        Message::User(UserMessage {
+            content: vec![UserContent::Text(text.into())],
+        })
+        .into()
+    }
+
+    fn continuation(agent: &mut Agent) -> AgentLoopRequest<'_> {
+        let mut request = agent.prompt(Vec::<AgentMessage>::new());
+        request.inputs = None;
+        request
+    }
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<AgentEvent>>);
+    impl EventSink for Recorder {
+        fn on_event<'a>(
+            &'a self,
+            event: &'a AgentEvent,
+            _: &'a AgentState,
+        ) -> BoxFuture<'a, Result<(), SubscriberError>> {
+            Box::pin(async move {
+                self.0.lock().unwrap().push(event.clone());
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_context_start_validates_before_run_and_preserves_queue_priority() {
+        let script: Vec<_> = [
+            AdapterEvent::BlockStart {
+                index: 0,
+                kind: BlockKind::Text,
+            },
+            AdapterEvent::BlockDelta {
+                index: 0,
+                delta: ContentDelta::Text("reply".into()),
+            },
+            AdapterEvent::BlockEnd {
+                index: 0,
+                replay: None,
+            },
+            AdapterEvent::Done {
+                reason: StopReason::Stop,
+            },
+        ]
+        .into_iter()
+        .map(ScriptStep::Event)
+        .collect();
+        let adapter = ScriptedAdapter::new(ApiKind::OpenAiChat, vec![script; 4]);
+        let model = Model::new("offline", "test", ApiKind::OpenAiChat);
+        let client = Client::builder()
+            .provider(ProviderConfig::new(
+                "offline",
+                "http://localhost/v1",
+                Auth::None,
+            ))
+            .model(model.clone())
+            .adapter(adapter.clone())
+            .build()
+            .unwrap();
+        let mut agent = Agent::new(crate::AgentOptions::new(client, model)).unwrap();
+        let recorder = Recorder::default();
+        assert!(continuation(&mut agent).events(&recorder).await.is_err());
+        assert!(recorder.0.lock().unwrap().is_empty());
+        agent.replace_messages(vec![user("old")]);
+        let result = continuation(&mut agent).events(&recorder).await.unwrap();
+        assert_eq!(result.new_messages.len(), 1);
+        assert!(matches!(
+            result.new_messages[0],
+            AgentMessage::Model(Message::Assistant(_))
+        ));
+        assert!(!recorder.0.lock().unwrap().iter().any(
+            |event| matches!(event, AgentEvent::MessageEnd(message) if message == &user("old"))
+        ));
+        let delivered = recorder.0.lock().unwrap().len();
+        let history = agent.state().context().messages().to_vec();
+        assert!(continuation(&mut agent).events(&recorder).await.is_err());
+        assert_eq!(recorder.0.lock().unwrap().len(), delivered);
+        assert_eq!(agent.state().context().messages(), history);
+        assert!(agent.state().error().is_none());
+        assert!(!agent.state().is_running());
+
+        agent.handle().steer(user("steering"));
+        agent.handle().follow_up(user("follow-up"));
+        struct SteerAtStart(crate::AgentHandle);
+        impl EventSink for SteerAtStart {
+            fn on_event<'a>(
+                &'a self,
+                event: &'a AgentEvent,
+                _: &'a AgentState,
+            ) -> BoxFuture<'a, Result<(), SubscriberError>> {
+                Box::pin(async move {
+                    if matches!(event, AgentEvent::AgentStart) {
+                        self.0.steer(user("late steering"));
+                    }
+                    Ok(())
+                })
+            }
+        }
+        let observer = SteerAtStart(agent.handle());
+        let result = continuation(&mut agent).events(&observer).await.unwrap();
+        assert_eq!(result.new_messages.len(), 6);
+        assert_eq!(result.new_messages[0], user("steering"));
+        assert_eq!(result.new_messages[2], user("late steering"));
+        assert_eq!(result.new_messages[4], user("follow-up"));
+        assert_eq!(adapter.requests()[1].context.messages.len(), 3);
+        assert_eq!(adapter.calls(), 4);
     }
 }
