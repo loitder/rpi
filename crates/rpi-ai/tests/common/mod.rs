@@ -86,7 +86,7 @@ pub fn setup(url: &str, api: ApiKind) -> (Client, Model) {
     };
     model.max_output_tokens = Some(128);
     let client = Client::builder()
-        .provider(ProviderConfig::new(
+        .provider(ProviderOptions::new(
             "fixture",
             url,
             Auth::Bearer(Secret::new("fixture-secret")),

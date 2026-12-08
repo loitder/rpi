@@ -1,4 +1,4 @@
-use crate::{SessionError, SessionSettings, error};
+use crate::{SessionError, WorkspaceOptions, error};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -67,7 +67,7 @@ impl ResourceCatalog {
     ///
     /// # Errors
     /// Missing directories are ignored; malformed or inaccessible resources fail.
-    pub async fn discover(settings: &SessionSettings) -> Result<Self, SessionError> {
+    pub async fn discover(settings: &WorkspaceOptions) -> Result<Self, SessionError> {
         let mut ancestors: Vec<_> = settings.cwd.ancestors().collect();
         ancestors.reverse();
         let mut skill_dirs = Vec::new();

@@ -1,5 +1,5 @@
 use crate::{
-    ContextProjection, PromptSnapshot, RuntimeError, SessionError, SessionSettings, SessionTree,
+    ContextProjection, PromptSnapshot, RuntimeError, SessionError, SessionTree, WorkspaceOptions,
 };
 use rpi_ai::RequestOptions;
 use rpi_protocol::{EntryId, PromptInput, RunId, RunResult};
@@ -49,7 +49,7 @@ pub(crate) enum Command {
         reply: Reply<Vec<PromptInput>>,
     },
     Resources {
-        reply: Reply<(SessionSettings, PromptSnapshot)>,
+        reply: Reply<(WorkspaceOptions, PromptSnapshot)>,
     },
     Options {
         options: RequestOptions,

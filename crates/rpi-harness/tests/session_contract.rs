@@ -3,11 +3,11 @@ mod common;
 use common::Fixture;
 use rpi_agent::{AgentMessage, CancellationToken};
 use rpi_ai::{
-    ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderConfig, StopReason,
+    ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderOptions, StopReason,
     api::scripted::{ScriptStep, ScriptedAdapter},
     stream::AdapterEvent,
 };
-use rpi_harness::SessionSettings;
+use rpi_harness::WorkspaceOptions;
 use rpi_protocol::{DisplayEvent, PromptInput, RunOutcome};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -72,7 +72,7 @@ fn scripted_client(scripts: Vec<Vec<ScriptStep>>) -> (Client, Model, ScriptedAda
     let mut model = Model::new("offline", "test", ApiKind::OpenAiChat);
     model.capabilities.tool_calling = true;
     let client = Client::builder()
-        .provider(ProviderConfig::new(
+        .provider(ProviderOptions::new(
             "offline",
             "http://localhost/v1",
             Auth::None,
@@ -85,7 +85,7 @@ fn scripted_client(scripts: Vec<Vec<ScriptStep>>) -> (Client, Model, ScriptedAda
 }
 
 async fn session(
-    settings: SessionSettings,
+    settings: WorkspaceOptions,
     scripts: Vec<Vec<ScriptStep>>,
 ) -> (Fixture, ScriptedAdapter) {
     let (client, model, adapter) = scripted_client(scripts);
@@ -183,7 +183,7 @@ async fn hook_replaced_parallel_tools_still_execute_serially_and_commit_raw_and_
     });
     let mut extension = rpi_harness::Extension::new("replacement");
     extension.hooks = Some(Arc::new(ReplaceTools(tool)));
-    let mut settings = SessionSettings::new(root.path());
+    let mut settings = WorkspaceOptions::new(root.path());
     settings.extensions.push(extension);
     let (client, model, _) = scripted_client(vec![
         response(&[
@@ -248,7 +248,7 @@ async fn coding_task_reads_edits_writes_and_runs_real_rust_tests_with_memory() {
     std::fs::create_dir(&cwd).unwrap();
     std::fs::write(cwd.join("AGENTS.md"), "Run the Rust tests.").unwrap();
     std::fs::write(cwd.join("lib.rs"), "pub fn value() -> u8 { 41 }\n").unwrap();
-    let (mut session, adapter) = session(SessionSettings::new(&cwd), vec![
+    let (mut session, adapter) = session(WorkspaceOptions::new(&cwd), vec![
         response(&[
             ("read", "read", json!({"path":"lib.rs","offset":1,"limit":1})),
             ("edit", "edit", json!({"path":"lib.rs","old_text":"41","new_text":"42"})),
@@ -314,7 +314,7 @@ async fn file_ranges_unique_edit_and_tool_errors_preserve_original_data() {
     std::fs::write(root.path().join("file"), "a\nb\nc\naaaa\n").unwrap();
     std::fs::write(root.path().join("binary"), [0xff]).unwrap();
     let (mut session, _) = session(
-        SessionSettings::new(root.path()),
+        WorkspaceOptions::new(root.path()),
         vec![
             response(&[
                 ("1", "read", json!({"path":"file","offset":2,"limit":2})),
@@ -375,7 +375,7 @@ async fn truncated_file_and_shell_output_retain_full_artifacts() {
     let root = tempfile::tempdir().unwrap();
     let content = "汉字".repeat(1000);
     std::fs::write(root.path().join("large"), &content).unwrap();
-    let mut settings = SessionSettings::new(root.path());
+    let mut settings = WorkspaceOptions::new(root.path());
     settings.max_output_bytes = 256;
     let (mut session, _) = session(
         settings,
@@ -420,7 +420,7 @@ async fn truncated_file_and_shell_output_retain_full_artifacts() {
 #[tokio::test]
 async fn request_limit_leaves_history_and_final_diagnostics() {
     let root = tempfile::tempdir().unwrap();
-    let mut settings = SessionSettings::new(root.path());
+    let mut settings = WorkspaceOptions::new(root.path());
     settings.max_model_requests = 1;
     let (mut session, adapter) = session(
         settings,
@@ -457,7 +457,7 @@ async fn cancel_during_generation_does_not_commit_or_execute_draft_calls() {
     let mut script = response(&[("1", "write", json!({"path":"never","content":"bad"}))]);
     script.pop();
     script.push(ScriptStep::Barrier(Arc::new(tokio::sync::Notify::new())));
-    let (mut session, _) = session(SessionSettings::new(root.path()), vec![script]).await;
+    let (mut session, _) = session(WorkspaceOptions::new(root.path()), vec![script]).await;
     let token = CancellationToken::new();
     let run = session.prompt(input("go"), token.clone());
     let cancel = async {
@@ -478,7 +478,7 @@ async fn failed_generation_retains_diagnostic_draft_without_executing_calls() {
     script.push(ScriptStep::Error(rpi_ai::error::GenerationError::new(
         rpi_ai::StreamErrorKind::Truncated,
     )));
-    let (mut session, _) = session(SessionSettings::new(root.path()), vec![script]).await;
+    let (mut session, _) = session(WorkspaceOptions::new(root.path()), vec![script]).await;
     let error = session
         .prompt(input("go"), CancellationToken::new())
         .await
@@ -502,7 +502,7 @@ async fn truncated_filtered_and_empty_answers_are_failed_results_with_history() 
         let root = tempfile::tempdir().unwrap();
         let mut script = text(answer);
         *script.last_mut().unwrap() = ScriptStep::Event(AdapterEvent::Done { reason });
-        let (mut session, _) = session(SessionSettings::new(root.path()), vec![script]).await;
+        let (mut session, _) = session(WorkspaceOptions::new(root.path()), vec![script]).await;
         assert!(matches!(
             session
                 .prompt(input("go"), CancellationToken::new())
@@ -537,8 +537,8 @@ async fn independent_sessions_keep_their_cwd_and_history_separate() {
             text("done"),
         ]
     };
-    let (mut left, _) = session(SessionSettings::new(first.path()), script()).await;
-    let (mut right, _) = session(SessionSettings::new(second.path()), script()).await;
+    let (mut left, _) = session(WorkspaceOptions::new(first.path()), script()).await;
+    let (mut right, _) = session(WorkspaceOptions::new(second.path()), script()).await;
     let (a, b) = tokio::join!(
         left.prompt(input("left"), CancellationToken::new()),
         right.prompt(input("right"), CancellationToken::new()),
@@ -561,7 +561,7 @@ async fn independent_sessions_keep_their_cwd_and_history_separate() {
 async fn cancellation_reaps_shell_and_children_and_pairs_unstarted_calls() {
     let root = tempfile::tempdir().unwrap();
     let (mut session, adapter) = session(
-        SessionSettings::new(root.path()),
+        WorkspaceOptions::new(root.path()),
         vec![response(&[
             (
                 "1",
@@ -624,7 +624,7 @@ async fn cancellation_reaps_shell_and_children_and_pairs_unstarted_calls() {
 #[tokio::test]
 async fn timeout_is_a_tool_error_and_background_children_do_not_hold_pipes_open() {
     let root = tempfile::tempdir().unwrap();
-    let mut settings = SessionSettings::new(root.path());
+    let mut settings = WorkspaceOptions::new(root.path());
     settings.bash_timeout = Duration::from_millis(100);
     let (mut session, _) = session(
         settings,
@@ -665,7 +665,7 @@ async fn slow_display_consumers_never_block_completion_and_blank_input_is_reject
             }),
         );
     }
-    let (mut session, adapter) = session(SessionSettings::new(root.path()), vec![script]).await;
+    let (mut session, adapter) = session(WorkspaceOptions::new(root.path()), vec![script]).await;
     let mut slow = session.subscribe();
     assert!(
         session

@@ -3,7 +3,7 @@ use crate::{
     ClientBuilder,
     error::ConfigError,
     model::{ApiKind, Model, ModelCapabilities},
-    provider::{Auth, Compatibility, ProviderConfig, Secret},
+    provider::{Auth, Compatibility, ProviderOptions, Secret},
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -70,7 +70,7 @@ impl ClientBuilder {
                     value: secret(variable)?,
                 },
             };
-            builder.provider(ProviderConfig::new(id, provider.base_url, auth));
+            builder.provider(ProviderOptions::new(id, provider.base_url, auth));
         }
         for entry in config.models {
             let mut model = Model::new(entry.provider, entry.id, entry.api);

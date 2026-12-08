@@ -5,7 +5,7 @@ use crate::{
     error::{CompleteError, ConfigError, RequestError},
     message::{AssistantMessage, MessageOrigin},
     model::{ApiKind, Model, ModelKey},
-    provider::{ProviderConfig, validate_model},
+    provider::{ProviderOptions, validate_model},
     request::{RequestControl, RequestOptions, ResourceLimits, ToolChoice},
     stream::AssistantStream,
     transform::{ResolvedModel, transform_messages},
@@ -18,7 +18,7 @@ use std::{
 #[derive(Clone)]
 pub struct Client(Arc<Inner>);
 struct Inner {
-    providers: HashMap<String, ProviderConfig>,
+    providers: HashMap<String, ProviderOptions>,
     models: HashMap<ModelKey, Model>,
     adapters: HashMap<ApiKind, Arc<dyn ApiAdapter>>,
     limits: ResourceLimits,
@@ -35,7 +35,7 @@ impl std::fmt::Debug for Client {
 /// Explicit setup. Duplicate entries are rejected by build rather than overwritten.
 #[derive(Default)]
 pub struct ClientBuilder {
-    providers: Vec<ProviderConfig>,
+    providers: Vec<ProviderOptions>,
     models: Vec<Model>,
     adapters: Vec<Arc<dyn ApiAdapter>>,
     limits: ResourceLimits,
@@ -143,7 +143,7 @@ impl ClientBuilder {
         Self::default()
     }
     /// Registers an endpoint. Validation is deferred to build().
-    pub fn provider(&mut self, provider: ProviderConfig) -> &mut Self {
+    pub fn provider(&mut self, provider: ProviderOptions) -> &mut Self {
         self.providers.push(provider);
         self
     }

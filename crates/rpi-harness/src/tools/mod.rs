@@ -23,7 +23,7 @@ pub use output::{CapturedOutput, OutputCapture};
 pub use read::{ReadParams, ReadTool};
 pub use write::{WriteParams, WriteTool};
 
-use crate::SessionSettings;
+use crate::WorkspaceOptions;
 use rpi_agent::RegisteredTool;
 
 /// A local tool selected when a session opens; order determines declaration order.
@@ -64,7 +64,7 @@ impl BuiltinTool {
     }
 }
 
-pub(crate) fn builtins(settings: &SessionSettings) -> Vec<RegisteredTool> {
+pub(crate) fn builtins(settings: &WorkspaceOptions) -> Vec<RegisteredTool> {
     settings
         .builtin_tools
         .iter()

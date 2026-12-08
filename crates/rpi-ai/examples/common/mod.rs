@@ -26,7 +26,7 @@ pub fn configured_client(
             .parse()?,
     );
     let client = Client::builder()
-        .provider(ProviderConfig::new("example", url, auth))
+        .provider(ProviderOptions::new("example", url, auth))
         .model(model.clone())
         .build()?;
     Ok((client, model))

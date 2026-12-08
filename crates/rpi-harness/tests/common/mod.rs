@@ -7,7 +7,7 @@ use rpi_agent::{AgentMessage, CancellationToken};
 use rpi_ai::{Client, Model};
 use rpi_harness::{
     ContextProjection, PromptSnapshot, Runtime, RuntimeError, SessionError, SessionHandle,
-    SessionPersistence, SessionSettings, SessionSpec, SessionTree,
+    SessionOptions, SessionPersistence, SessionTree, WorkspaceOptions,
 };
 use rpi_protocol::{DisplayEvent, PromptInput, RunId, RunOutcome, RunResult, SessionId};
 use std::{path::Path, sync::Arc};
@@ -15,7 +15,7 @@ use std::{path::Path, sync::Arc};
 pub struct Fixture {
     runtime: Runtime,
     handle: SessionHandle,
-    settings: SessionSettings,
+    settings: WorkspaceOptions,
     resources: PromptSnapshot,
     projection: ContextProjection,
     tree: SessionTree,
@@ -37,41 +37,48 @@ impl Fixture {
     pub async fn new(
         client: Client,
         model: Model,
-        settings: SessionSettings,
+        settings: WorkspaceOptions,
     ) -> Result<Self, RuntimeError> {
         let runtime = Runtime::new();
         let handle = runtime
-            .create_session(
-                SessionSpec::new(client, model, settings),
-                SessionPersistence::Memory,
-            )
+            .create_session(SessionOptions {
+                workspace: settings,
+                ..SessionOptions::new(client, model)
+            })
             .await?;
         Self::attach(runtime, handle).await
     }
     pub async fn create(
         client: Client,
         model: Model,
-        settings: SessionSettings,
+        settings: WorkspaceOptions,
         path: impl AsRef<Path>,
     ) -> Result<Self, RuntimeError> {
         let runtime = Runtime::new();
         let handle = runtime
-            .create_session(
-                SessionSpec::new(client, model, settings),
-                SessionPersistence::Jsonl(path.as_ref().to_owned()),
-            )
+            .create_session(SessionOptions {
+                persistence: SessionPersistence::Jsonl(path.as_ref().to_owned()),
+                workspace: settings,
+                ..SessionOptions::new(client, model)
+            })
             .await?;
         Self::attach(runtime, handle).await
     }
     pub async fn open(
         client: Client,
         model: Model,
-        settings: SessionSettings,
+        settings: WorkspaceOptions,
         path: impl AsRef<Path>,
     ) -> Result<Self, RuntimeError> {
         let runtime = Runtime::new();
         let handle = runtime
-            .open_session(SessionSpec::new(client, model, settings), path)
+            .open_session(
+                SessionOptions {
+                    workspace: settings,
+                    ..SessionOptions::new(client, model)
+                },
+                path,
+            )
             .await?;
         Self::attach(runtime, handle).await
     }
@@ -148,7 +155,7 @@ impl Fixture {
     pub fn prompt_snapshot(&self) -> &PromptSnapshot {
         &self.resources
     }
-    pub fn settings(&self) -> &SessionSettings {
+    pub fn settings(&self) -> &WorkspaceOptions {
         &self.settings
     }
     pub fn last_run(&self) -> Option<&RunResult> {

@@ -1003,8 +1003,8 @@ mod tests {
         SubscriberError,
     };
     use rpi_ai::{
-        ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderConfig, StopReason,
-        UserContent, UserMessage,
+        ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderOptions,
+        StopReason, UserContent, UserMessage,
         api::scripted::{ScriptStep, ScriptedAdapter},
         stream::AdapterEvent,
     };
@@ -1063,7 +1063,7 @@ mod tests {
         let adapter = ScriptedAdapter::new(ApiKind::OpenAiChat, vec![script; 4]);
         let model = Model::new("offline", "test", ApiKind::OpenAiChat);
         let client = Client::builder()
-            .provider(ProviderConfig::new(
+            .provider(ProviderOptions::new(
                 "offline",
                 "http://localhost/v1",
                 Auth::None,

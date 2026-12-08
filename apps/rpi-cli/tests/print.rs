@@ -143,7 +143,8 @@ while select.select([master], [], [], 0)[0]:
 assert termios.tcgetattr(slave) == before, 'TUI did not restore the terminal mode'
 assert b'\x1b[?1049h' in output, 'alternate screen was not opened'
 assert b'\x1b[?1049l' in output, 'alternate screen was not closed'
-assert b'Sessions (Tab)' in output, 'session sidebar missing'
+# Ratatui can move across unchanged spaces instead of writing them.
+assert b'Sessions' in output and b'Tab' in output, 'session switcher missing'
 assert b'/help' in output, 'command help missing'
 os.close(master)
 os.close(slave)
@@ -162,6 +163,238 @@ os.close(slave)
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn tui_skills_browse_complete_and_submit_once_while_background_updates_continue() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    config(
+        root.path(),
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+    );
+    let directory = root.path().join(".agents/skills/rust-port");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        directory.join("SKILL.md"),
+        "---\ndescription: Port code to Rust\n---\nSKILL_BODY_ONLY_WHEN_INVOKED",
+    )
+    .unwrap();
+    let arguments =
+        json!({"command":"printf ready > ready; sleep 1; printf done > completed"}).to_string();
+    let server = serve(
+        listener,
+        vec![
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"skill-tool","type":"function","function":{"name":"bash","arguments":arguments}}]},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"Skill invocation complete."},"finish_reason":"stop"}]}),
+        ],
+    );
+    let script = r#"
+import errno, fcntl, glob, json, os, pty, select, signal, struct, subprocess, sys, termios, time
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 100, 0, 0))
+before = termios.tcgetattr(slave)
+child = subprocess.Popen([sys.argv[1], '--cwd', sys.argv[2], '--tui'], stdin=slave, stdout=slave, stderr=slave)
+output = bytearray()
+def read_for(seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if select.select([master], [], [], min(0.02, max(0, deadline - time.monotonic())))[0]:
+            try:
+                output.extend(os.read(master, 65536))
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                break
+def until(predicate):
+    deadline = time.monotonic() + 10
+    while not predicate() and time.monotonic() < deadline:
+        read_for(0.03)
+    assert predicate(), repr(output[-2500:])
+def records():
+    return [json.loads(line) for path in glob.glob(os.path.join(sys.argv[2], '.rpi/sessions/*.jsonl')) for line in open(path)]
+def no_run():
+    assert not any(r['type'] == 'run_accepted' for r in records()), 'browsing or completion submitted a model request'
+try:
+    until(lambda: b'Welcome to rpi' in output)
+    os.write(master, b'/skills\r')
+    until(lambda: b'Search skills' in output)
+    os.write(master, b'\x1b[200~rust-port\x1b[201~')
+    read_for(0.1)
+    # Resize an open panel; search and selection must survive.
+    for rows, cols in [(18, 45), (4, 10), (24, 100)]:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
+        os.kill(child.pid, signal.SIGWINCH)
+        read_for(0.1)
+    os.write(master, b'\r') # Select the skill, without submitting it.
+    read_for(0.1)
+    no_run()
+    os.write(master, b'\x15') # Undo the panel's command insertion.
+    read_for(0.1)
+    os.write(master, b'\x1b[200~/skill rust-p\x1b[201~')
+    read_for(0.1)
+    os.write(master, b'\t') # Complete, without switching session or submitting.
+    read_for(0.1)
+    no_run()
+    assert len(glob.glob(os.path.join(sys.argv[2], '.rpi/sessions/*.jsonl'))) == 1
+    os.write(master, '\x1b[200~inspect "quoted"  \n第二行  \x1b[201~'.encode())
+    read_for(0.1)
+    no_run()
+    os.write(master, b'\r')
+    until(lambda: os.path.exists(os.path.join(sys.argv[2], 'ready')))
+    os.write(master, b'/skills\r')
+    read_for(0.15)
+    # The tool and model finish while the browser owns keyboard input.
+    until(lambda: any(r['type'] == 'run_settled' for r in records()))
+    assert os.path.exists(os.path.join(sys.argv[2], 'completed')), 'panel interrupted the running tool'
+    assert [r['result']['outcome'] for r in records() if r['type'] == 'run_settled'] == ['completed']
+    os.write(master, b'\x03') # Close the panel, even though the session is now idle.
+    read_for(0.15)
+    assert child.poll() is None, 'Ctrl+C exited instead of closing the panel'
+    os.write(master, b'/exit\r')
+    until(lambda: child.poll() is not None)
+    assert child.wait() == 0
+    assert len([r for r in records() if r['type'] == 'run_accepted']) == 1
+    assert not any(r['type'] == 'input_queued' for r in records()), 'browser text became steering'
+    assert termios.tcgetattr(slave) == before, 'terminal mode was not restored'
+finally:
+    if child.poll() is None:
+        child.kill()
+        child.wait()
+    os.close(master)
+    os.close(slave)
+"#;
+    let output = Command::new("python3")
+        .args([
+            "-c",
+            script,
+            env!("CARGO_BIN_EXE_rpi"),
+            root.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = server.join().unwrap();
+    let messages = requests[0]["messages"].as_array().unwrap();
+    let user = messages
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap();
+    let text = user["content"].as_str().map_or_else(
+        || {
+            user["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<String>()
+        },
+        str::to_owned,
+    );
+    assert!(text.contains("SKILL_BODY_ONLY_WHEN_INVOKED"));
+    assert!(text.ends_with("inspect \"quoted\"  \n第二行  "), "{text:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn tui_tool_disclosure_uses_real_keys_without_submitting_the_draft() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    config(
+        root.path(),
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+    );
+    std::fs::write(
+        root.path().join("file.txt"),
+        "READ_CONTENT_ONLY_AFTER_EXPAND\n",
+    )
+    .unwrap();
+    let server = serve(
+        listener,
+        vec![
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"read-1","type":"function","function":{"name":"read","arguments":"{\"path\":\"file.txt\"}"}}]},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"Inspection complete."},"finish_reason":"stop"}]}),
+        ],
+    );
+    let script = r#"
+import errno, fcntl, glob, json, os, pty, select, struct, subprocess, sys, termios, time
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 100, 0, 0))
+before = termios.tcgetattr(slave)
+child = subprocess.Popen([sys.argv[1], '--cwd', sys.argv[2], '--tui'], stdin=slave, stdout=slave, stderr=slave)
+output = bytearray()
+def read_for(seconds):
+    data = bytearray()
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if select.select([master], [], [], min(0.02, max(0, deadline - time.monotonic())))[0]:
+            try:
+                data.extend(os.read(master, 65536))
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                break
+    output.extend(data)
+    return data
+try:
+    deadline = time.monotonic() + 10
+    while b'Welcome to rpi' not in output and time.monotonic() < deadline:
+        read_for(0.05)
+    os.write(master, b'inspect the file\r')
+    while b'Inspection' not in output and time.monotonic() < deadline:
+        read_for(0.05)
+    assert b'Inspection' in output, 'model turn did not settle: ' + repr(output[-2000:])
+    read_for(0.15)
+    assert b'READ_CONTENT_ONLY_AFTER_EXPAND' not in output, 'successful read was not collapsed'
+    os.write(master, b'\x1b[200~UNSENT_DRAFT\x1b[201~')
+    read_for(0.1)
+    os.write(master, b'\x1b[17~') # F6 enters tool browsing.
+    read_for(0.1)
+    os.write(master, b'\r')
+    expanded = read_for(0.2)
+    assert b'READ_CONTENT_ONLY_AFTER_EXPAND' in expanded, 'Enter did not expand the selected tool: ' + repr(expanded)
+    os.write(master, b'\x0f') # Ctrl+O opens detailed transcript.
+    read_for(0.1)
+    os.write(master, b'\x0f') # Restore individual disclosures.
+    read_for(0.1)
+    os.write(master, b'\x1b[17~') # F6 returns to the unchanged draft.
+    read_for(0.1)
+    os.write(master, b'\x15') # Undo the draft atomically.
+    read_for(0.1)
+    os.write(master, b'\x04')
+    while child.poll() is None and time.monotonic() < deadline:
+        read_for(0.05)
+    assert child.poll() == 0, 'draft changed or terminal did not exit: ' + repr(output[-2000:])
+    records = [json.loads(line) for path in glob.glob(os.path.join(sys.argv[2], '.rpi/sessions/*.jsonl')) for line in open(path)]
+    assert len([r for r in records if r['type'] == 'run_accepted']) == 1, 'tool browsing submitted the draft'
+    assert termios.tcgetattr(slave) == before, 'terminal mode was not restored'
+finally:
+    if child.poll() is None:
+        child.kill()
+        child.wait()
+    os.close(master)
+    os.close(slave)
+"#;
+    let output = Command::new("python3")
+        .args([
+            "-c",
+            script,
+            env!("CARGO_BIN_EXE_rpi"),
+            root.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(server.join().unwrap().len(), 2);
 }
 
 #[cfg(unix)]
@@ -791,4 +1024,230 @@ fn builtin_tool_selection_uses_configuration_and_cli_overrides() {
             .collect();
         assert_eq!(actual, expected);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn tui_paste_undo_resize_and_idle_output_use_framework_events() {
+    let root = tempfile::tempdir().unwrap();
+    config(root.path(), "http://127.0.0.1:1/v1");
+    let script = r#"
+import errno, fcntl, glob, os, pty, select, signal, struct, subprocess, sys, termios, time
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 100, 0, 0))
+before = termios.tcgetattr(slave)
+child = subprocess.Popen([sys.argv[1], '--cwd', sys.argv[2], '--tui'], stdin=slave, stdout=slave, stderr=slave)
+output = bytearray()
+def read_for(seconds):
+    data = bytearray()
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if select.select([master], [], [], min(0.02, max(0, deadline - time.monotonic())))[0]:
+            try:
+                data.extend(os.read(master, 65536))
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                break
+    output.extend(data)
+    return data
+try:
+    deadline = time.monotonic() + 5
+    while b'Welcome to rpi' not in output and time.monotonic() < deadline:
+        read_for(0.05)
+    assert b'Welcome to rpi' in output, repr(output)
+    read_for(0.15)
+    idle = read_for(0.3)
+    assert not idle, 'idle TUI wrote terminal bytes: ' + repr(idle)
+    assert b'\x1b[?1006h' in output, 'SGR mouse capture was not enabled'
+    os.write(master, b'/help\r/help\r')
+    read_for(0.2)
+    os.write(master, b'\x1b[200~current draft\x1b[201~')
+    read_for(0.15)
+    os.write(master, b'\x1b[<64;5;5M') # Real SGR wheel-up event, not an arrow key.
+    assert read_for(0.15), 'mouse wheel did not scroll the conversation up'
+    os.write(master, b'\x1b[<65;5;5M')
+    assert read_for(0.15), 'mouse wheel did not scroll the conversation down'
+    os.write(master, b'\x15') # Undo the draft; scrolling must not replace it with /help.
+    read_for(0.1)
+    for rows, cols in [(12, 40), (4, 10), (24, 100)]:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
+        os.kill(child.pid, signal.SIGWINCH)
+        read_for(0.1)
+        assert child.poll() is None, 'resize terminated the TUI'
+    os.write(master, b'\x1b[200~/new\n/exit\x1b[201~')
+    read_for(0.2)
+    assert child.poll() is None, 'multiline paste executed commands'
+    assert len(glob.glob(os.path.join(sys.argv[2], '.rpi/sessions/*.jsonl'))) == 1, 'paste created a session'
+    os.write(master, b'\x15') # textarea Ctrl+U undoes the complete paste
+    read_for(0.1)
+    os.write(master, b'\x04')
+    deadline = time.monotonic() + 5
+    while child.poll() is None and time.monotonic() < deadline:
+        read_for(0.05)
+    assert child.poll() == 0, 'paste undo or empty Ctrl+D failed: ' + repr(output[-1000:])
+    assert termios.tcgetattr(slave) == before, 'terminal mode was not restored'
+    assert b'\x1b[?2004h' in output and b'\x1b[?2004l' in output, 'bracketed paste mode was not restored'
+    assert b'\x1b[?1006l' in output, 'mouse capture was not disabled'
+finally:
+    if child.poll() is None:
+        child.kill()
+        child.wait()
+    os.close(master)
+    os.close(slave)
+"#;
+    let output = Command::new("python3")
+        .args([
+            "-c",
+            script,
+            env!("CARGO_BIN_EXE_rpi"),
+            root.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn tui_exit_settles_a_tool_after_switching_to_another_session() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    config(
+        root.path(),
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+    );
+    let arguments =
+        json!({"command":"(sleep 2; printf leaked > leaked) & printf ready > ready; wait"})
+            .to_string();
+    let server = serve(
+        listener,
+        vec![
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"background","type":"function","function":{"name":"bash","arguments":arguments}}]},"finish_reason":"tool_calls"}]}),
+        ],
+    );
+    let script = r#"
+import errno, fcntl, glob, os, pty, select, struct, subprocess, sys, termios, time
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 100, 0, 0))
+before = termios.tcgetattr(slave)
+child = subprocess.Popen([sys.argv[1], '--cwd', sys.argv[2], '--tui'], stdin=slave, stdout=slave, stderr=slave)
+output = bytearray()
+phase = 0
+try:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if select.select([master], [], [], 0.02)[0]:
+            try:
+                output.extend(os.read(master, 65536))
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+        if phase == 0 and b'Welcome to rpi' in output:
+            os.write(master, b'run in the background\r')
+            phase = 1
+        elif phase == 1 and os.path.exists(os.path.join(sys.argv[2], 'ready')):
+            os.write(master, b'/new\r')
+            phase = 2
+        elif phase == 2 and len(glob.glob(os.path.join(sys.argv[2], '.rpi/sessions/*.jsonl'))) == 2:
+            phase = 3
+            switched = time.monotonic()
+        elif phase == 3 and time.monotonic() - switched > 0.15:
+            os.write(master, b'/exit\r')
+            phase = 4
+        if child.poll() is not None:
+            break
+    assert child.poll() == 0 and phase == 4, 'background shutdown failed: ' + repr(output[-1000:])
+    assert termios.tcgetattr(slave) == before, 'background shutdown did not restore the terminal'
+finally:
+    if child.poll() is None:
+        child.kill()
+        child.wait()
+    os.close(master)
+    os.close(slave)
+"#;
+    let output = Command::new("python3")
+        .args([
+            "-c",
+            script,
+            env!("CARGO_BIN_EXE_rpi"),
+            root.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.join().unwrap();
+    thread::sleep(std::time::Duration::from_millis(2100));
+    assert!(
+        !root.path().join("leaked").exists(),
+        "background tool left a running descendant"
+    );
+    let logs: String = std::fs::read_dir(root.path().join(".rpi/sessions"))
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    assert!(
+        logs.contains("\"outcome\":\"cancelled\""),
+        "background run did not settle: {logs}"
+    );
+}
+
+#[test]
+fn explicit_configuration_and_session_paths_are_relative_to_the_launch_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    config(root.path(), "http://127.0.0.1:1/v1");
+    let mut child = binary()
+        .current_dir(root.path())
+        .args([
+            "--cwd=workspace",
+            "--config=agent.local.json",
+            "--session-dir=logs",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/status\n/exit\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let snapshot = &records
+        .iter()
+        .find(|record| record["type"] == "snapshot")
+        .unwrap()["snapshot"];
+    assert_eq!(
+        snapshot["cwd"],
+        workspace.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        std::fs::read_dir(root.path().join("logs")).unwrap().count(),
+        1
+    );
+    assert!(!workspace.join("logs").exists());
+    assert!(!workspace.join(".rpi").exists());
 }

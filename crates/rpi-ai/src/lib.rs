@@ -10,7 +10,7 @@
 //! # async fn call() -> Result<(), Box<dyn std::error::Error>> {
 //! let model = Model::new("local", "my-model", ApiKind::OpenAiChat);
 //! let client = Client::builder()
-//!     .provider(ProviderConfig::new("local", "http://localhost:8000/v1", Auth::None))
+//!     .provider(ProviderOptions::new("local", "http://localhost:8000/v1", Auth::None))
 //!     .model(model.clone())
 //!     .build()?;
 //! let context = Context {
@@ -45,7 +45,7 @@ pub use message::{
     UserContent, UserMessage,
 };
 pub use model::{ApiKind, Model, ModelCapabilities, ModelKey};
-pub use provider::{Auth, ProviderConfig, Secret};
+pub use provider::{Auth, ProviderOptions, Secret};
 pub use request::{ReasoningLevel, RequestControl, RequestOptions, ResourceLimits, ToolChoice};
 pub use stream::{AssistantStream, BlockKind, ContentDelta, StreamEvent};
 pub use tokio_util::sync::CancellationToken;

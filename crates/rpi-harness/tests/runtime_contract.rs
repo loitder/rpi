@@ -1,12 +1,13 @@
 //! Runtime ownership, live controls, observer isolation, and shutdown contracts.
 use rpi_ai::{
-    ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderConfig, StopReason,
+    ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderOptions,
+    RequestOptions, StopReason,
     api::scripted::{ScriptStep, ScriptedAdapter},
     stream::AdapterEvent,
 };
 use rpi_harness::{
-    Runtime, RuntimeError, SessionHandle, SessionPersistence, SessionSettings, SessionSpec,
-    SessionStatus,
+    Runtime, RuntimeError, SessionHandle, SessionOptions, SessionPersistence, SessionStatus,
+    WorkspaceOptions,
 };
 use rpi_protocol::{PromptInput, RunId, RunOutcome};
 use std::{path::Path, sync::Arc, time::Duration};
@@ -53,10 +54,10 @@ async fn add(
     let (client, model, adapter) = client(scripts);
     (
         runtime
-            .create_session(
-                SessionSpec::new(client, model, SessionSettings::new(cwd)),
-                SessionPersistence::Memory,
-            )
+            .create_session(SessionOptions {
+                workspace: WorkspaceOptions::new(cwd),
+                ..SessionOptions::new(client, model)
+            })
             .await
             .unwrap(),
         adapter,
@@ -68,7 +69,7 @@ fn client(scripts: Vec<Vec<ScriptStep>>) -> (Client, Model, ScriptedAdapter) {
     let mut model = Model::new("offline", "test", ApiKind::OpenAiChat);
     model.capabilities.tool_calling = true;
     let client = Client::builder()
-        .provider(ProviderConfig::new(
+        .provider(ProviderOptions::new(
             "offline",
             "http://localhost/v1",
             Auth::None,
@@ -88,6 +89,49 @@ async fn requests(adapter: &ScriptedAdapter, count: usize) {
     })
     .await
     .expect("runner must start the model request without waiting for its client");
+}
+
+#[tokio::test]
+async fn session_options_apply_workspace_and_initial_request_overrides() {
+    for requested_tokens in [None, Some(Some(37)), Some(None)] {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new();
+        let (client, mut model, adapter) = client(vec![text("configured")]);
+        model.max_output_tokens = Some(128);
+        let mut options = SessionOptions {
+            workspace: WorkspaceOptions {
+                cwd: root.path().into(),
+                builtin_tools: Vec::new(),
+                max_model_requests: 1,
+                ..Default::default()
+            },
+            ..SessionOptions::new(client, model)
+        };
+        if let Some(max_tokens) = requested_tokens {
+            options.request_options = RequestOptions {
+                max_tokens,
+                ..Default::default()
+            };
+        }
+        let session = runtime.create_session(options).await.unwrap();
+        assert_eq!(session.snapshot().cwd, root.path().canonicalize().unwrap());
+        let run = session
+            .submit(input("use configured options"))
+            .await
+            .unwrap();
+        assert_eq!(
+            session.wait(run).await.unwrap().outcome,
+            RunOutcome::Completed
+        );
+        let requests = adapter.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].context.tools.is_empty());
+        assert_eq!(
+            requests[0].options.max_tokens,
+            requested_tokens.unwrap_or(Some(128))
+        );
+        runtime.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -331,14 +375,11 @@ async fn acceptance_is_durable_and_close_releases_ownership_with_clients_attache
     let runtime = Runtime::new();
     let (client, model, adapter) = client(vec![gated("pending", Arc::new(Notify::new()))]);
     let handle = runtime
-        .create_session(
-            SessionSpec::new(
-                client.clone(),
-                model.clone(),
-                SessionSettings::new(root.path()),
-            ),
-            SessionPersistence::Jsonl(path.clone()),
-        )
+        .create_session(SessionOptions {
+            persistence: SessionPersistence::Jsonl(path.clone()),
+            workspace: WorkspaceOptions::new(root.path()),
+            ..SessionOptions::new(client.clone(), model.clone())
+        })
         .await
         .unwrap();
     let run_id = handle.submit(input("durable accepted text")).await.unwrap();
@@ -360,7 +401,10 @@ async fn acceptance_is_durable_and_close_releases_ownership_with_clients_attache
     // The handle still owns its final projection, but no longer holds the file lock.
     let reopened = runtime
         .open_session(
-            SessionSpec::new(client, model, SessionSettings::new(root.path())),
+            SessionOptions {
+                workspace: WorkspaceOptions::new(root.path()),
+                ..SessionOptions::new(client, model)
+            },
             &path,
         )
         .await
@@ -451,15 +495,15 @@ async fn accepted_hook_environment_changes_persist_into_the_next_run() {
     let root = tempfile::tempdir().unwrap();
     let runtime = Runtime::new();
     let (client, model, adapter) = client(vec![text("first"), text("second")]);
-    let mut settings = SessionSettings::new(root.path());
+    let mut settings = WorkspaceOptions::new(root.path());
     let mut extension = rpi_harness::Extension::new("persistent environment");
     extension.hooks = Some(Arc::new(PersistEnvironment::default()));
     settings.extensions.push(extension);
     let session = runtime
-        .create_session(
-            SessionSpec::new(client, model, settings),
-            SessionPersistence::Memory,
-        )
+        .create_session(SessionOptions {
+            workspace: settings,
+            ..SessionOptions::new(client, model)
+        })
         .await
         .unwrap();
     for task in ["first", "second"] {
@@ -529,9 +573,15 @@ async fn concurrent_close_and_shutdown_join_before_releasing_the_writer() {
     let path = root.path().join("joined.jsonl");
     let runtime = Runtime::new();
     let (client, model, adapter) = client(vec![gated("pending", Arc::new(Notify::new()))]);
-    let spec = SessionSpec::new(client, model, SessionSettings::new(root.path()));
+    let options = SessionOptions {
+        workspace: WorkspaceOptions::new(root.path()),
+        ..SessionOptions::new(client, model)
+    };
     let session = runtime
-        .create_session(spec.clone(), SessionPersistence::Jsonl(path.clone()))
+        .create_session(SessionOptions {
+            persistence: SessionPersistence::Jsonl(path.clone()),
+            ..options.clone()
+        })
         .await
         .unwrap();
     let run = session.submit(input("pending")).await.unwrap();
@@ -549,7 +599,7 @@ async fn concurrent_close_and_shutdown_join_before_releasing_the_writer() {
         RunOutcome::Cancelled
     );
     let next_runtime = Runtime::new();
-    let reopened = next_runtime.open_session(spec, &path).await.unwrap();
+    let reopened = next_runtime.open_session(options, &path).await.unwrap();
     assert_eq!(reopened.session_id(), session.session_id());
     assert_eq!(session.snapshot().status, SessionStatus::Closed);
     next_runtime.shutdown().await.unwrap();

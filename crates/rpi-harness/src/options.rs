@@ -1,9 +1,70 @@
+use rpi_ai::{Client, Model, RequestOptions};
 use std::{path::PathBuf, time::Duration};
+
+/// Initial session configuration, validated together when the runtime creates or opens it.
+///
+/// # Examples
+///
+/// ```
+/// use rpi_ai::{Client, Model};
+/// use rpi_harness::{SessionOptions, WorkspaceOptions};
+///
+/// fn options(client: Client, model: Model) -> SessionOptions {
+///     SessionOptions {
+///         workspace: WorkspaceOptions {
+///             cwd: "/path/to/project".into(),
+///             max_model_requests: 16,
+///             ..Default::default()
+///         },
+///         ..SessionOptions::new(client, model)
+///     }
+/// }
+/// ```
+#[derive(Debug, Clone)]
+pub struct SessionOptions {
+    /// Model client used for every run.
+    pub client: Client,
+    /// Initial model, which must support tool calling.
+    pub model: Model,
+    /// Local tools, resources and execution limits.
+    pub workspace: WorkspaceOptions,
+    /// Initial model generation parameters.
+    pub request_options: RequestOptions,
+    /// Destination for new records; opening a session uses the supplied log path instead.
+    pub persistence: SessionPersistence,
+}
+
+impl SessionOptions {
+    /// Uses the current directory, in-memory persistence and the model's output token limit.
+    pub fn new(client: Client, model: Model) -> Self {
+        let request_options = RequestOptions {
+            max_tokens: model.max_output_tokens,
+            ..Default::default()
+        };
+        Self {
+            client,
+            model,
+            workspace: WorkspaceOptions::default(),
+            request_options,
+            persistence: SessionPersistence::default(),
+        }
+    }
+}
+
+/// Destination for a newly created conversation's records.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub enum SessionPersistence {
+    /// Keep the authoritative conversation in memory only.
+    #[default]
+    Memory,
+    /// Exclusively create and synchronize a new JSONL file.
+    Jsonl(PathBuf),
+}
 
 /// Local workspace and per-run execution limits; no global process cwd is changed.
 #[derive(Debug, Clone)]
-#[non_exhaustive]
-pub struct SessionSettings {
+pub struct WorkspaceOptions {
     /// Base directory for tools and ancestor AGENTS discovery.
     pub cwd: PathBuf,
     /// Maximum model request preparations per run, including retries and summaries;
@@ -34,7 +95,7 @@ pub struct SessionSettings {
     pub auto_compact: bool,
 }
 
-impl SessionSettings {
+impl WorkspaceOptions {
     /// Sets a working directory and conservative execution/output limits.
     pub fn new(cwd: impl Into<PathBuf>) -> Self {
         Self {
@@ -53,7 +114,7 @@ impl SessionSettings {
     }
 }
 
-impl Default for SessionSettings {
+impl Default for WorkspaceOptions {
     fn default() -> Self {
         Self::new(".")
     }

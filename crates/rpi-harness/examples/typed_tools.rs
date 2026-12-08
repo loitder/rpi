@@ -1,7 +1,7 @@
 //! Offline embedding: define a typed tool, compose builtins and replace a name.
 use rpi_agent::{AgentToolResult, BoxFuture, Tool, ToolContext, ToolError};
 use rpi_harness::{
-    Extension, SessionSettings,
+    Extension, WorkspaceOptions,
     tools::{BuiltinTool, CapturedOutput},
 };
 use schemars::JsonSchema;
@@ -50,12 +50,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A compiled tool needs no changes to the harness's dispatcher.
     let mut extension = Extension::new("greetings");
     extension.add_tool(GreetingTool { name: "greet" });
-    let mut selected = SessionSettings::new(&cwd);
+    let mut selected = WorkspaceOptions::new(&cwd);
     selected.builtin_tools = vec![BuiltinTool::Read];
     selected.extensions.push(extension);
 
     // To replace an existing name, first omit its builtin.
-    let mut replacement = SessionSettings::new(&cwd);
+    let mut replacement = WorkspaceOptions::new(&cwd);
     replacement
         .builtin_tools
         .retain(|tool| *tool != BuiltinTool::Read);
@@ -64,10 +64,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     replacement.extensions.push(extension);
 
     // Applications may also run exclusively with extension/MCP tools.
-    let mut inspection = SessionSettings::new(&cwd);
+    let mut inspection = WorkspaceOptions::new(&cwd);
     inspection.builtin_tools = BuiltinTool::read_only();
 
-    let mut custom_only = SessionSettings::new(cwd);
+    let mut custom_only = WorkspaceOptions::new(cwd);
     custom_only.builtin_tools.clear();
     println!("selected builtins: {:?}", selected.builtin_tools);
     println!("replacement builtins: {:?}", replacement.builtin_tools);

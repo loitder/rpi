@@ -3,7 +3,7 @@ use rpi_agent::{
     EventSink, RegisteredTool, SubscriberError, ToolContext, ToolError, ToolExecutionMode,
 };
 use rpi_ai::{
-    ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderConfig, StopReason,
+    ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderOptions, StopReason,
     Tool, ToolCall, UserContent, UserMessage,
     api::scripted::{ScriptStep, ScriptedAdapter},
     stream::AdapterEvent,
@@ -69,7 +69,7 @@ pub fn setup(scripts: Vec<Vec<ScriptStep>>) -> (AgentOptions, ScriptedAdapter) {
     let mut model = Model::new("offline", "test", ApiKind::OpenAiChat);
     model.capabilities.tool_calling = true;
     let client = Client::builder()
-        .provider(ProviderConfig::new(
+        .provider(ProviderOptions::new(
             "offline",
             "http://localhost/v1",
             Auth::None,

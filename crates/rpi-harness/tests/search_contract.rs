@@ -3,13 +3,13 @@ mod common;
 use common::Fixture;
 use rpi_agent::{AgentMessage, CancellationToken, RegisteredTool};
 use rpi_ai::{
-    ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderConfig, StopReason,
+    ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderOptions, StopReason,
     ToolResultMessage,
     api::scripted::{ScriptStep, ScriptedAdapter},
     stream::AdapterEvent,
 };
 use rpi_harness::{
-    Extension, SessionSettings,
+    Extension, WorkspaceOptions,
     tools::{BuiltinTool, FindTool, GrepTool},
 };
 use rpi_protocol::{DisplayEvent, PromptInput, RunOutcome};
@@ -72,7 +72,7 @@ fn scripted_client(scripts: Vec<Vec<ScriptStep>>) -> (Client, Model, ScriptedAda
     let mut model = Model::new("offline", "test", ApiKind::OpenAiChat);
     model.capabilities.tool_calling = true;
     let client = Client::builder()
-        .provider(ProviderConfig::new(
+        .provider(ProviderOptions::new(
             "offline",
             "http://localhost/v1",
             Auth::None,
@@ -88,12 +88,12 @@ struct SearchResult {
     results: Vec<ToolResultMessage>,
     details: BTreeMap<String, Value>,
 }
-fn readonly(root: &Path) -> SessionSettings {
-    let mut settings = SessionSettings::new(root);
+fn readonly(root: &Path) -> WorkspaceOptions {
+    let mut settings = WorkspaceOptions::new(root);
     settings.builtin_tools = BuiltinTool::read_only();
     settings
 }
-async fn run(settings: SessionSettings, calls: &[(&str, &str, Value)]) -> SearchResult {
+async fn run(settings: WorkspaceOptions, calls: &[(&str, &str, Value)]) -> SearchResult {
     let (client, model, adapter) = scripted_client(vec![response(calls), text("done")]);
     let mut session = Fixture::new(client, model, settings).await.unwrap();
     let expected = session.projection().tools.clone();

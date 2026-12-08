@@ -6,11 +6,11 @@ use rpi_agent::{
     RequestUpdate,
 };
 use rpi_ai::{
-    ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderConfig, StopReason,
+    ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderOptions, StopReason,
     api::scripted::{ScriptStep, ScriptedAdapter},
     stream::AdapterEvent,
 };
-use rpi_harness::{Extension, ResourceCatalog, SessionSettings};
+use rpi_harness::{Extension, ResourceCatalog, WorkspaceOptions};
 use rpi_protocol::PromptInput;
 use std::sync::{Arc, Mutex};
 
@@ -35,19 +35,19 @@ fn text_script(text: &str, reason: StopReason) -> Vec<ScriptStep> {
     .collect()
 }
 
-async fn session(settings: SessionSettings) -> (Fixture, ScriptedAdapter) {
+async fn session(settings: WorkspaceOptions) -> (Fixture, ScriptedAdapter) {
     session_with_scripts(settings, vec![text_script("done", StopReason::Stop)]).await
 }
 
 async fn session_with_scripts(
-    settings: SessionSettings,
+    settings: WorkspaceOptions,
     scripts: Vec<Vec<ScriptStep>>,
 ) -> (Fixture, ScriptedAdapter) {
     let adapter = ScriptedAdapter::new(ApiKind::OpenAiChat, scripts);
     let mut model = Model::new("offline", "test", ApiKind::OpenAiChat);
     model.capabilities.tool_calling = true;
     let client = Client::builder()
-        .provider(ProviderConfig::new(
+        .provider(ProviderOptions::new(
             "offline",
             "http://localhost/v1",
             Auth::None,
@@ -65,7 +65,7 @@ async fn session_with_scripts(
 #[tokio::test]
 async fn automatic_compaction_commits_summary_preserves_sources_and_original_tree() {
     let root = tempfile::tempdir().unwrap();
-    let mut settings = SessionSettings::new(root.path());
+    let mut settings = WorkspaceOptions::new(root.path());
     settings.context_budget = Some(1000);
     settings.auto_compact = true;
     let (mut session, adapter) = session_with_scripts(
@@ -120,7 +120,7 @@ async fn automatic_compaction_commits_summary_preserves_sources_and_original_tre
 #[tokio::test]
 async fn incomplete_automatic_summary_does_not_change_authoritative_history() {
     let root = tempfile::tempdir().unwrap();
-    let mut settings = SessionSettings::new(root.path());
+    let mut settings = WorkspaceOptions::new(root.path());
     settings.context_budget = Some(1000);
     settings.auto_compact = true;
     let (mut session, adapter) = session_with_scripts(
@@ -168,7 +168,7 @@ async fn incomplete_automatic_summary_does_not_change_authoritative_history() {
 #[tokio::test]
 async fn automatic_summary_cannot_exceed_the_total_model_request_budget() {
     let root = tempfile::tempdir().unwrap();
-    let mut settings = SessionSettings::new(root.path());
+    let mut settings = WorkspaceOptions::new(root.path());
     settings.context_budget = Some(1000);
     settings.auto_compact = true;
     settings.max_model_requests = 1;
@@ -207,7 +207,7 @@ async fn automatic_summary_cannot_exceed_the_total_model_request_budget() {
 #[tokio::test]
 async fn cancelling_automatic_summary_never_commits_its_draft() {
     let root = tempfile::tempdir().unwrap();
-    let mut settings = SessionSettings::new(root.path());
+    let mut settings = WorkspaceOptions::new(root.path());
     settings.context_budget = Some(1000);
     settings.auto_compact = true;
     let barrier = Arc::new(tokio::sync::Notify::new());
@@ -282,7 +282,7 @@ async fn nearest_resources_override_ancestors_and_load_on_demand() {
         "Fix {{arguments}}; then test.",
     )
     .unwrap();
-    let settings = SessionSettings::new(cwd.canonicalize().unwrap());
+    let settings = WorkspaceOptions::new(cwd.canonicalize().unwrap());
     let catalog = ResourceCatalog::discover(&settings).await.unwrap();
     let skill = catalog
         .skills
@@ -347,7 +347,7 @@ impl AgentHooks for AppendHook {
 async fn extension_hooks_observe_prior_updates_in_registration_order() {
     let root = tempfile::tempdir().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let mut settings = SessionSettings::new(root.path());
+    let mut settings = WorkspaceOptions::new(root.path());
     for name in ["first", "second"] {
         let mut extension = Extension::new(name);
         extension.hooks = Some(Arc::new(AppendHook {
@@ -380,7 +380,7 @@ async fn extension_hooks_observe_prior_updates_in_registration_order() {
 #[tokio::test]
 async fn context_budget_rejects_before_provider_and_preserves_accepted_input() {
     let root = tempfile::tempdir().unwrap();
-    let mut settings = SessionSettings::new(root.path());
+    let mut settings = WorkspaceOptions::new(root.path());
     settings.context_budget = Some(1);
     let (mut session, adapter) = session(settings).await;
     let error = session

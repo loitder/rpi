@@ -1,6 +1,6 @@
 use rpi_agent::{AgentMessage, AgentToolResult, ToolResultStage};
 use rpi_ai::{
-    Auth, BlockKind, ContentDelta, ProviderConfig,
+    Auth, BlockKind, Client, ContentDelta, Model, ProviderOptions,
     api::scripted::{ScriptStep, ScriptedAdapter},
     stream::AdapterEvent,
 };
@@ -8,7 +8,7 @@ use serde_json::json;
 use std::{fs::OpenOptions, io::Write, path::PathBuf};
 
 use super::*;
-use crate::{SessionEntry, SessionError, projection};
+use crate::{SessionEntry, SessionError, SessionPersistence, projection};
 use rpi_ai::{ApiKind, AssistantContent, AssistantMessage, StopReason, UserMessage};
 use rpi_ai::{Message, ToolCall, ToolResultMessage, UserContent};
 use rpi_protocol::{EntryId, PromptInput, RunId, RunOutcome, RunResult};
@@ -38,6 +38,125 @@ fn assistant(call: Option<ToolCall>) -> AgentMessage {
         stop_reason: StopReason::Stop,
     })
     .into()
+}
+
+#[tokio::test]
+async fn tool_display_metadata_replays_by_declaring_entry_and_filters_branches() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().canonicalize().unwrap();
+    let path = root.path().join("display.jsonl");
+    let mut session = create_new(&path, &cwd).await.unwrap();
+    let run_id = RunId(1);
+    session
+        .commit(Fact::RunAccepted {
+            run_id,
+            input: PromptInput {
+                text: "task".into(),
+            },
+        })
+        .await
+        .unwrap();
+    session.commit(Fact::RunStarted { run_id }).await.unwrap();
+    session.append_message(user("task")).await.unwrap();
+    let mut call_entries = Vec::new();
+    let mut first_boundary = None;
+    for index in 0..2 {
+        let call = ToolCall {
+            id: "reused-id".into(),
+            name: "bash".into(),
+            arguments: json!({"command":format!("command-{index}")})
+                .as_object()
+                .unwrap()
+                .clone(),
+        };
+        session
+            .append_message(assistant(Some(call.clone())))
+            .await
+            .unwrap();
+        let snapshot = session.snapshot();
+        call_entries.push(*snapshot.sources.last().unwrap());
+        assert!(!snapshot.tool_executions.last().unwrap().started);
+        session
+            .commit(Fact::ToolStarted { run_id, call })
+            .await
+            .unwrap();
+        let mut result = AgentToolResult::text(format!("FINAL-{index}"));
+        result.details =
+            Some(json!({"exit_code":0,"stdout_artifact":format!("/tmp/full-{index}")}));
+        let mut raw = result.clone();
+        raw.details = Some(json!({"raw_only":true}));
+        session
+            .settle_tool(run_id, "reused-id".into(), &raw, ToolResultStage::Raw)
+            .await
+            .unwrap();
+        session
+            .settle_tool(run_id, "reused-id".into(), &result, ToolResultStage::Final)
+            .await
+            .unwrap();
+        let snapshot = session.snapshot();
+        let tool = snapshot.tool_executions.last().unwrap();
+        assert!(tool.started);
+        assert_eq!(tool.entry_id, call_entries[index]);
+        assert_eq!(
+            tool.details, result.details,
+            "final metadata supersedes raw output"
+        );
+        assert_eq!(
+            tool.result.as_ref().unwrap().content,
+            format!("FINAL-{index}")
+        );
+        assert!(
+            matches!(
+                snapshot.messages.last(),
+                Some(AgentMessage::Model(Message::Assistant(_)))
+            ),
+            "tool results are visible before the conversation entry commits"
+        );
+        session
+            .append_message(Message::ToolResult(tool.result.clone().unwrap()).into())
+            .await
+            .unwrap();
+        first_boundary.get_or_insert(session.state.tree.cursor.unwrap());
+    }
+    session.append_message(assistant(None)).await.unwrap();
+    session
+        .commit(Fact::RunSettled {
+            result: RunResult {
+                run_id,
+                outcome: RunOutcome::Completed,
+                text: "done".into(),
+                error: None,
+                model_requests: 3,
+            },
+        })
+        .await
+        .unwrap();
+    let expected = session.snapshot();
+    assert_ne!(call_entries[0], call_entries[1]);
+    session.close();
+    let mut recovered = load_existing(&path, &cwd).await.unwrap();
+    assert_eq!(
+        recovered.snapshot().tool_executions,
+        expected.tool_executions
+    );
+    assert_eq!(recovered.snapshot().sources, expected.sources);
+    recovered
+        .commit(Fact::CursorMoved {
+            cursor: first_boundary,
+        })
+        .await
+        .unwrap();
+    assert_eq!(recovered.snapshot().tool_executions.len(), 1);
+    assert_eq!(
+        recovered.snapshot().tool_executions[0].entry_id,
+        call_entries[0]
+    );
+    recovered
+        .commit(Fact::CursorMoved { cursor: None })
+        .await
+        .unwrap();
+    assert!(recovered.snapshot().tool_executions.is_empty());
+    assert!(recovered.snapshot().sources.is_empty());
 }
 
 #[tokio::test]
@@ -625,7 +744,10 @@ async fn branch_boundaries_summary_provenance_and_recovery() {
 async fn create_new(path: &Path, cwd: &Path) -> Result<Session, SessionError> {
     let (client, model, _) = setup();
     Session::build(
-        SessionSpec::new(client, model, SessionSettings::new(cwd)),
+        SessionOptions {
+            workspace: WorkspaceOptions::new(cwd),
+            ..SessionOptions::new(client, model)
+        },
         Source::Create(path.into()),
     )
     .await
@@ -633,7 +755,10 @@ async fn create_new(path: &Path, cwd: &Path) -> Result<Session, SessionError> {
 async fn load_existing(path: &Path, cwd: &Path) -> Result<Session, SessionError> {
     let (client, model, _) = setup();
     Session::build(
-        SessionSpec::new(client, model, SessionSettings::new(cwd)),
+        SessionOptions {
+            workspace: WorkspaceOptions::new(cwd),
+            ..SessionOptions::new(client, model)
+        },
         Source::Open(path.into()),
     )
     .await
@@ -641,7 +766,10 @@ async fn load_existing(path: &Path, cwd: &Path) -> Result<Session, SessionError>
 async fn memory_session(cwd: &Path) -> Result<Session, SessionError> {
     let (client, model, _) = setup();
     Session::build(
-        SessionSpec::new(client, model, SessionSettings::new(cwd)),
+        SessionOptions {
+            workspace: WorkspaceOptions::new(cwd),
+            ..SessionOptions::new(client, model)
+        },
         Source::Memory,
     )
     .await
@@ -725,7 +853,7 @@ fn setup_with_scripts(scripts: Vec<Vec<ScriptStep>>) -> (Client, Model, Scripted
     let mut model = Model::new("offline", "test", ApiKind::OpenAiChat);
     model.capabilities.tool_calling = true;
     let client = Client::builder()
-        .provider(ProviderConfig::new(
+        .provider(ProviderOptions::new(
             "offline",
             "http://localhost/v1",
             Auth::None,
@@ -741,15 +869,16 @@ fn setup_with_scripts(scripts: Vec<Vec<ScriptStep>>) -> (Client, Model, Scripted
 async fn commit_failures_block_execution_and_all_recovered_runs_are_safe() {
     for sequence in 2..=11 {
         let root = tempfile::tempdir().unwrap();
-        let settings = SessionSettings::new(root.path());
+        let settings = WorkspaceOptions::new(root.path());
         let path = root.path().join("fault.jsonl");
         let (client, model, adapter) = setup();
         let runtime = crate::Runtime::new();
         let handle = runtime
-            .create_session(
-                SessionSpec::new(client.clone(), model.clone(), settings.clone()),
-                SessionPersistence::Jsonl(path.clone()),
-            )
+            .create_session(SessionOptions {
+                persistence: SessionPersistence::Jsonl(path.clone()),
+                workspace: settings.clone(),
+                ..SessionOptions::new(client.clone(), model.clone())
+            })
             .await
             .unwrap();
         let mut events = handle.subscribe();
@@ -787,7 +916,13 @@ async fn commit_failures_block_execution_and_all_recovered_runs_are_safe() {
         let calls = adapter.calls();
         handle.close().await.unwrap();
         let recovered = runtime
-            .open_session(SessionSpec::new(client, model, settings), &path)
+            .open_session(
+                SessionOptions {
+                    workspace: settings,
+                    ..SessionOptions::new(client, model)
+                },
+                &path,
+            )
             .await
             .unwrap();
         assert_eq!(adapter.calls(), calls);
@@ -810,14 +945,15 @@ async fn commit_failures_block_execution_and_all_recovered_runs_are_safe() {
 async fn resume_branch_and_compaction_preserve_source_history() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("conversation.jsonl");
-    let settings = SessionSettings::new(root.path());
+    let settings = WorkspaceOptions::new(root.path());
     let (client, model, _) = setup();
     let runtime = crate::Runtime::new();
     let session = runtime
-        .create_session(
-            SessionSpec::new(client.clone(), model.clone(), settings.clone()),
-            SessionPersistence::Jsonl(path.clone()),
-        )
+        .create_session(SessionOptions {
+            persistence: SessionPersistence::Jsonl(path.clone()),
+            workspace: settings.clone(),
+            ..SessionOptions::new(client.clone(), model.clone())
+        })
         .await
         .unwrap();
     let run = session
@@ -845,7 +981,13 @@ async fn resume_branch_and_compaction_preserve_source_history() {
     assert_eq!(session.snapshot().messages, compacted.messages);
     session.close().await.unwrap();
     let resumed = runtime
-        .open_session(SessionSpec::new(client, model, settings), &path)
+        .open_session(
+            SessionOptions {
+                workspace: settings,
+                ..SessionOptions::new(client, model)
+            },
+            &path,
+        )
         .await
         .unwrap();
     assert_eq!(resumed.session_id().0, "conversation");
@@ -868,7 +1010,10 @@ async fn crash_child() {
         .unwrap();
     let (client, model, _) = setup();
     let mut session = Session::build(
-        SessionSpec::new(client, model, SessionSettings::new(path.parent().unwrap())),
+        SessionOptions {
+            workspace: WorkspaceOptions::new(path.parent().unwrap()),
+            ..SessionOptions::new(client, model)
+        },
         Source::Create(path.clone()),
     )
     .await
@@ -911,7 +1056,10 @@ async fn process_exit_at_every_execution_barrier_recovers_without_side_effect_re
         let runtime = crate::Runtime::new();
         let session = runtime
             .open_session(
-                SessionSpec::new(client, model, SessionSettings::new(root.path())),
+                SessionOptions {
+                    workspace: WorkspaceOptions::new(root.path()),
+                    ..SessionOptions::new(client, model)
+                },
                 &path,
             )
             .await
@@ -1030,9 +1178,15 @@ async fn storage_failure_replies_to_core_and_close_reaps_the_started_tool() {
     ].into_iter().map(ScriptStep::Event).collect();
     let (client, model, _) = setup_with_scripts(vec![events]);
     let runtime = crate::Runtime::new();
-    let spec = SessionSpec::new(client, model, SessionSettings::new(root.path()));
+    let options = SessionOptions {
+        workspace: WorkspaceOptions::new(root.path()),
+        ..SessionOptions::new(client, model)
+    };
     let handle = runtime
-        .create_session(spec.clone(), SessionPersistence::Jsonl(path.clone()))
+        .create_session(SessionOptions {
+            persistence: SessionPersistence::Jsonl(path.clone()),
+            ..options.clone()
+        })
         .await
         .unwrap();
     let run = handle
@@ -1059,7 +1213,7 @@ async fn storage_failure_replies_to_core_and_close_reaps_the_started_tool() {
     assert!(handle.wait(run).await.is_err());
     assert!(!root.path().join("escaped").exists());
     // Keeping the old handle cannot retain the writer after the task joins.
-    let reopened = runtime.open_session(spec, &path).await.unwrap();
+    let reopened = runtime.open_session(options, &path).await.unwrap();
     assert_eq!(
         reopened.snapshot().last_run.unwrap().outcome,
         RunOutcome::Interrupted
@@ -1181,10 +1335,10 @@ async fn display_order_preserves_tool_preparation_and_last_delta_before_settleme
         let (client, model, _) = setup_with_scripts(scripts);
         let runtime = crate::Runtime::new();
         let handle = runtime
-            .create_session(
-                SessionSpec::new(client, model, SessionSettings::new(root.path())),
-                SessionPersistence::Memory,
-            )
+            .create_session(SessionOptions {
+                workspace: WorkspaceOptions::new(root.path()),
+                ..SessionOptions::new(client, model)
+            })
             .await
             .unwrap();
         let mut observer = handle.subscribe();

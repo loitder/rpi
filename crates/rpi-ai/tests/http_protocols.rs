@@ -136,7 +136,7 @@ async fn hard_http_event_and_response_limits_fail_without_success() {
         .await;
         let model = Model::new("test", "test", ApiKind::OpenAiChat);
         let client = Client::builder()
-            .provider(ProviderConfig::new("test", &mock.url, Auth::None))
+            .provider(ProviderOptions::new("test", &mock.url, Auth::None))
             .resource_limits(ResourceLimits {
                 max_sse_event_bytes: event_limit,
                 max_response_bytes: total_limit,

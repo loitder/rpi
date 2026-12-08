@@ -5,7 +5,7 @@ use rpi_agent::{
     ToolContext, ToolError, TurnDecision,
 };
 use rpi_ai::{
-    ApiKind, Auth, Client, Message, Model, ProviderConfig, RequestOptions, Secret, Tool, ToolCall,
+    ApiKind, Auth, Client, Message, Model, ProviderOptions, RequestOptions, Secret, Tool, ToolCall,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -267,7 +267,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     model.capabilities.tool_calling = true;
     model.max_output_tokens = Some(config.max_tokens);
     let client = Client::builder()
-        .provider(ProviderConfig::new("example", config.base_url, auth))
+        .provider(ProviderOptions::new("example", config.base_url, auth))
         .model(model.clone())
         .build()?;
 

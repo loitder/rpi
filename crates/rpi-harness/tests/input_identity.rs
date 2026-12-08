@@ -6,12 +6,12 @@ use rpi_agent::{
     NextTurnUpdate, RequestContext, RequestUpdate, TurnDecision,
 };
 use rpi_ai::{
-    ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderConfig, StopReason,
+    ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderOptions, StopReason,
     UserContent, UserMessage,
     api::scripted::{ScriptStep, ScriptedAdapter},
     stream::AdapterEvent,
 };
-use rpi_harness::{Extension, SessionSettings};
+use rpi_harness::{Extension, WorkspaceOptions};
 use rpi_protocol::{PromptInput, RunOutcome};
 use serde_json::Value;
 use std::{
@@ -134,7 +134,7 @@ async fn session(
     let mut model = Model::new("offline", "test", ApiKind::OpenAiChat);
     model.capabilities.tool_calling = true;
     let client = Client::builder()
-        .provider(ProviderConfig::new(
+        .provider(ProviderOptions::new(
             "offline",
             "http://localhost/v1",
             Auth::None,
@@ -143,7 +143,7 @@ async fn session(
         .adapter(adapter.clone())
         .build()
         .unwrap();
-    let mut settings = SessionSettings::new(root);
+    let mut settings = WorkspaceOptions::new(root);
     if let Some(hook) = hook {
         let mut extension = Extension::new("boundary");
         extension.hooks = Some(hook);

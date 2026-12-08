@@ -1,6 +1,7 @@
-use crate::args::Args;
-use rpi_ai::{ApiKind, Auth, Client, Model, ProviderConfig, Secret};
-use rpi_harness::{SessionSettings, mcp::McpServerConfig};
+use crate::args::Overrides;
+use anyhow::Context;
+use rpi_ai::{ApiKind, Auth, Client, Model, ProviderOptions, Secret};
+use rpi_harness::{WorkspaceOptions, mcp::McpServerOptions};
 use serde::Deserialize;
 use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
 
@@ -43,15 +44,15 @@ struct McpConfig {
 pub(crate) struct Loaded {
     pub client: Client,
     pub model: Model,
-    pub settings: SessionSettings,
-    pub mcp_servers: Vec<McpServerConfig>,
+    pub settings: WorkspaceOptions,
+    pub mcp_servers: Vec<McpServerOptions>,
 }
 
 fn default_tokens() -> u32 {
     4096
 }
 
-pub(crate) fn load(args: &Args) -> Result<Loaded, Box<dyn std::error::Error>> {
+pub(crate) fn load(args: &Overrides) -> anyhow::Result<Loaded> {
     let cwd = args
         .cwd
         .clone()
@@ -62,12 +63,13 @@ pub(crate) fn load(args: &Args) -> Result<Loaded, Box<dyn std::error::Error>> {
         .config
         .clone()
         .unwrap_or_else(|| cwd.join("agent.local.json"));
-    let mut config: Config =
-        serde_json::from_str(&fs::read_to_string(&config_path).map_err(|e| {
-            std::io::Error::new(e.kind(), format!("{}: {e}", config_path.display()))
-        })?)?;
-    if let Some(api) = &args.api {
-        config.api = serde_json::from_value(serde_json::Value::String(api.clone()))?;
+    let mut config: Config = serde_json::from_str(
+        &fs::read_to_string(&config_path)
+            .with_context(|| format!("reading {}", config_path.display()))?,
+    )
+    .with_context(|| format!("parsing {}", config_path.display()))?;
+    if let Some(api) = args.api {
+        config.api = api.into();
     }
     if let Some(model) = &args.model {
         config.model.clone_from(model);
@@ -92,11 +94,16 @@ pub(crate) fn load(args: &Args) -> Result<Loaded, Box<dyn std::error::Error>> {
     model.capabilities.tool_calling = true;
     model.max_output_tokens = Some(config.max_tokens);
     let client = Client::builder()
-        .provider(ProviderConfig::new("local", config.base_url, auth))
+        .provider(ProviderOptions::new("local", config.base_url, auth))
         .model(model.clone())
         .build()?;
-    let mut settings = SessionSettings::new(cwd);
-    if let Some(tools) = args.tools.clone().or(config.builtin_tools) {
+    let mut settings = WorkspaceOptions::new(cwd);
+    if let Some(tools) = args
+        .tools
+        .as_ref()
+        .map(|tools| tools.0.clone())
+        .or(config.builtin_tools)
+    {
         settings.builtin_tools = tools;
     }
     if let Some(limit) = args.max_requests {
@@ -114,7 +121,7 @@ pub(crate) fn load(args: &Args) -> Result<Loaded, Box<dyn std::error::Error>> {
         .mcp_servers
         .into_iter()
         .map(|config| {
-            let mut server = McpServerConfig::new(config.name, config.command);
+            let mut server = McpServerOptions::new(config.name, config.command);
             server.args = config.args;
             server.cwd = Some(
                 config
@@ -134,4 +141,42 @@ pub(crate) fn load(args: &Args) -> Result<Loaded, Box<dyn std::error::Error>> {
         settings,
         mcp_servers,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::args::Args;
+    use clap::Parser;
+    use serde_json::json;
+
+    #[test]
+    fn omitted_cli_overrides_preserve_file_settings() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(
+            root.path().join("agent.local.json"),
+            json!({
+                "api":"anthropic-messages", "base_url":"http://127.0.0.1:1", "model":"configured",
+                "max_tokens":1234, "model_retries":7, "builtin_tools":["ls"], "context_budget":9000,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let args = Args::try_parse_from([
+            std::ffi::OsStr::new("rpi"),
+            "--cwd".as_ref(),
+            root.path().as_os_str(),
+        ])
+        .unwrap();
+        let loaded = load(&args.overrides).unwrap();
+        assert_eq!(loaded.model.key.id, "configured");
+        assert_eq!(loaded.model.api, ApiKind::AnthropicMessages);
+        assert_eq!(loaded.model.max_output_tokens, Some(1234));
+        assert_eq!(loaded.settings.model_retries, 7);
+        assert_eq!(loaded.settings.context_budget, Some(9000));
+        assert_eq!(
+            loaded.settings.builtin_tools,
+            vec![rpi_harness::tools::BuiltinTool::Ls]
+        );
+    }
 }

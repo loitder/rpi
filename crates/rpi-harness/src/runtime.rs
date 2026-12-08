@@ -1,6 +1,6 @@
 //! Session registration, task ownership and coordinated shutdown.
 use crate::{
-    RuntimeError, SessionError, SessionHandle, SessionPersistence, SessionSpec, SessionStatus,
+    RuntimeError, SessionError, SessionHandle, SessionOptions, SessionPersistence, SessionStatus,
     session::{Session, owner::Source},
 };
 use rpi_agent::CancellationToken;
@@ -79,28 +79,29 @@ impl Runtime {
     /// Rejects invalid setup, existing log paths, duplicate identities or shutdown.
     pub async fn create_session(
         &self,
-        spec: SessionSpec,
-        persistence: SessionPersistence,
+        mut options: SessionOptions,
     ) -> Result<SessionHandle, RuntimeError> {
         self.ensure_open()?;
-        let source = match persistence {
+        let source = match std::mem::take(&mut options.persistence) {
             SessionPersistence::Memory => Source::Memory,
             SessionPersistence::Jsonl(path) => Source::Create(path),
         };
-        let session = Session::build(spec, source).await?;
+        let session = Session::build(options, source).await?;
         self.register(session).await
     }
     /// Recovers an existing log before registering its unique owner task.
+    ///
+    /// Uses `path` regardless of the creation destination in `options.persistence`.
     ///
     /// # Errors
     /// Rejects locked/corrupt logs, unsafe recovery, invalid setup or shutdown.
     pub async fn open_session(
         &self,
-        spec: SessionSpec,
+        options: SessionOptions,
         path: impl AsRef<Path>,
     ) -> Result<SessionHandle, RuntimeError> {
         self.ensure_open()?;
-        let session = Session::build(spec, Source::Open(path.as_ref().to_owned())).await?;
+        let session = Session::build(options, Source::Open(path.as_ref().to_owned())).await?;
         self.register(session).await
     }
     fn ensure_open(&self) -> Result<(), RuntimeError> {

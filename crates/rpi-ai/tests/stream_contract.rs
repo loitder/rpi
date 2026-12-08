@@ -32,7 +32,7 @@ fn client(scripts: Vec<Vec<S>>) -> (Client, Model, ScriptedAdapter) {
     let mut model = Model::new("local", "test", ApiKind::OpenAiChat);
     model.capabilities.tool_calling = true;
     let client = Client::builder()
-        .provider(ProviderConfig::new(
+        .provider(ProviderOptions::new(
             "local",
             "http://localhost/v1/",
             Auth::None,

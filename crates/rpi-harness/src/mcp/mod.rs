@@ -26,7 +26,7 @@ const MAX_TOOLS: usize = 4096;
 /// Configuration for an explicitly launched local MCP server.
 /// Debug output omits argument and environment values, which may contain credentials.
 #[derive(Clone)]
-pub struct McpServerConfig {
+pub struct McpServerOptions {
     /// Identifier used as the prefix of registered tool names.
     pub name: String,
     /// Executable, resolved by the host's PATH when relative.
@@ -41,9 +41,9 @@ pub struct McpServerConfig {
     pub timeout: Duration,
 }
 
-impl std::fmt::Debug for McpServerConfig {
+impl std::fmt::Debug for McpServerOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("McpServerConfig")
+        f.debug_struct("McpServerOptions")
             .field("name", &self.name)
             .field("command", &self.command)
             .field("args_count", &self.args.len())
@@ -54,7 +54,7 @@ impl std::fmt::Debug for McpServerConfig {
     }
 }
 
-impl McpServerConfig {
+impl McpServerOptions {
     /// Configures a server with a 60-second request deadline.
     pub fn new(name: impl Into<String>, command: impl Into<String>) -> Self {
         Self {
@@ -99,7 +99,7 @@ impl McpConnection {
     /// # Errors
     /// Fails for an invalid name, spawn failure, timeout, cancellation, or protocol error.
     pub async fn connect(
-        config: McpServerConfig,
+        config: McpServerOptions,
         cancellation: CancellationToken,
     ) -> Result<Self, McpError> {
         if config.name.is_empty()

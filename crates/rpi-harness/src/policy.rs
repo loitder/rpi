@@ -1,6 +1,6 @@
 //! Explicit ordering of built-in execution policy and application extensions.
 use crate::{
-    SessionSettings,
+    WorkspaceOptions,
     compaction::AutoCompact,
     run_policy::RunPolicy,
     session::{plain_message, plain_messages},
@@ -25,7 +25,7 @@ impl SessionPolicy {
     pub fn new(
         client: Client,
         port: crate::execution::RunPort,
-        settings: &SessionSettings,
+        settings: &WorkspaceOptions,
         run: Arc<RunPolicy>,
     ) -> Self {
         Self {

@@ -1,0 +1,502 @@
+use super::{app::UiSession, transcript::sanitize};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Margin, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{
+        Block, BorderType, Borders, Padding, Paragraph, Scrollbar, ScrollbarOrientation,
+        ScrollbarState, Wrap,
+    },
+};
+use rpi_harness::SessionStatus;
+use rpi_protocol::SessionId;
+use std::collections::BTreeMap;
+
+pub(super) const ACCENT: Color = Color::Indexed(173);
+pub(super) const MUTED: Color = Color::DarkGray;
+
+pub(super) fn draw(
+    frame: &mut Frame,
+    current: &SessionId,
+    sessions: &mut BTreeMap<SessionId, UiSession>,
+    model: &str,
+    closing: bool,
+) {
+    let area = frame.area();
+    if area.width < 20 || area.height < 7 {
+        sessions
+            .get_mut(current)
+            .expect("current session is registered")
+            .transcript
+            .viewport(Rect::default());
+        frame.render_widget(
+            Paragraph::new(if closing {
+                "Closing..."
+            } else {
+                "Terminal too small; resize or Ctrl+D to exit."
+            }),
+            area,
+        );
+        if !closing {
+            let state = sessions
+                .get_mut(current)
+                .expect("current session is registered");
+            state.skills.draw_panel(frame, &state.snapshot.cwd);
+        }
+        return;
+    }
+    let content = area.inner(Margin::new(if area.width >= 50 { 2 } else { 1 }, 0));
+    let state = &sessions[current];
+    let session_height = u16::from(sessions.len() > 1 && content.height >= 12) * 2;
+    let rows = Paragraph::new(state.editor.area.lines().join("\n"))
+        .wrap(Wrap { trim: false })
+        .line_count(content.width.saturating_sub(2));
+    let input_height = (rows.clamp(1, 6) as u16 + 2).min(content.height.saturating_sub(4));
+    let completion_height = if closing || state.transcript.browsing() {
+        0
+    } else {
+        let height = state.skills.completion_height().min(
+            content
+                .height
+                .saturating_sub(input_height + session_height + 6),
+        );
+        if height >= 3 { height } else { 0 }
+    };
+    let welcome = state.snapshot.messages.is_empty()
+        && !state.transcript.has_temporary_content()
+        && !state.skills.panel_open()
+        && completion_height == 0
+        && content.width >= 76
+        && content.height >= (input_height + session_height + 15).max(20)
+        && !closing;
+    let layout = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(session_height),
+        Constraint::Length(if welcome { 10 } else { 0 }),
+        Constraint::Min(0),
+        Constraint::Length(completion_height),
+        Constraint::Length(1),
+        Constraint::Length(input_height),
+        Constraint::Length(1),
+    ])
+    .split(content);
+
+    draw_header(frame, layout[0], model, state);
+    if session_height > 0 {
+        draw_sessions(frame, layout[1], current, sessions);
+    }
+    if welcome {
+        draw_welcome(frame, layout[2], model, state);
+    }
+
+    let state = sessions
+        .get_mut(current)
+        .expect("current session is registered");
+    let body = layout[3];
+    state.transcript.viewport(body);
+    state.transcript.prepare(&state.snapshot, body.width);
+    let lines = state.transcript.window(body.height);
+    frame.render_widget(Paragraph::new(lines), body);
+    let (total, position) = state.transcript.position();
+    if total > 0 {
+        let mut scrollbar = ScrollbarState::new(total).position(position);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(None)
+                .thumb_style(Style::default().fg(MUTED)),
+            Rect {
+                width: body.width + 1,
+                ..body
+            },
+            &mut scrollbar,
+        );
+    }
+    if !closing {
+        state.skills.draw_completion(frame, layout[4]);
+    }
+    draw_status(frame, layout[5], state, closing);
+    draw_input(frame, layout[6], state, closing);
+    let hints = if completion_height >= 3 {
+        "↑/↓ skills · Tab/Enter complete · Esc close"
+    } else if state.transcript.browsing() {
+        if content.width >= 76 {
+            "↑/↓ tools · Enter expand/collapse · Esc input · Ctrl+O details · PgUp/PgDn scroll"
+        } else {
+            "↑/↓ tools · Enter toggle · Esc input"
+        }
+    } else if content.width >= 88 {
+        "Enter send · Alt+Enter newline · F6 tools · Ctrl+O details · Tab sessions · /help"
+    } else if content.width >= 76 {
+        "Enter send · Alt+Enter newline · F6 tools · Ctrl+O details · /help"
+    } else if content.width >= 54 {
+        "Enter send · F6 tools · Ctrl+O details · /help"
+    } else {
+        "PgUp/PgDn scroll"
+    };
+    frame.render_widget(
+        Paragraph::new(hints).style(Style::default().fg(MUTED)),
+        layout[7],
+    );
+    if !closing {
+        state.skills.draw_panel(frame, &state.snapshot.cwd);
+    }
+}
+
+fn draw_header(frame: &mut Frame, area: Rect, model: &str, state: &UiSession) {
+    let columns = Layout::horizontal([Constraint::Length(16), Constraint::Min(0)]).split(area);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("✳ rpi ", Style::default().fg(ACCENT).bold()),
+            Span::styled(
+                concat!("v", env!("CARGO_PKG_VERSION")),
+                Style::default().fg(MUTED),
+            ),
+        ])),
+        columns[0],
+    );
+    frame.render_widget(
+        Paragraph::new(sanitize(&format!(
+            "{model} · {}",
+            state.snapshot.cwd.display()
+        )))
+        .style(Style::default().fg(MUTED))
+        .right_aligned(),
+        columns[1],
+    );
+}
+
+fn draw_welcome(frame: &mut Frame, area: Rect, model: &str, state: &UiSession) {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .title(" Let's build something ")
+        .padding(Padding::horizontal(2));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let columns =
+        Layout::horizontal([Constraint::Percentage(46), Constraint::Percentage(54)]).split(inner);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::styled("Welcome to rpi", Style::default().bold()),
+            Line::default(),
+            Line::styled("╭──────╮", Style::default().fg(ACCENT)),
+            Line::styled("│  >_  │", Style::default().fg(ACCENT)),
+            Line::styled("╰──────╯", Style::default().fg(ACCENT)),
+            Line::from(sanitize(model)),
+            Line::styled(
+                sanitize(&state.snapshot.cwd.display().to_string()),
+                Style::default().fg(MUTED),
+            ),
+        ])
+        .centered(),
+        columns[0],
+    );
+    let tips = Block::new()
+        .borders(Borders::LEFT)
+        .border_style(Style::default().fg(MUTED))
+        .padding(Padding::left(2));
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::styled("Start with a task", Style::default().fg(ACCENT).bold()),
+            Line::from("Ask a question, fix a bug,"),
+            Line::from("or describe what you want to build."),
+            Line::default(),
+            command_tip("/help", "Explore commands"),
+            command_tip("/skills", "Discover project skills"),
+            command_tip("/new", "Start a fresh session"),
+        ])
+        .block(tips),
+        columns[1],
+    );
+}
+
+fn command_tip(command: &'static str, description: &'static str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{command:<9}"), Style::default().bold()),
+        Span::styled(description, Style::default().fg(MUTED)),
+    ])
+}
+
+fn draw_sessions(
+    frame: &mut Frame,
+    area: Rect,
+    current: &SessionId,
+    sessions: &BTreeMap<SessionId, UiSession>,
+) {
+    let selected = sessions.keys().position(|id| id == current).unwrap_or(0);
+    // Keep the selected session visible even when the row cannot fit every tab.
+    let capacity = usize::from(area.width.saturating_sub(12) / 22).max(1);
+    let start = (selected + 1).saturating_sub(capacity);
+    let mut spans = vec![Span::styled("Sessions ", Style::default().fg(MUTED))];
+    for (index, (id, state)) in sessions.iter().enumerate().skip(start).take(capacity) {
+        let suffix: String =
+            id.0.chars()
+                .rev()
+                .take(6)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+        let (status, color) = status(state.snapshot.status);
+        let marker = if state.unread { "●" } else { "·" };
+        let style = if id == current {
+            Style::default().fg(ACCENT).bold().underlined()
+        } else {
+            Style::default().fg(color)
+        };
+        spans.push(Span::styled(
+            format!(" {} {suffix} {marker} {status} ", index + 1),
+            style,
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn status(status: SessionStatus) -> (&'static str, Color) {
+    match status {
+        SessionStatus::Idle => ("Ready", Color::Green),
+        SessionStatus::Running => ("Working", ACCENT),
+        SessionStatus::Cancelling => ("Cancelling", Color::Yellow),
+        SessionStatus::Faulted => ("Error", Color::Red),
+        SessionStatus::Closed => ("Closed", MUTED),
+        _ => ("Unknown", MUTED),
+    }
+}
+
+fn draw_status(frame: &mut Frame, area: Rect, state: &UiSession, closing: bool) {
+    let (label, color) = if closing {
+        ("Closing; waiting for tools to settle...", Color::Yellow)
+    } else {
+        status(state.snapshot.status)
+    };
+    let mut spans = vec![Span::styled(
+        format!("● {label}"),
+        Style::default().fg(color),
+    )];
+    if state.transcript.detailed() {
+        spans.push(Span::styled(
+            "  ·  Detailed transcript",
+            Style::default().fg(ACCENT),
+        ));
+    }
+    if !closing && state.snapshot.active_run.is_some() {
+        spans.push(Span::styled(
+            "  ·  Ctrl+C cancel  ·  Send a message to steer",
+            Style::default().fg(MUTED),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn draw_input(frame: &mut Frame, area: Rect, state: &mut UiSession, closing: bool) {
+    let border = if closing || state.transcript.browsing() || state.skills.panel_open() {
+        MUTED
+    } else {
+        ACCENT
+    };
+    let block = Block::new()
+        .borders(Borders::TOP | Borders::BOTTOM)
+        .border_style(Style::default().fg(border))
+        .padding(Padding::left(2));
+    state.editor.area.set_block(block);
+    state.editor.area.set_cursor_line_style(Style::default());
+    state.editor.area.set_cursor_style(
+        if state.transcript.browsing() || state.skills.panel_open() {
+            Style::default()
+        } else {
+            Style::default().fg(ACCENT).add_modifier(Modifier::REVERSED)
+        },
+    );
+    state.editor.area.set_placeholder_text(if closing {
+        "Waiting for shutdown..."
+    } else if state.snapshot.active_run.is_some() {
+        "Add guidance while rpi is working..."
+    } else {
+        "Ask rpi to do something..."
+    });
+    state
+        .editor
+        .area
+        .set_placeholder_style(Style::default().fg(MUTED));
+    frame.render_widget(&state.editor.area, area);
+    frame.render_widget(
+        Paragraph::new("❯").style(Style::default().fg(border).bold()),
+        Rect::new(area.x, area.y + 1, 1, 1),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::transcript::fixture;
+    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
+
+    fn text(buffer: &Buffer) -> String {
+        buffer.content().iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn layout_fits_real_area_and_resize_preserves_each_sessions_draft() {
+        let snapshot = fixture();
+        let id = snapshot.session_id.clone();
+        let mut first = UiSession::new(snapshot.clone());
+        first.editor.event(crossterm::event::Event::Paste(
+            "你好 é 👨‍👩‍👧‍👦\nsecond line".into(),
+        ));
+        let mut other = snapshot;
+        other.session_id = SessionId("other".into());
+        let other_id = other.session_id.clone();
+        let mut sessions = BTreeMap::from([
+            (id.clone(), first),
+            (other_id.clone(), UiSession::new(other)),
+        ]);
+        for (width, height) in [(100, 24), (40, 12), (20, 7), (10, 4), (1, 1), (100, 24)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &id, &mut sessions, "test", false))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer.area, Rect::new(0, 0, width, height));
+            let symbols = text(buffer);
+            if width == 100 {
+                assert!(symbols.contains("Sessions"));
+                assert!(symbols.contains("Welcome to rpi"));
+                assert!(symbols.contains("second line"));
+            } else if width == 40 {
+                assert!(symbols.contains("Sessions"));
+                assert!(!symbols.contains("Welcome to rpi"));
+            }
+            terminal
+                .draw(|frame| draw(frame, &other_id, &mut sessions, "test", false))
+                .unwrap();
+            assert_eq!(sessions[&id].editor.area.lines()[1], "second line");
+            assert_eq!(sessions[&other_id].editor.area.lines(), [""]);
+        }
+    }
+
+    #[test]
+    fn conversation_uses_full_width_and_closing_remains_visible() {
+        let mut snapshot = fixture();
+        snapshot.status = SessionStatus::Idle;
+        snapshot.active_run = None;
+        let id = snapshot.session_id.clone();
+        let mut state = UiSession::new(snapshot);
+        state.transcript.notice("A conversation message");
+        let mut sessions = BTreeMap::from([(id.clone(), state)]);
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &id, &mut sessions, "test-model", false))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let symbols = text(buffer);
+        assert!(!symbols.contains("Welcome to rpi"));
+        assert!(!symbols.contains("Sessions"));
+        assert!(symbols.contains("Ready"));
+        assert!(symbols.contains("Ask rpi to do something..."));
+        assert_eq!(
+            buffer[(2, 2)].symbol(),
+            "A",
+            "conversation starts at the content margin"
+        );
+        terminal
+            .draw(|frame| draw(frame, &id, &mut sessions, "test-model", true))
+            .unwrap();
+        assert!(
+            text(terminal.backend().buffer()).contains("Closing; waiting for tools to settle...")
+        );
+    }
+
+    #[test]
+    fn multiline_input_keeps_status_and_hints_when_welcome_no_longer_fits() {
+        let snapshot = fixture();
+        let id = snapshot.session_id.clone();
+        let mut state = UiSession::new(snapshot);
+        state.editor.event(crossterm::event::Event::Paste(
+            "first\nsecond\nthird\nfourth\nfifth\nsixth".into(),
+        ));
+        let mut sessions = BTreeMap::from([(id.clone(), state)]);
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &id, &mut sessions, "test", false))
+            .unwrap();
+        let symbols = text(terminal.backend().buffer());
+        assert!(!symbols.contains("Welcome to rpi"));
+        for expected in ["first", "sixth", "Working", "Alt+Enter newline"] {
+            assert!(symbols.contains(expected), "missing {expected:?}");
+        }
+    }
+
+    #[test]
+    fn session_overflow_keeps_current_and_unread_session_visible() {
+        let mut sessions = BTreeMap::new();
+        for index in 0..12 {
+            let mut snapshot = fixture();
+            snapshot.session_id = SessionId(format!("session-{index:02}"));
+            let mut state = UiSession::new(snapshot.clone());
+            state.unread = index == 10;
+            sessions.insert(snapshot.session_id, state);
+        }
+        let current = SessionId("session-11".into());
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &current, &mut sessions, "test", false))
+            .unwrap();
+        let symbols = text(terminal.backend().buffer());
+        assert!(symbols.contains("12 ion-11"));
+        assert!(symbols.contains("11 ion-10 ●"));
+    }
+
+    #[test]
+    fn skill_panel_and_completion_fit_the_conversation_layout_and_hide_on_shutdown() {
+        let snapshot = fixture();
+        let id = snapshot.session_id.clone();
+        let mut state = UiSession::new(snapshot);
+        state.skills = crate::tui::skills::Skills::new(crate::tui::skills::fixture());
+        state.editor.replace("/skill rust");
+        state.skills.sync(&state.editor);
+        let mut sessions = BTreeMap::from([(id.clone(), state)]);
+        for (width, height) in [(120, 32), (80, 24), (45, 18), (20, 7), (1, 1)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &id, &mut sessions, "test", false))
+                .unwrap();
+            if width >= 80 {
+                let symbols = text(terminal.backend().buffer());
+                assert!(symbols.contains("rust-port"));
+                assert!(symbols.contains("Tab/Enter complete"));
+                assert!(!symbols.contains("Welcome to rpi"));
+                assert!(symbols.contains("Working"));
+            }
+            assert_eq!(sessions[&id].editor.area.lines(), ["/skill rust"]);
+        }
+        sessions
+            .get_mut(&id)
+            .unwrap()
+            .skills
+            .open(crate::tui::skills::fixture());
+        for (width, height) in [(100, 24), (80, 24), (45, 18), (20, 7), (1, 1), (100, 24)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &id, &mut sessions, "test", false))
+                .unwrap();
+            if width >= 80 {
+                let symbols = text(terminal.backend().buffer());
+                assert!(symbols.contains("Skills · 4 / 4"));
+                assert!(symbols.contains("Search skills…"));
+                assert!(symbols.contains("rust-review"));
+                assert!(symbols.contains("Enter use"));
+            }
+            terminal
+                .draw(|frame| draw(frame, &id, &mut sessions, "test", true))
+                .unwrap();
+            if width >= 80 {
+                let symbols = text(terminal.backend().buffer());
+                assert!(symbols.contains("Closing; waiting for tools to settle..."));
+                assert!(!symbols.contains("Skills · 4 / 4"));
+            }
+        }
+    }
+}

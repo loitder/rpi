@@ -1,6 +1,6 @@
 //! Native multi-session embedding with independent working directories and control.
-use rpi_ai::{ApiKind, Auth, Client, Model, ProviderConfig, Secret};
-use rpi_harness::{Runtime, SessionPersistence, SessionSettings, SessionSpec};
+use rpi_ai::{ApiKind, Auth, Client, Model, ProviderOptions, Secret};
+use rpi_harness::{Runtime, SessionOptions, WorkspaceOptions};
 use rpi_protocol::PromptInput;
 
 #[tokio::main]
@@ -16,7 +16,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     model.max_output_tokens = Some(4096);
     let auth = std::env::var("API_KEY").map_or(Auth::None, |key| Auth::Bearer(Secret::new(key)));
     let client = Client::builder()
-        .provider(ProviderConfig::new(
+        .provider(ProviderOptions::new(
             "example",
             std::env::var("BASE_URL")?,
             auth,
@@ -25,20 +25,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     let runtime = Runtime::new();
     let first = runtime
-        .create_session(
-            SessionSpec::new(
-                client.clone(),
-                model.clone(),
-                SessionSettings::new(&paths[0]),
-            ),
-            SessionPersistence::Memory,
-        )
+        .create_session(SessionOptions {
+            workspace: WorkspaceOptions::new(&paths[0]),
+            ..SessionOptions::new(client.clone(), model.clone())
+        })
         .await?;
     let second = runtime
-        .create_session(
-            SessionSpec::new(client, model, SessionSettings::new(&paths[1])),
-            SessionPersistence::Memory,
-        )
+        .create_session(SessionOptions {
+            workspace: WorkspaceOptions::new(&paths[1]),
+            ..SessionOptions::new(client, model)
+        })
         .await?;
     let (left, right) = tokio::join!(
         first.submit(PromptInput {

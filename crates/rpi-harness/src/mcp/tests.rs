@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn configuration_debug_omits_argument_and_environment_values() {
-    let mut config = McpServerConfig::new("fixture", "example-mcp-server");
+    let mut config = McpServerOptions::new("fixture", "example-mcp-server");
     config.args = vec!["--credential".into(), "argument-canary".into()];
     config
         .env
@@ -49,7 +49,7 @@ async fn fixture(timeout: Duration) -> (McpConnection, tempfile::TempDir) {
     let directory = tempfile::tempdir().unwrap();
     let script = directory.path().join("server.py");
     std::fs::write(&script, SERVER).unwrap();
-    let mut config = McpServerConfig::new("fixture", "python3");
+    let mut config = McpServerOptions::new("fixture", "python3");
     config.args = vec!["-u".into(), script.to_str().unwrap().into()];
     config.timeout = timeout;
     (
@@ -160,7 +160,7 @@ async fn scripted_fixture(script: &str) -> (McpConnection, tempfile::TempDir) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("server.py");
     std::fs::write(&path, script).unwrap();
-    let mut config = McpServerConfig::new("boundary", "python3");
+    let mut config = McpServerOptions::new("boundary", "python3");
     config.args = vec!["-u".into(), path.to_str().unwrap().into()];
     config.cwd = Some(directory.path().into());
     config.timeout = Duration::from_secs(5);

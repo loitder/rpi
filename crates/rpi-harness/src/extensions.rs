@@ -1,4 +1,4 @@
-use crate::{SessionSettings, tools};
+use crate::{WorkspaceOptions, tools};
 use rpi_agent::{
     AgentHooks, AgentMessage, AgentToolResult, AgentTurnContext, BoxFuture, CancellationToken,
     HookError, ModelRetryContext, ModelRetryDecision, NextTurnUpdate, NoHooks, RegisteredTool,
@@ -45,7 +45,7 @@ impl Extension {
     }
 }
 
-pub(crate) fn tools(settings: &SessionSettings) -> Vec<RegisteredTool> {
+pub(crate) fn tools(settings: &WorkspaceOptions) -> Vec<RegisteredTool> {
     let mut result = tools::builtins(settings);
     result.extend(
         settings
@@ -56,7 +56,7 @@ pub(crate) fn tools(settings: &SessionSettings) -> Vec<RegisteredTool> {
     result
 }
 
-pub(crate) fn hooks(settings: &SessionSettings) -> Arc<dyn AgentHooks> {
+pub(crate) fn hooks(settings: &WorkspaceOptions) -> Arc<dyn AgentHooks> {
     Arc::new(HookChain {
         hooks: settings
             .extensions

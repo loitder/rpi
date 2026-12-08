@@ -11,6 +11,15 @@ name = "rpi"
 path = "src/main.rs"
 
 [dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "unstable-rendered-line-info"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
+ratatui-textarea = "0.9"
+pulldown-cmark = { version = "0.13", default-features = false }
+unicode-segmentation = "1"
+futures.workspace = true
+thiserror.workspace = true
 rpi-ai = { path = "../../crates/rpi-ai" }
 rpi-agent = { path = "../../crates/rpi-agent" }
 rpi-harness = { path = "../../crates/rpi-harness" }
@@ -20,6 +29,7 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["signal"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 
 [lints]

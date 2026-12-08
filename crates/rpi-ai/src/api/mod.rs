@@ -8,7 +8,7 @@ use crate::{
     error::GenerationError,
     message::MessageOrigin,
     model::{ApiKind, Model},
-    provider::ProviderConfig,
+    provider::ProviderOptions,
     request::{RequestOptions, ResourceLimits},
     stream::AdapterEvent,
 };
@@ -23,7 +23,7 @@ pub struct ApiRequest {
     /// Explicit model configuration.
     pub model: Model,
     /// Resolved endpoint and credentials (Debug redacts secrets).
-    pub provider: ProviderConfig,
+    pub provider: ProviderOptions,
     /// Transformed model input.
     pub context: Context,
     /// Validated options.
@@ -121,7 +121,7 @@ fn test_request(api: ApiKind) -> ApiRequest {
     model.capabilities.image_input = true;
     ApiRequest {
         model,
-        provider: ProviderConfig::new("fixture", "http://localhost/v1", crate::Auth::None),
+        provider: ProviderOptions::new("fixture", "http://localhost/v1", crate::Auth::None),
         context: Context::default(),
         options: RequestOptions::default(),
         origin: MessageOrigin {

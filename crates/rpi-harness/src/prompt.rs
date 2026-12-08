@@ -1,4 +1,4 @@
-use crate::{InstructionSource, ResourceCatalog, SessionError, SessionSettings, resources};
+use crate::{InstructionSource, ResourceCatalog, SessionError, WorkspaceOptions, resources};
 use std::path::Path;
 
 /// Effective system instructions and their sources, excluding model credentials.
@@ -12,7 +12,7 @@ pub struct PromptSnapshot {
     pub resources: ResourceCatalog,
 }
 
-pub(crate) async fn load(settings: &SessionSettings) -> Result<PromptSnapshot, SessionError> {
+pub(crate) async fn load(settings: &WorkspaceOptions) -> Result<PromptSnapshot, SessionError> {
     let mut snapshot = build(&settings.cwd, resources::load(&settings.cwd).await?);
     snapshot.resources = ResourceCatalog::discover(settings).await?;
     if !snapshot.resources.skills.is_empty() {

@@ -2,6 +2,7 @@
 use super::{
     input::{decode_input, input_message},
     record::Fact,
+    view::ToolExecutionView,
 };
 use crate::{ContextProjection, SessionEntry, SessionError, SessionTree, projection};
 use rpi_agent::AgentMessage;
@@ -35,6 +36,7 @@ pub(crate) struct SessionState {
     started_tools: BTreeSet<(RunId, String)>,
     raw_tools: BTreeSet<(RunId, String)>,
     final_tools: BTreeSet<(RunId, String)>,
+    tool_executions: Vec<ToolExecutionView>,
     pub active: Option<RunId>,
 }
 
@@ -52,6 +54,7 @@ impl SessionState {
             started_tools: BTreeSet::new(),
             raw_tools: BTreeSet::new(),
             final_tools: BTreeSet::new(),
+            tool_executions: Vec::new(),
         }
     }
 
@@ -67,6 +70,22 @@ impl SessionState {
         self.tree
             .project(self.tree.cursor)
             .expect("validated session tree")
+    }
+    pub fn tool_executions(&self, sources: &[EntryId]) -> Vec<ToolExecutionView> {
+        let sources: BTreeSet<_> = sources.iter().copied().collect();
+        self.tool_executions
+            .iter()
+            .filter(|tool| sources.contains(&tool.entry_id))
+            .cloned()
+            .collect()
+    }
+
+    fn tool_execution(&mut self, run_id: RunId, call_id: &str) -> &mut ToolExecutionView {
+        self.tool_executions
+            .iter_mut()
+            .rev()
+            .find(|tool| tool.run_id == run_id && tool.call_id == call_id)
+            .expect("validated tool fact has a declaring assistant entry")
     }
     pub fn result(&self, run_id: RunId) -> Option<&RunResult> {
         self.runs.get(&run_id).and_then(|run| run.result.as_ref())
@@ -270,6 +289,15 @@ impl SessionState {
                 if let AgentMessage::Model(Message::Assistant(assistant)) = &entry.message {
                     for content in &assistant.content {
                         if let rpi_ai::AssistantContent::ToolCall(call) = content {
+                            self.tool_executions.push(ToolExecutionView {
+                                entry_id: entry.id,
+                                run_id: entry.run_id.expect("assistant entries require run"),
+                                call_id: call.id.clone(),
+                                record_seq: self.record_seq,
+                                started: false,
+                                result: None,
+                                details: None,
+                            });
                             self.tools.remove(&(
                                 entry.run_id.expect("assistant entries require run"),
                                 call.id.clone(),
@@ -288,6 +316,7 @@ impl SessionState {
             }
             Fact::CursorMoved { cursor } => self.tree.cursor = cursor,
             Fact::ToolStarted { run_id, call } => {
+                self.tool_execution(run_id, &call.id).started = true;
                 self.started_tools.insert((run_id, call.id));
             }
             Fact::ToolSettled {
@@ -295,18 +324,19 @@ impl SessionState {
                 call_id,
                 content,
                 is_error,
+                details,
                 final_result: true,
-                ..
             } => {
+                let result = ToolResultMessage {
+                    tool_call_id: call_id.clone(),
+                    content,
+                    is_error,
+                };
+                let tool = self.tool_execution(run_id, &call_id);
+                tool.result = Some(result.clone());
+                tool.details = details;
                 self.final_tools.insert((run_id, call_id.clone()));
-                self.tools.insert(
-                    (run_id, call_id.clone()),
-                    ToolResultMessage {
-                        tool_call_id: call_id,
-                        content,
-                        is_error,
-                    },
-                );
+                self.tools.insert((run_id, call_id), result);
             }
             Fact::ToolSettled {
                 run_id,

@@ -1,6 +1,6 @@
 //! Native embedding: repeated runs share one session-owned memory history.
-use rpi_ai::{ApiKind, Auth, Client, Model, ProviderConfig, Secret};
-use rpi_harness::{Runtime, SessionPersistence, SessionSettings, SessionSpec};
+use rpi_ai::{ApiKind, Auth, Client, Model, ProviderOptions, Secret};
+use rpi_harness::{Runtime, SessionOptions, WorkspaceOptions};
 use rpi_protocol::PromptInput;
 
 #[tokio::main]
@@ -10,7 +10,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     model.max_output_tokens = Some(4096);
     let auth = std::env::var("API_KEY").map_or(Auth::None, |key| Auth::Bearer(Secret::new(key)));
     let client = Client::builder()
-        .provider(ProviderConfig::new(
+        .provider(ProviderOptions::new(
             "example",
             std::env::var("BASE_URL")?,
             auth,
@@ -19,14 +19,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     let runtime = Runtime::new();
     let session = runtime
-        .create_session(
-            SessionSpec::new(
-                client,
-                model,
-                SessionSettings::new(std::env::current_dir()?),
-            ),
-            SessionPersistence::Memory,
-        )
+        .create_session(SessionOptions {
+            workspace: WorkspaceOptions::new(std::env::current_dir()?),
+            ..SessionOptions::new(client, model)
+        })
         .await?;
     let prompts: Vec<_> = std::env::args().skip(1).collect();
     let prompts = if prompts.is_empty() {

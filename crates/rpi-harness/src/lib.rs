@@ -12,6 +12,7 @@ mod error;
 mod execution;
 mod extensions;
 pub mod mcp;
+mod options;
 mod policy;
 mod projection;
 mod prompt;
@@ -19,18 +20,15 @@ mod resources;
 mod run_policy;
 mod runtime;
 mod session;
-mod settings;
 mod skills;
 pub mod tools;
 
 pub use error::{RuntimeError, SessionError};
 pub use extensions::Extension;
+pub use options::{SessionOptions, SessionPersistence, WorkspaceOptions};
 pub use projection::{ContextProjection, SessionEntry, SessionTree};
 pub use prompt::PromptSnapshot;
 pub use resources::InstructionSource;
 pub use runtime::Runtime;
-pub use session::{
-    RuntimeEvent, SessionHandle, SessionPersistence, SessionSpec, SessionStatus, SessionView,
-};
-pub use settings::SessionSettings;
+pub use session::{RuntimeEvent, SessionHandle, SessionStatus, SessionView, ToolExecutionView};
 pub use skills::{PromptTemplate, ResourceCatalog, Skill};

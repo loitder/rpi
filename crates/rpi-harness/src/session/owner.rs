@@ -9,12 +9,13 @@ use super::{
     state::SessionState,
 };
 use crate::{
-    ContextProjection, PromptSnapshot, RuntimeError, SessionError, SessionSettings,
+    ContextProjection, PromptSnapshot, RuntimeError, SessionError, SessionOptions,
+    WorkspaceOptions,
     execution::{self, ActiveRun, CommitFact, ContextSnapshot, Environment, Request, RunReport},
     projection,
 };
 use rpi_agent::{AgentContext, AgentMessage, RunOutcome as AgentRunOutcome, ToolResultStage};
-use rpi_ai::{Client, Message, Model, RequestOptions, StopReason, ToolResultMessage};
+use rpi_ai::{Message, StopReason, ToolResultMessage};
 use rpi_protocol::{DisplayEvent, EntryId, PromptInput, RunId, RunOutcome, RunResult};
 use std::{
     collections::BTreeMap,
@@ -23,39 +24,6 @@ use std::{
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-/// Explicit model, client and local settings used to construct a session.
-#[derive(Debug, Clone)]
-pub struct SessionSpec {
-    client: Client,
-    model: Model,
-    settings: SessionSettings,
-    options: Option<RequestOptions>,
-}
-impl SessionSpec {
-    /// Combines caller-supplied model access with local session behavior.
-    pub fn new(client: Client, model: Model, settings: SessionSettings) -> Self {
-        Self {
-            client,
-            model,
-            settings,
-            options: None,
-        }
-    }
-    /// Replaces initial model request options.
-    pub fn with_options(mut self, options: RequestOptions) -> Self {
-        self.options = Some(options);
-        self
-    }
-}
-/// Destination for a newly created conversation's records.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub enum SessionPersistence {
-    /// Keep the authoritative conversation in memory only.
-    Memory,
-    /// Exclusively create and synchronize a new JSONL file.
-    Jsonl(PathBuf),
-}
 pub(crate) enum Source {
     Memory,
     Create(PathBuf),
@@ -66,7 +34,7 @@ pub(crate) struct Session {
     pub(super) state: SessionState,
     log: Storage,
     fault: Option<String>,
-    settings: SessionSettings,
+    settings: WorkspaceOptions,
     resources: PromptSnapshot,
     environment: Environment,
     active: Option<ActiveRun>,
@@ -92,8 +60,8 @@ pub(crate) struct Session {
     crash_after: Option<u64>,
 }
 impl Session {
-    pub async fn build(mut spec: SessionSpec, source: Source) -> Result<Self, SessionError> {
-        let settings = &mut spec.settings;
+    pub async fn build(mut options: SessionOptions, source: Source) -> Result<Self, SessionError> {
+        let settings = &mut options.workspace;
         if settings.max_model_requests == 0
             || settings.max_output_bytes < 256
             || settings.bash_timeout.is_zero()
@@ -102,7 +70,7 @@ impl Session {
         {
             return Err(SessionError::Invalid("request limit, timeout and context budget must be positive; output limit must be at least 256 bytes; compaction requires a context budget".into()));
         }
-        if !spec.model.capabilities.tool_calling {
+        if !options.model.capabilities.tool_calling {
             return Err(SessionError::Invalid(
                 "model must support tool calling".into(),
             ));
@@ -122,10 +90,7 @@ impl Session {
         let (state, log) = tokio::task::spawn_blocking(move || Self::load(&source, &cwd))
             .await
             .map_err(task_error)??;
-        let options = spec.options.unwrap_or(RequestOptions {
-            max_tokens: spec.model.max_output_tokens,
-            ..Default::default()
-        });
+        let projection = state.projection();
         let initial = SessionView {
             session_id: state.session_id.clone(),
             cwd: settings.cwd.clone(),
@@ -134,7 +99,9 @@ impl Session {
             last_run: state.last_run.clone(),
             record_seq: state.record_seq,
             event_seq: 0,
-            messages: state.projection().messages,
+            tool_executions: state.tool_executions(&projection.sources),
+            messages: projection.messages,
+            sources: projection.sources,
             error: None,
         };
         let (snapshots, _) = watch::channel(initial);
@@ -145,12 +112,12 @@ impl Session {
             state,
             log,
             fault: None,
-            settings: spec.settings,
+            settings: options.workspace,
             resources,
             environment: Environment {
-                client: spec.client,
-                model: spec.model,
-                options,
+                client: options.client,
+                model: options.model,
+                options: options.request_options,
                 context,
             },
             active: None,
@@ -303,6 +270,7 @@ impl Session {
         projection
     }
     fn snapshot(&self) -> SessionView {
+        let projection = self.state.projection();
         SessionView {
             session_id: self.state.session_id.clone(),
             cwd: self.settings.cwd.clone(),
@@ -325,7 +293,9 @@ impl Session {
             last_run: self.state.last_run.clone(),
             record_seq: self.state.record_seq,
             event_seq: self.event_seq,
-            messages: self.state.projection().messages,
+            tool_executions: self.state.tool_executions(&projection.sources),
+            messages: projection.messages,
+            sources: projection.sources,
             error: self.error.clone().or_else(|| self.fault.clone()),
         }
     }

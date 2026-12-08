@@ -187,10 +187,10 @@ Registry 以 `(provider, model_id)` 唯一标识模型。相同模型 ID 可以�
 
 `context_window` 是元信息。没有精确 tokenizer 时 SDK 不自动裁剪上下文，也不把字符数当作 Token 数。
 
-### 5.2 ProviderConfig
+### 5.2 ProviderOptions
 
 ```rust
-pub struct ProviderConfig {
+pub struct ProviderOptions {
     pub id: String,
     pub base_url: String,
     pub auth: Auth,
@@ -210,7 +210,7 @@ pub enum Auth {
 - Adapter 在该前缀下追加 `chat/completions` 或 `messages`，不能用以 `/` 开头的 URL join 意外丢掉 `/v1`。
 - 构建时校验 URL、header 名称和值；base URL 不接受内嵌凭证、query 或 fragment。
 - 凭证由应用显式传入；TOML 中的环境变量引用由配置加载器解析。
-- `Secret` 隐藏 Debug 输出，不实现凭证内容序列化；ProviderConfig 不作为会话消息持久化。
+- `Secret` 隐藏 Debug 输出，不实现凭证内容序列化；ProviderOptions 不作为会话消息持久化。
 - 不根据模型名称或域名推断 Provider、凭证或兼容开关。
 
 ### 5.3 Compatibility

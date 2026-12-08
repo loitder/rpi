@@ -10,15 +10,12 @@ Coding Agent 的原生执行宿主。`Runtime` 创建并持有多个会话任务
 
 ```rust,no_run
 use rpi_ai::{Client, Model};
-use rpi_harness::{Runtime, SessionPersistence, SessionSettings, SessionSpec};
+use rpi_harness::{Runtime, SessionOptions};
 use rpi_protocol::PromptInput;
 
 async fn task(client: Client, model: Model) -> Result<(), Box<dyn std::error::Error>> {
     let runtime = Runtime::new();
-    let session = runtime.create_session(
-        SessionSpec::new(client, model, SessionSettings::new(".")),
-        SessionPersistence::Memory,
-    ).await?;
+    let session = runtime.create_session(SessionOptions::new(client, model)).await?;
     let run = session.submit(PromptInput { text: "检查项目并修复测试失败".into() }).await?;
     let result = session.wait(run).await?;
     println!("{}", result.text);
@@ -28,6 +25,35 @@ async fn task(client: Client, model: Model) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 ```
+
+初始化配置统一使用 `*Options`：必填依赖通过 `new` 提供，可选字段通过结构更新语法覆盖，与 `AgentOptions` 一致。`SessionOptions` 默认使用当前目录、内存持久化和模型的输出 token 上限；本地目录、工具、扩展和执行限制放在 `WorkspaceOptions` 中：
+
+```rust,no_run
+use rpi_ai::{Client, Model, RequestOptions};
+use rpi_harness::{Runtime, SessionOptions, SessionPersistence, WorkspaceOptions};
+
+async fn create(client: Client, model: Model) -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::new();
+    let session = runtime.create_session(SessionOptions {
+        workspace: WorkspaceOptions {
+            cwd: "/path/to/project".into(),
+            max_model_requests: 16,
+            ..Default::default()
+        },
+        persistence: SessionPersistence::Jsonl("session.jsonl".into()),
+        request_options: RequestOptions {
+            max_tokens: Some(2048),
+            ..Default::default()
+        },
+        ..SessionOptions::new(client, model)
+    }).await?;
+    session.close().await?;
+    runtime.shutdown().await?;
+    Ok(())
+}
+```
+
+API 迁移：`SessionSpec` → `SessionOptions`，`SessionSettings` → `WorkspaceOptions`，`ProviderConfig` → `ProviderOptions`，`McpServerConfig` → `McpServerOptions`。`create_session` 的持久化参数移入 `SessionOptions.persistence`，原 `with_options` 改为直接设置 `request_options`。
 
 可运行示例支持连续传入多个提示词：
 
@@ -61,7 +87,7 @@ MODEL=my-model BASE_URL=http://localhost:8000/v1 API_KEY=local \
 
 ```rust,no_run
 use rpi_agent::{Tool, AgentToolResult, BoxFuture, ToolContext, ToolError};
-use rpi_harness::{Extension, SessionSettings, tools::BuiltinTool};
+use rpi_harness::{Extension, WorkspaceOptions, tools::BuiltinTool};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -88,15 +114,15 @@ impl Tool for Greeting {
 
 let mut extension = Extension::new("greetings");
 extension.add_tool(Greeting);
-let mut settings = SessionSettings::new(".");
+let mut settings = WorkspaceOptions::new(".");
 settings.builtin_tools = vec![BuiltinTool::Read];
 settings.extensions.push(extension);
-// Pass settings to SessionSpec::new as usual.
+// Assign settings to SessionOptions.workspace when creating the session.
 ```
 
-`SessionSettings.builtin_tools` 默认为 `BuiltinTool::coding()`，即 `[Read, Edit, Write, Bash]`；新增搜索工具默认关闭，声明顺序与配置一致。使用 `BuiltinTool::read_only()` 选择 `[Read, Grep, Find, Ls]`，清空列表关闭全部内置工具。扩展、MCP 与所选内置工具的名称必须唯一，同名不会静默覆盖。要替换内置工具，先从列表移除对应项，再通过 `Extension::add_tool` 注册同名实现。基础 prompt 不绑定具体工具名称，实际工具能力由当前声明决定。
+`WorkspaceOptions.builtin_tools` 默认为 `BuiltinTool::coding()`，即 `[Read, Edit, Write, Bash]`；新增搜索工具默认关闭，声明顺序与配置一致。使用 `BuiltinTool::read_only()` 选择 `[Read, Grep, Find, Ls]`，清空列表关闭全部内置工具。扩展、MCP 与所选内置工具的名称必须唯一，同名不会静默覆盖。要替换内置工具，先从列表移除对应项，再通过 `Extension::add_tool` 注册同名实现。基础 prompt 不绑定具体工具名称，实际工具能力由当前声明决定。
 
-内置实现分别公开为 `ReadTool / EditTool / WriteTool / BashTool / GrepTool / FindTool / LsTool`，可用显式 cwd、输出预算和 shell 时限构造，再通过 `Extension::add_tool` 注册；它们不持有整个 SessionSettings。自行组合内置实现时，应从默认选择中移除同名项。旧的 `TypedTool` / `ToolAdapter` 和 `AgentTool` 接口已移除：类型化实现改为 `rpi_agent::Tool` 并使用 `add_tool`；已有动态 schema 和回调改用 `DynamicTool` 与 `add_dynamic_tool`。
+内置实现分别公开为 `ReadTool / EditTool / WriteTool / BashTool / GrepTool / FindTool / LsTool`，可用显式 cwd、输出预算和 shell 时限构造，再通过 `Extension::add_tool` 注册；它们不持有整个 WorkspaceOptions。自行组合内置实现时，应从默认选择中移除同名项。旧的 `TypedTool` / `ToolAdapter` 和 `AgentTool` 接口已移除：类型化实现改为 `rpi_agent::Tool` 并使用 `add_tool`；已有动态 schema 和回调改用 `DynamicTool` 与 `add_dynamic_tool`。
 
 `tools::OutputCapture::new(max_bytes)` 提供通用分块捕获：依次 `push(&bytes).await?`，最后 `finish().await?` 得到 `CapturedOutput`；完整文本可直接使用 `CapturedOutput::text(&text, max_bytes).await?`。通过 `preview()`、`bytes()`、`is_truncated()` 和 `artifact()` 读取结果，`display()` 生成带 artifact 提示的模型文本。UTF-8 按完整字节流解码，预览不超过预算；无效字节仅在预览中替换，artifact 保留原始内容。超限才创建临时文件，未完成捕获在 Drop 时清理，已交付 artifact 保留供后续读取。发生 I/O 错误后应丢弃该捕获对象。
 
@@ -127,7 +153,7 @@ rpi --tools '' -p '只根据现有上下文回答'
 - `ls` 包含隐藏项，跟随符号链接判断目录，跳过失效链接和列举后消失的条目。按忽略大小写的固定字典序排序后分页，同名大小写使用精确名称决胜，保证不同宿主 locale 下页序稳定。
 - 搜索结果保持完整行，按配置的字节预算截断，`details.truncation` 记录总数与输出数；数量超限分别记录 `matchLimitReached / resultLimitReached / entryLimitReached`。搜索页可以缩小条件重跑，不产生完整输出 artifact。取消、解析错误和提前达到上限都会终止并 await 对应子进程。
 
-有意保留的 rpi 适配：字节预算沿用 SessionSettings（默认 32 KiB，Pi 为 50 KiB）；fd 使用 NUL 分帧，避免文件名中的换行被算作多条结果；rg 单条 JSON 记录另设 16 MiB 上限，防止超长单行耗尽内存；路径沿用 rpi 的 cwd/绝对路径约定。工具执行不负责下载依赖：`grep` 需要 PATH 中的 `rg`，`find` 需要 `fd`，缺失时返回工具错误。SDK 可用 `GrepTool::with_executable` / `FindTool::with_executable` 指定已有二进制路径。当前进程回收与平台支持范围沿用原有 macOS/Linux 宿主约定，未加入 PowerShell 工具。
+有意保留的 rpi 适配：字节预算沿用 WorkspaceOptions（默认 32 KiB，Pi 为 50 KiB）；fd 使用 NUL 分帧，避免文件名中的换行被算作多条结果；rg 单条 JSON 记录另设 16 MiB 上限，防止超长单行耗尽内存；路径沿用 rpi 的 cwd/绝对路径约定。工具执行不负责下载依赖：`grep` 需要 PATH 中的 `rg`，`find` 需要 `fd`，缺失时返回工具错误。SDK 可用 `GrepTool::with_executable` / `FindTool::with_executable` 指定已有二进制路径。当前进程回收与平台支持范围沿用原有 macOS/Linux 宿主约定，未加入 PowerShell 工具。
 
 搜索契约测试需要安装 ripgrep 和 fd；与运行时使用同一执行路径，不使用伪造的搜索结果：
 
@@ -139,7 +165,7 @@ cargo test -p rpi-harness --test search_contract
 
 创建时规范化 cwd，按根目录到 cwd 的顺序读取存在的 `AGENTS.md`，每份限制 256 KiB，拒绝不可读或非 UTF-8 内容。通过 `resources().await` 查看启动时加载的 settings、Prompt 和来源，当前生效的 system/tools 通过 `projection().await` 查看；嵌套目录中的 AGENTS 需由模型在修改前按提示检查。资源在 Session 创建时加载，之后不会自动重载。
 
-`SessionSettings` 默认每次 Run 最多准备 32 个模型请求，每次 bash 最多执行 120 秒；工具可缩短但不能放宽 shell 时限。达到模型请求上限时 Run 失败，保留已完成的文件修改和历史。`model_retries` 默认 0，可启用对暂时性模型流错误的有限重试；重试重新检查请求预算，不重放工具。`set_options().await` 可修改下次执行的模型选项。
+`WorkspaceOptions` 默认每次 Run 最多准备 32 个模型请求，每次 bash 最多执行 120 秒；工具可缩短但不能放宽 shell 时限。达到模型请求上限时 Run 失败，保留已完成的文件修改和历史。`model_retries` 默认 0，可启用对暂时性模型流错误的有限重试；重试重新检查请求预算，不重放工具。`set_options().await` 可修改下次执行的模型选项。
 
 `session.cancel(run_id).await` 请求协作取消，随后继续 `wait(run_id).await` 等待所有已启动工作收尾。已经开始的文件写入会等待完成，正在运行的 shell 会终止并回收，未启动工具补错误结果；取消不回滚文件。丢弃 Handle 只脱离客户端，会话仍由 Runtime 持有。
 
@@ -147,9 +173,11 @@ cargo test -p rpi-harness --test search_contract
 
 `subscribe()` 返回容量 128 的展示广播；无人接收或消费滞后不阻断执行。文本 delta 是临时输出，ToolPreparing 也不表示工具实际执行。wait 不依赖展示；慢观察者通过 snapshot 重同步。`watch()` 读取 Session 发布的最新视图，不会反向写状态。
 
+`snapshot().sources` 与 `messages` 一一对应，提供稳定的原始条目 ID；`tool_executions` 暴露活动投影中的工具开始状态、最终结果和应用侧 `details`。调用身份由声明该调用的 `entry_id` 与 `call_id` 共同确定，同一 ID 在后续模型回合复用时仍能区分；`record_seq` 标记声明位置，可用于过滤旧调用的迟到进度。最终结果提交后即在快照中可见，无需等待对应的消息条目；恢复日志可重建这些信息，导航与压缩会过滤不在当前投影中的调用。展示层的折叠状态不写入会话日志，也不影响模型上下文。
+
 ## 持久化、树和恢复
 
-`Runtime::create_session(spec, SessionPersistence::Jsonl(path))` 创建新 JSONL，`open_session(spec, path)` 独占打开并恢复已有日志。提交完整记录并成功 `sync_data` 后才更新权威投影；日志创建和坏尾部备份也同步目录元数据。输入接受、完整 assistant、工具真正开始、原始/最终结果、运行结算均有记录。assistant 或 ToolStarted 提交失败时工具不会开始；存储故障使会话进入 Faulted，必须重新打开。
+`Runtime::create_session(options)` 按 `options.persistence` 创建内存会话或新 JSONL，`open_session(options, path)` 独占打开并恢复已有日志（使用显式 path，忽略创建时的 persistence 选项）。提交完整记录并成功 `sync_data` 后才更新权威投影；日志创建和坏尾部备份也同步目录元数据。输入接受、完整 assistant、工具真正开始、原始/最终结果、运行结算均有记录。assistant 或 ToolStarted 提交失败时工具不会开始；存储故障使会话进入 Faulted，必须重新打开。
 
 恢复保留已接受输入，将未结束的 Run 结算为 `Interrupted`，修复工具配对。只恢复可确认的最终结果，否则补充副作用未知的中断错误；不会再次执行工具或 hooks。不完整末行先备份再截断，中部错误拒绝可写打开。`pending_inputs().await` 可检查尚未物化的持久输入。日志由文件独占锁保护，不能同时打开两个写会话。
 
@@ -171,7 +199,7 @@ Session 任务同时驱动命令、Core 可靠请求、临时 Run future 与展�
 
 `mcp::McpConnection::connect` 启动显式配置的 stdio server，执行 initialize、分页 tools/list，再由 `extension()` 生成有前缀的工具注册。当前支持 MCP `2024-11-05` 的 tools；请求串行，支持错误、超时与取消，失败连接停止进程且不重放请求。未提供 HTTP MCP、sampling、roots 或 elicitation。调用 `close().await` 可显式停止和回收 server。
 
-`McpServerConfig` 的 Debug 输出保留服务名称、命令、参数数量、环境变量名称及超时，省略参数和环境变量的值，避免调试日志泄露凭据。
+`McpServerOptions` 的 Debug 输出保留服务名称、命令、参数数量、环境变量名称及超时，省略参数和环境变量的值，避免调试日志泄露凭据。
 
 设置 `context_budget` 启用模型消息序列化字节预算；它是保守的消息体积限制，不是 tokenizer 或 provider context-window 估算。`auto_compact = true` 在超限时用独立无工具模型请求生成摘要，保留最新用户任务与完整工具组，摘要完整、未取消、上下文 revision 未变且满足预算才由 Session 追加。失败、截断、取消和仍超预算均保留原历史；原始节点始终保留。模型请求计数包含主执行请求准备、重试和摘要，均受同一个每 Run 预算限制；提前预留的主请求即使随后准备失败也会计入。
 

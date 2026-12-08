@@ -1,6 +1,6 @@
 //! Per-run Core execution and bounded requests to the owning session.
 use crate::{
-    ContextProjection, SessionError, SessionSettings, policy::SessionPolicy, run_policy::RunPolicy,
+    ContextProjection, SessionError, WorkspaceOptions, policy::SessionPolicy, run_policy::RunPolicy,
 };
 use rpi_agent::{
     Agent, AgentContext, AgentError, AgentHandle, AgentMessage, AgentOptions, AgentToolResult,
@@ -219,7 +219,7 @@ pub(crate) fn prepare(
     run_id: RunId,
     input: AgentMessage,
     environment: &Environment,
-    settings: &SessionSettings,
+    settings: &WorkspaceOptions,
     context: ContextProjection,
     requests: mpsc::Sender<Request>,
     display: broadcast::Sender<DisplayEvent>,

@@ -12,5 +12,4 @@ mod view;
 pub use handle::SessionHandle;
 pub(crate) use input::{plain_message, plain_messages};
 pub(crate) use owner::Session;
-pub use owner::{SessionPersistence, SessionSpec};
-pub use view::{RuntimeEvent, SessionStatus, SessionView};
+pub use view::{RuntimeEvent, SessionStatus, SessionView, ToolExecutionView};

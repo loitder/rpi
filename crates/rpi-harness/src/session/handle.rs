@@ -229,7 +229,7 @@ impl SessionHandle {
     /// Returns closed when the owner no longer accepts requests.
     pub async fn resources(
         &self,
-    ) -> Result<(crate::SessionSettings, crate::PromptSnapshot), RuntimeError> {
+    ) -> Result<(crate::WorkspaceOptions, crate::PromptSnapshot), RuntimeError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::Resources { reply }).await?;
         receive.await.map_err(|_| RuntimeError::Closed)?

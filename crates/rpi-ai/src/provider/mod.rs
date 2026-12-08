@@ -40,7 +40,7 @@ pub enum Auth {
 }
 /// An explicitly named API prefix and its credentials.
 #[derive(Clone)]
-pub struct ProviderConfig {
+pub struct ProviderOptions {
     /// Client-local identifier.
     pub id: String,
     /// API prefix, including /v1 when required.
@@ -50,9 +50,9 @@ pub struct ProviderConfig {
     /// Additional headers, validated at build time and redacted in Debug.
     pub headers: BTreeMap<String, String>,
 }
-impl std::fmt::Debug for ProviderConfig {
+impl std::fmt::Debug for ProviderOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProviderConfig")
+        f.debug_struct("ProviderOptions")
             .field("id", &self.id)
             .field("base_url", &"[validated endpoint]")
             .field("auth", &"[redacted]")
@@ -60,7 +60,7 @@ impl std::fmt::Debug for ProviderConfig {
             .finish()
     }
 }
-impl ProviderConfig {
+impl ProviderOptions {
     /// Creates provider configuration; the builder validates it before use.
     pub fn new(id: impl Into<String>, base_url: impl Into<String>, auth: Auth) -> Self {
         Self {

@@ -239,12 +239,12 @@ fn registry_validates_urls_headers_duplicate_keys_and_compatibility() {
     ] {
         assert!(
             Client::builder()
-                .provider(ProviderConfig::new("local", url, Auth::None))
+                .provider(ProviderOptions::new("local", url, Auth::None))
                 .build()
                 .is_err()
         );
     }
-    let provider = ProviderConfig::new("local", "http://localhost/v1/", Auth::None);
+    let provider = ProviderOptions::new("local", "http://localhost/v1/", Auth::None);
     assert!(matches!(
         Client::builder()
             .provider(provider.clone())
@@ -277,7 +277,7 @@ fn registry_validates_urls_headers_duplicate_keys_and_compatibility() {
     other.key.provider = "other".into();
     let client = Client::builder()
         .provider(provider)
-        .provider(ProviderConfig::new("other", "http://other/v1", Auth::None))
+        .provider(ProviderOptions::new("other", "http://other/v1", Auth::None))
         .model(model())
         .model(other)
         .build()
@@ -290,7 +290,7 @@ fn registry_validates_urls_headers_duplicate_keys_and_compatibility() {
 fn debug_and_errors_redact_credentials_and_header_values() {
     let secret = Secret::new("secret-value");
     assert!(!format!("{secret:?}").contains("secret-value"));
-    let mut provider = ProviderConfig::new(
+    let mut provider = ProviderOptions::new(
         "local",
         "http://user:secret-value@localhost/v1",
         Auth::Bearer(secret),
@@ -309,7 +309,7 @@ fn debug_and_errors_redact_credentials_and_header_values() {
 #[test]
 fn request_preflight_is_synchronous_and_rejects_unsupported_choices() {
     let client = Client::builder()
-        .provider(ProviderConfig::new(
+        .provider(ProviderOptions::new(
             "local",
             "http://localhost/v1",
             Auth::None,
