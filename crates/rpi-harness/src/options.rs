@@ -22,6 +22,8 @@ use std::{path::PathBuf, time::Duration};
 /// ```
 #[derive(Debug, Clone)]
 pub struct SessionOptions {
+    /// Approval channel and deadline for this owner.
+    pub approval: crate::ApprovalOptions,
     /// Model client used for every run.
     pub client: Client,
     /// Initial model, which must support tool calling.
@@ -42,6 +44,7 @@ impl SessionOptions {
             ..Default::default()
         };
         Self {
+            approval: crate::ApprovalOptions::default(),
             client,
             model,
             workspace: WorkspaceOptions::default(),
@@ -65,6 +68,8 @@ pub enum SessionPersistence {
 /// Local workspace and per-run execution limits; no global process cwd is changed.
 #[derive(Debug, Clone)]
 pub struct WorkspaceOptions {
+    /// Immutable tool permission policy; defaults to workspace reads only.
+    pub permissions: crate::PermissionOptions,
     /// Base directory for tools and ancestor AGENTS discovery.
     pub cwd: PathBuf,
     /// Maximum model request preparations per run, including retries and summaries;
@@ -99,6 +104,7 @@ impl WorkspaceOptions {
     /// Sets a working directory and conservative execution/output limits.
     pub fn new(cwd: impl Into<PathBuf>) -> Self {
         Self {
+            permissions: crate::PermissionOptions::default(),
             cwd: cwd.into(),
             max_model_requests: 32,
             model_retries: 0,

@@ -19,6 +19,20 @@ pub struct SessionHandle {
 }
 
 impl SessionHandle {
+    /// Resolves an approval without blocking queries or execution control.
+    ///
+    /// # Errors
+    /// Rejects unknown, expired, conflicting or invalid decisions.
+    pub async fn respond_approval(
+        &self,
+        response: rpi_protocol::ApprovalResponse,
+    ) -> Result<(), RuntimeError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::RespondApproval { response, reply })
+            .await?;
+        receive.await.map_err(|_| RuntimeError::Closed)?
+    }
+
     /// Stable conversation identity.
     pub fn session_id(&self) -> &SessionId {
         &self.session_id

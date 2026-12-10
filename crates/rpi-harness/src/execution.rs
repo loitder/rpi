@@ -35,6 +35,12 @@ pub(crate) enum CommitFact {
 }
 pub(crate) type Reply<T> = oneshot::Sender<Result<T, SessionError>>;
 pub(crate) enum Request {
+    Authorize {
+        run_id: RunId,
+        call: ToolCall,
+        registration: rpi_agent::RegisteredTool,
+        reply: Reply<rpi_agent::ToolCallDecision>,
+    },
     Start {
         run_id: RunId,
         reply: Reply<()>,
@@ -87,6 +93,23 @@ impl RunPort {
         receive.await.map_err(|_| {
             SessionError::Faulted("session owner stopped before acknowledgement".into())
         })?
+    }
+    pub async fn authorize(
+        &self,
+        call: ToolCall,
+        registration: rpi_agent::RegisteredTool,
+    ) -> Result<rpi_agent::ToolCallDecision, SessionError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(
+            Request::Authorize {
+                run_id: self.run_id,
+                call,
+                registration,
+                reply,
+            },
+            receive,
+        )
+        .await
     }
     pub async fn start(&self) -> Result<(), SessionError> {
         let (reply, receive) = oneshot::channel();

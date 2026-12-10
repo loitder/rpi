@@ -14,7 +14,7 @@
 | `rpi-harness` | Session、历史提交与恢复、上下文投影、资源与工具扩展、多会话管理 | [使用说明](crates/rpi-harness/README.md) · [整体架构](docs/architecture.md) |
 | `rpi-cli` | print / REPL / JSON / TUI、本地配置、多会话切换与协作取消 | [使用说明](apps/rpi-cli/README.md) |
 
-组件职责、数据归属和执行链路见[整体架构](docs/architecture.md)，循环阶段与转换见[状态机设计](docs/rpi-agent-state-machine-design.md)。
+组件职责、数据归属和执行链路见[整体架构](docs/architecture.md)，循环阶段与转换见[状态机设计](docs/rpi-agent-state-machine-design.md)。远程交互协议的参考调研见 [Codex App Server 协议](docs/codex-app-server-protocol-research.md)。
 
 当前支持：
 
@@ -26,7 +26,7 @@
 - **会话控制**：Runtime 独占各 Session，运行中仍能查询、steering、follow-up、取消；树导航与分支保留原始历史。
 - **长会话与工具扩展**：具备来源映射的上下文投影、手动及自动摘要、保守字节预算、有限模型重试、Skills / 模板、Rust hooks / tools 和 MCP stdio。
 
-Core 管理内存中的执行流程；Harness 管理提交、恢复和编程会话业务。当前工具以宿主权限执行，cwd 是执行目录；远程 server/client、交互审批和执行隔离尚未实现。
+Core 管理内存中的执行流程；Harness 管理提交、恢复和编程会话业务。工具调用现已支持策略和交互审批，默认允许工作区内内置读取，其余需授权；参见[权限审批设计](docs/tool-approval-design.md)。工具以宿主权限执行，cwd 是执行目录；远程 server/client 和执行隔离尚未实现。
 
 ## 快速开始
 
@@ -70,13 +70,15 @@ MODEL=my-model BASE_URL=http://localhost:8000/v1 API_KEY=local \
 `api` 支持 `openai-chat` 和 `anthropic-messages`；无需认证时将 `api_key` 设为 `null`。配置文件已被 Git 忽略。
 
 ```sh
-cargo run -p rpi-cli -- -p '检查项目并修复测试失败'
+cargo run -p rpi-cli -- --approval auto-approve -p '检查项目并修复测试失败'
 cargo run -p rpi-cli -- --cwd ./demo --config ./agent.local.json -p '修复测试失败'
 cargo run -p rpi-cli --                         # REPL
 cargo run -p rpi-cli -- --resume SESSION_ID     # 恢复会话
 cargo run -p rpi-cli -- --json -p '检查测试'     # NDJSON
 cargo run -p rpi-cli -- --tui                   # 全屏终端
 ```
+
+终端 REPL/TUI 默认提供审批；print/JSON/管道没有审批通道，会拒绝未授权调用。可信自动化可显式使用 `--approval auto-approve`，仍受显式 deny/ask 规则约束。
 
 CLI 默认从 cwd 读取 `agent.local.json`；显式 `--config` 相对启动目录。`read / edit / write / bash` 在会话 cwd 执行，工具路径可访问 cwd 外，未提供沙箱。stdout 输出最终回答，`-v` 将工具进度输出到 stderr；Ctrl+C 取消并等待工具收尾。退出码：完成 `0`、执行失败 `1`、参数错误 `2`、取消 `130`。安装后可直接使用 `rpi -p`：
 

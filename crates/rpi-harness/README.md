@@ -2,7 +2,7 @@
 
 Coding Agent 的原生执行宿主。`Runtime` 创建并持有多个会话任务，`SessionHandle` 提供提交、等待、运行中控制、快照与展示订阅。每个 Session 独占权威历史、执行环境和内存/JSONL 存储；每次 Run 使用临时 Core Agent，通过有界请求与确认更新 Session。CLI 使用同一套 API。
 
-`session/` 包含会话所有者、状态、命令与文件持久化实现；`execution` 连接一次 Core 执行与提交请求；`runtime` 只管理注册、任务所有权与关闭。SDK 入口已统一调整，JSONL schema v1 保持兼容。组件职责与数据流见[整体架构](../../docs/architecture.md)。
+`session/` 包含会话所有者、状态、命令与文件持久化实现；`execution` 连接一次 Core 执行与提交请求；`runtime` 只管理注册、任务所有权与关闭。SDK 入口已统一调整，JSONL 仅接受 schema v2，不兼容旧日志。组件职责与数据流见[整体架构](../../docs/architecture.md)。
 
 ## 原生调用
 
@@ -62,6 +62,14 @@ MODEL=my-model BASE_URL=http://localhost:8000/v1 API_KEY=local \
   cargo run -p rpi-harness --example session -- \
   '读取 README.md，介绍项目' '有哪些组件？'
 ```
+
+## 工具权限与审批
+
+默认仅自动允许工作区内内置读取，编辑、shell、外部路径和未知工具需要授权。SDK 默认不启用审批通道，因此未授权调用直接返回工具错误。宿主可设置 `SessionOptions.approval.channel = ApprovalChannel::Handle`，通过 `watch()` 的 `pending_approvals` 读取请求，再调用 `respond_approval`；等待时查询、取消和关闭保持可用。
+
+`WorkspaceOptions.permissions` 配置 `ask / never / auto-approve` 模式及精确规则。自动化若明确信任项目，可显式设置 `settings.permissions.mode = ApprovalMode::AutoApprove`，此模式不覆盖 deny 或强制 ask。会话授权仅在当前 owner 内存有效，恢复时未决审批过期，不重放工具。
+
+公共接口、授权范围、配置实例和 v2 审计流程见[权限审批设计](../../docs/tool-approval-design.md)。审批不提供 OS 隔离。
 
 ## 工具契约
 

@@ -13,7 +13,12 @@ mod execution;
 mod extensions;
 pub mod mcp;
 mod options;
+mod permissions;
 mod policy;
+pub use permissions::{
+    ApprovalChannel, ApprovalMode, ApprovalOptions, PermissionEffect, PermissionOptions,
+    PermissionRule, ResourceMatcher, ToolSelector,
+};
 mod projection;
 mod prompt;
 mod resources;

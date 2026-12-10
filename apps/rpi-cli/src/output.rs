@@ -138,6 +138,21 @@ pub(crate) fn command_result(
     use crate::command::Outcome;
     let mut lines = Vec::new();
     let record = match result {
+        Outcome::Approvals(requests) => {
+            if !json_output {
+                for request in requests {
+                    lines.push(format_approval(request));
+                }
+                if requests.is_empty() {
+                    lines.push("No pending approvals.".into());
+                }
+            }
+            json!({"type":"approvals","requests":requests})
+        }
+        Outcome::ApprovalResponded(id) => {
+            lines.push(format!("Approval {id} resolved."));
+            json!({"type":"approval_responded","request_id":id})
+        }
         Outcome::Started { session_id, run_id } => {
             json!({"type":"accepted","session_id":session_id,"run_id":run_id})
         }
@@ -229,6 +244,33 @@ pub(crate) fn command_result(
         lines.clear();
     }
     Ok(lines)
+}
+
+pub(crate) fn format_approval(request: &rpi_protocol::ApprovalRequest) -> String {
+    use crate::approval;
+    let preview = approval::preview(request)
+        .into_iter()
+        .map(|(marker, line)| format!("  {marker} {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let choices = if request.session_scope.is_some() {
+        "once|session|deny|cancel"
+    } else {
+        "once|deny|cancel"
+    };
+    format!(
+        "Permission required · {}\n{}\n\n{preview}\n\n{}\nEnter a number to choose, or reply with:
+/approve {} {choices} [reason]",
+        approval::title(request),
+        approval::location(request),
+        approval::choices(request)
+            .iter()
+            .enumerate()
+            .map(|(index, (_, label))| format!("{}. {label}", index + 1))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        request.request_id
+    )
 }
 
 #[cfg(test)]

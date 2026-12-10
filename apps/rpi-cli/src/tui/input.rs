@@ -5,6 +5,7 @@ use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Submit(String),
+    Approve(rpi_protocol::ApprovalResponse),
     Cancel,
     Exit,
     NewSession,

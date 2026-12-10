@@ -14,6 +14,15 @@ struct Schema {
 
 #[derive(Debug, Subcommand)]
 enum Slash {
+    /// Show pending tool approval requests
+    Approvals,
+    /// Resolve a pending request: once, session, deny or cancel
+    Approve {
+        id: String,
+        decision: ApprovalChoice,
+        #[arg(default_value = "", allow_hyphen_values = true)]
+        reason: String,
+    },
     /// Create and switch to a new session
     New,
     /// Switch to a saved session
@@ -86,6 +95,19 @@ impl Input {
                     argv.push(rest);
                 }
             }
+            "approve" => {
+                let (id, rest) = field(rest.trim_start());
+                let (decision, reason) = field(rest.trim_start());
+                if !id.is_empty() {
+                    argv.push(id);
+                }
+                if !decision.is_empty() {
+                    argv.push(decision);
+                }
+                if !reason.is_empty() {
+                    argv.push(reason);
+                }
+            }
             "compact" | "skill" | "template" => {
                 let (first, tail) = field(rest.trim_start());
                 if !first.is_empty() {
@@ -116,6 +138,8 @@ fn field(text: &str) -> (&str, &str) {
 }
 
 pub(crate) enum Outcome {
+    Approvals(Vec<rpi_protocol::ApprovalRequest>),
+    ApprovalResponded(rpi_protocol::ApprovalId),
     Started {
         session_id: SessionId,
         run_id: RunId,
@@ -149,6 +173,22 @@ pub(crate) async fn execute(
         InputKind::Slash(command) => command,
     };
     Ok(match command {
+        Slash::Approvals => Outcome::Approvals(handle.snapshot().pending_approvals),
+        Slash::Approve {
+            id,
+            decision,
+            reason,
+        } => {
+            let request_id = rpi_protocol::ApprovalId(id);
+            handle
+                .respond_approval(rpi_protocol::ApprovalResponse {
+                    request_id: request_id.clone(),
+                    decision: decision.into(),
+                    reason: (!reason.is_empty()).then_some(reason),
+                })
+                .await?;
+            Outcome::ApprovalResponded(request_id)
+        }
         Slash::Exit => Outcome::ExitRequested,
         Slash::Help => Outcome::Help(Schema::command().render_long_help().to_string()),
         Slash::Status => Outcome::Snapshot(handle.snapshot()),
@@ -234,6 +274,24 @@ async fn submit(handle: &SessionHandle, text: String) -> anyhow::Result<Outcome>
             session_id: handle.session_id().clone(),
             run_id,
         })
+    }
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum ApprovalChoice {
+    Once,
+    Session,
+    Deny,
+    Cancel,
+}
+impl From<ApprovalChoice> for rpi_protocol::ApprovalDecision {
+    fn from(value: ApprovalChoice) -> Self {
+        match value {
+            ApprovalChoice::Once => Self::Once,
+            ApprovalChoice::Session => Self::Session,
+            ApprovalChoice::Deny => Self::Deny,
+            ApprovalChoice::Cancel => Self::Cancel,
+        }
     }
 }
 

@@ -74,6 +74,17 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<ExitCode> {
         let resources = ResourceCatalog::discover(&settings).await?;
         let mut sessions = Sessions {
             source: Arc::new(SessionSource {
+                approval: rpi_harness::ApprovalOptions {
+                    channel: match &args.mode {
+                        Mode::Tui
+                        | Mode::Lines {
+                            interactive: true,
+                            output: crate::args::Output { json: false, .. },
+                        } => rpi_harness::ApprovalChannel::Handle,
+                        _ => rpi_harness::ApprovalChannel::Disabled,
+                    },
+                    timeout: None,
+                },
                 client,
                 model,
                 settings,

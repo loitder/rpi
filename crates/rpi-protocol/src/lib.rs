@@ -1,6 +1,11 @@
 //! Minimal public contracts shared by embedded sessions and their clients.
 //!
 //! These types contain no model credentials, core state, or storage records.
+mod approval;
+pub use approval::{
+    ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalResponse,
+    ApprovalScope, ToolOrigin,
+};
 mod error;
 pub use error::ParseSessionIdError;
 use serde::{Deserialize, Serialize};
@@ -97,6 +102,23 @@ pub struct RunResult {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum DisplayEvent {
+    /// A committed approval now waits for a response; snapshots are authoritative.
+    ApprovalRequested(Box<ApprovalRequest>),
+    /// A committed final decision, including automatic policy decisions.
+    PermissionDecided {
+        /// Owning execution.
+        run_id: RunId,
+        /// Committed assistant entry.
+        entry_id: EntryId,
+        /// Model-provided call identity.
+        call_id: String,
+        /// Pending request, when this decision involved approval.
+        request_id: Option<ApprovalId>,
+        /// Final outcome.
+        outcome: ApprovalOutcome,
+        /// Explanation, safe to show to the local user.
+        reason: String,
+    },
     /// A temporary failed draft was discarded before another model attempt.
     ModelRetry {
         /// Owning run; retries remain part of the same user task.

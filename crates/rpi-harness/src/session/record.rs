@@ -3,6 +3,7 @@ use rpi_ai::ToolCall;
 use rpi_protocol::{EntryId, PromptInput, RunId, RunResult, SessionId};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+pub(crate) const SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Record {
@@ -38,7 +39,23 @@ pub(crate) enum Fact {
     CursorMoved {
         cursor: Option<EntryId>,
     },
+    ApprovalRequested {
+        #[serde(serialize_with = "serialize_request")]
+        request: rpi_protocol::ApprovalRequest,
+    },
+    PermissionDecided {
+        run_id: RunId,
+        entry_id: EntryId,
+        call_id: String,
+        request_id: Option<rpi_protocol::ApprovalId>,
+        outcome: rpi_protocol::ApprovalOutcome,
+        reason: String,
+        origin: rpi_protocol::ToolOrigin,
+        rule_id: Option<String>,
+        scope: Option<rpi_protocol::ApprovalScope>,
+    },
     ToolStarted {
+        authorization_seq: u64,
         run_id: RunId,
         call: ToolCall,
     },
@@ -62,7 +79,7 @@ impl Record {
                 record_seq: sequence,
                 reason: source.to_string(),
             })?;
-        if record.schema_version != 1 || record.record_seq != sequence {
+        if record.schema_version != SCHEMA_VERSION || record.record_seq != sequence {
             return Err(crate::SessionError::Corrupt {
                 record_seq: sequence,
                 reason: "unsupported schema or noncontiguous sequence".into(),
@@ -76,4 +93,17 @@ impl Record {
         bytes.push(b'\n');
         Ok(bytes)
     }
+}
+
+// Arguments already live in the committed assistant entry. Rebuild on replay.
+fn serialize_request<S: serde::Serializer>(
+    request: &rpi_protocol::ApprovalRequest,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut value = serde_json::to_value(request).map_err(serde::ser::Error::custom)?;
+    value
+        .as_object_mut()
+        .expect("request is an object")
+        .remove("arguments");
+    value.serialize(serializer)
 }

@@ -1,4 +1,5 @@
 mod app;
+mod approvals;
 mod input;
 mod markdown;
 mod skills;

@@ -10,7 +10,7 @@ use rpi_ai::{
     stream::AdapterEvent,
 };
 use rpi_harness::{
-    Extension, RuntimeError, SessionError, WorkspaceOptions,
+    Extension, RuntimeError, SessionError,
     tools::{BuiltinTool, CapturedOutput, OutputCapture},
 };
 use rpi_protocol::{DisplayEvent, PromptInput};
@@ -160,7 +160,7 @@ async fn typed_extension_validates_nested_schema_and_decodes_defaults() {
     let declaration = extension.tools[0].declaration();
     assert_eq!(declaration.parameters["additionalProperties"], false);
     assert!(declaration.parameters["$defs"]["Target"].is_object());
-    let mut settings = WorkspaceOptions::new(root.path());
+    let mut settings = unrestricted_workspace(root.path());
     settings.builtin_tools.clear();
     settings.extensions.push(extension);
     let (client, model, adapter) = scripted_client(vec![
@@ -245,7 +245,7 @@ async fn builtin_selection_matches_projection_requests_and_generic_prompt() {
         ),
         (vec![], vec![]),
     ] {
-        let mut settings = WorkspaceOptions::new(root.path());
+        let mut settings = unrestricted_workspace(root.path());
         if expected.len() != 4 {
             settings.builtin_tools = selected;
         }
@@ -291,7 +291,7 @@ async fn replacement_requires_deselecting_the_builtin_and_duplicates_fail_regist
         name: "read",
         executed: executed.clone(),
     }));
-    let mut settings = WorkspaceOptions::new(root.path());
+    let mut settings = unrestricted_workspace(root.path());
     settings.extensions.push(extension);
     let (client, model, _) = scripted_client(vec![]);
     let error = Fixture::new(client, model, settings.clone())
@@ -316,7 +316,7 @@ async fn replacement_requires_deselecting_the_builtin_and_duplicates_fail_regist
         .unwrap();
     assert_eq!(executed.load(Ordering::SeqCst), 1);
     session.close().await.unwrap();
-    let mut settings = WorkspaceOptions::new(root.path());
+    let mut settings = unrestricted_workspace(root.path());
     settings.builtin_tools = vec![BuiltinTool::Read, BuiltinTool::Read];
     let (client, model, _) = scripted_client(vec![]);
     assert!(matches!(
@@ -352,7 +352,7 @@ async fn builtin_schemas_reject_unknown_empty_and_nonpositive_arguments_without_
         ]),
         text("done"),
     ]);
-    let mut session = Fixture::new(client, model, WorkspaceOptions::new(root.path()))
+    let mut session = Fixture::new(client, model, unrestricted_workspace(root.path()))
         .await
         .unwrap();
     session
@@ -446,7 +446,7 @@ async fn oversized_files_are_rejected_and_exact_edits_preserve_line_endings() {
         ]),
         text("done"),
     ]);
-    let mut session = Fixture::new(client, model, WorkspaceOptions::new(root.path()))
+    let mut session = Fixture::new(client, model, unrestricted_workspace(root.path()))
         .await
         .unwrap();
     session
@@ -474,4 +474,10 @@ async fn oversized_files_are_rejected_and_exact_edits_preserve_line_endings() {
         b"changed\r\nlast"
     );
     session.close().await.unwrap();
+}
+
+fn unrestricted_workspace(cwd: impl Into<std::path::PathBuf>) -> rpi_harness::WorkspaceOptions {
+    let mut options = rpi_harness::WorkspaceOptions::new(cwd);
+    options.permissions.mode = rpi_harness::ApprovalMode::AutoApprove;
+    options
 }

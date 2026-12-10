@@ -24,6 +24,11 @@ pub(super) fn draw(
     closing: bool,
 ) {
     let area = frame.area();
+    if !closing && !sessions[current].snapshot.pending_approvals.is_empty() {
+        let content = area.inner(Margin::new(if area.width >= 50 { 2 } else { 1 }, 0));
+        draw_approval(frame, content, current, sessions, model);
+        return;
+    }
     if area.width < 20 || area.height < 7 {
         sessions
             .get_mut(current)
@@ -145,6 +150,51 @@ pub(super) fn draw(
     }
 }
 
+fn draw_approval(
+    frame: &mut Frame,
+    content: Rect,
+    current: &SessionId,
+    sessions: &mut BTreeMap<SessionId, UiSession>,
+    model: &str,
+) {
+    let session_height = u16::from(sessions.len() > 1 && content.height >= 22) * 2;
+    let state = sessions
+        .get_mut(current)
+        .expect("current session registered");
+    let request = &state.snapshot.pending_approvals[0];
+    let height = state.approvals.height(
+        request,
+        content.width,
+        content.height.saturating_sub(4 + session_height),
+    );
+    let rows = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(session_height),
+        Constraint::Min(0),
+        Constraint::Length(height),
+    ])
+    .split(content);
+    draw_header(frame, rows[0], model, state);
+    if session_height > 0 {
+        draw_sessions(frame, rows[1], current, sessions);
+    }
+    let state = sessions
+        .get_mut(current)
+        .expect("current session registered");
+    state.transcript.viewport(rows[2]);
+    state.transcript.prepare(&state.snapshot, rows[2].width);
+    frame.render_widget(
+        Paragraph::new(state.transcript.window(rows[2].height)),
+        rows[2],
+    );
+    state.approvals.draw(
+        frame,
+        &state.snapshot.pending_approvals[0],
+        rows[3],
+        state.snapshot.pending_approvals.len(),
+    );
+}
+
 fn draw_header(frame: &mut Frame, area: Rect, model: &str, state: &UiSession) {
     let columns = Layout::horizontal([Constraint::Length(16), Constraint::Min(0)]).split(area);
     frame.render_widget(
@@ -258,6 +308,7 @@ fn draw_sessions(
 fn status(status: SessionStatus) -> (&'static str, Color) {
     match status {
         SessionStatus::Idle => ("Ready", Color::Green),
+        SessionStatus::AwaitingApproval => ("Awaiting approval", Color::Yellow),
         SessionStatus::Running => ("Working", ACCENT),
         SessionStatus::Cancelling => ("Cancelling", Color::Yellow),
         SessionStatus::Faulted => ("Error", Color::Red),
@@ -375,6 +426,56 @@ mod tests {
             assert_eq!(sessions[&id].editor.area.lines()[1], "second line");
             assert_eq!(sessions[&other_id].editor.area.lines(), [""]);
         }
+    }
+
+    #[test]
+    fn approval_keeps_conversation_header_and_draft_and_discloses_details() {
+        let mut snapshot = fixture();
+        snapshot.pending_approvals = vec![crate::approval::fixture()];
+        let id = snapshot.session_id.clone();
+        let mut state = UiSession::new(snapshot);
+        state
+            .transcript
+            .notice("Run the tests before changing anything.");
+        state.editor.replace("Keep my unsent draft");
+        let mut sessions = BTreeMap::from([(id.clone(), state)]);
+        let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &id, &mut sessions, "test-model", false))
+            .unwrap();
+        let rendered = text(terminal.backend().buffer());
+        for expected in [
+            "test-model",
+            "Run the tests",
+            "Run shell command",
+            "cargo test",
+            "1. Yes, allow once",
+        ] {
+            assert!(rendered.contains(expected), "missing {expected:?}");
+        }
+        assert!(!rendered.contains("approval-1"));
+        let state = sessions.get_mut(&id).unwrap();
+        state.approvals.event(
+            &crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('o'),
+                crossterm::event::KeyModifiers::CONTROL,
+            )),
+            &state.snapshot.pending_approvals[0],
+        );
+        terminal
+            .draw(|frame| draw(frame, &id, &mut sessions, "test-model", false))
+            .unwrap();
+        assert!(text(terminal.backend().buffer()).contains("approval-1"));
+        sessions
+            .get_mut(&id)
+            .unwrap()
+            .snapshot
+            .pending_approvals
+            .clear();
+        terminal
+            .draw(|frame| draw(frame, &id, &mut sessions, "test-model", false))
+            .unwrap();
+        assert!(text(terminal.backend().buffer()).contains("Keep my unsent draft"));
     }
 
     #[test]

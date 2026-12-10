@@ -8,6 +8,8 @@ use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default)]
+    permissions: rpi_harness::PermissionOptions,
     api: ApiKind,
     base_url: String,
     model: String,
@@ -98,6 +100,10 @@ pub(crate) fn load(args: &Overrides) -> anyhow::Result<Loaded> {
         .model(model.clone())
         .build()?;
     let mut settings = WorkspaceOptions::new(cwd);
+    settings.permissions = config.permissions;
+    if let Some(mode) = args.approval {
+        settings.permissions.mode = mode.into();
+    }
     if let Some(tools) = args
         .tools
         .as_ref()

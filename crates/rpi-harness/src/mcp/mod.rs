@@ -78,6 +78,7 @@ pub struct McpConnection {
     closing: CancellationToken,
     timeout: Duration,
     name: String,
+    identity: String,
 }
 
 #[derive(Debug)]
@@ -151,6 +152,7 @@ impl McpConnection {
             closing: CancellationToken::new(),
             timeout: config.timeout,
             name: config.name,
+            identity: crate::session::identity::fresh_id().0,
         };
         let initialized = match connection.request("initialize", json!({"protocolVersion":"2024-11-05", "capabilities":{}, "clientInfo":{"name":"rpi","version":env!("CARGO_PKG_VERSION")}}), cancellation.clone()).await {
             Ok(initialized) => initialized,
@@ -238,6 +240,11 @@ impl McpConnection {
                     parameters,
                 };
                 let connection = self.clone();
+                let origin = rpi_protocol::ToolOrigin::Mcp {
+                    server: self.name.clone(),
+                    tool: remote_name.clone(),
+                    connection: self.identity.clone(),
+                };
                 extension.add_dynamic_tool(
                     DynamicTool::new(declaration, move |call, context| {
                         let connection = connection.clone();
@@ -248,6 +255,10 @@ impl McpConnection {
                     })
                     .with_execution_mode(ToolExecutionMode::Sequential),
                 );
+                extension.origins.push((
+                    extension.tools.last().expect("registered MCP tool").clone(),
+                    origin,
+                ));
                 if extension.tools.len() > MAX_TOOLS {
                     return Err(McpError::Protocol("too many MCP tools".into()));
                 }

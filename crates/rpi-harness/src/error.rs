@@ -71,6 +71,15 @@ pub(crate) fn io(path: impl Into<PathBuf>, source: std::io::Error) -> SessionErr
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum RuntimeError {
+    /// No pending request with this identity belongs to the session.
+    #[error("unknown or expired approval: {0}")]
+    UnknownApproval(rpi_protocol::ApprovalId),
+    /// A request already received a different response.
+    #[error("conflicting approval response: {0}")]
+    ApprovalConflict(rpi_protocol::ApprovalId),
+    /// The requested decision was not offered by the host.
+    #[error("invalid approval response: {0}")]
+    InvalidApproval(String),
     /// The background owner stopped accepting commands.
     #[error("runtime is closed")]
     Closed,

@@ -11,7 +11,7 @@ use rpi_ai::{
     api::scripted::{ScriptStep, ScriptedAdapter},
     stream::AdapterEvent,
 };
-use rpi_harness::{Extension, WorkspaceOptions};
+use rpi_harness::Extension;
 use rpi_protocol::{PromptInput, RunOutcome};
 use serde_json::Value;
 use std::{
@@ -143,7 +143,7 @@ async fn session(
         .adapter(adapter.clone())
         .build()
         .unwrap();
-    let mut settings = WorkspaceOptions::new(root);
+    let mut settings = unrestricted_workspace(root);
     if let Some(hook) = hook {
         let mut extension = Extension::new("boundary");
         extension.hooks = Some(hook);
@@ -353,4 +353,10 @@ async fn generation_errors_and_failure_hooks_expose_plain_history() {
     ));
     assert_plain(session.history());
     assert!(session.pending_inputs().is_empty());
+}
+
+fn unrestricted_workspace(cwd: impl Into<std::path::PathBuf>) -> rpi_harness::WorkspaceOptions {
+    let mut options = rpi_harness::WorkspaceOptions::new(cwd);
+    options.permissions.mode = rpi_harness::ApprovalMode::AutoApprove;
+    options
 }

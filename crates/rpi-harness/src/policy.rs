@@ -165,10 +165,23 @@ impl AgentHooks for SessionPolicy {
             self.gate().await?;
             let decision = self
                 .extensions
-                .before_tool_call(plain_tool(context), cancellation)
+                .before_tool_call(plain_tool(context.clone()), cancellation)
                 .await?;
             self.gate().await?;
-            Ok(decision)
+            if !matches!(decision, ToolCallDecision::Allow) {
+                return Ok(decision);
+            }
+            let registration = context
+                .context
+                .tools()
+                .iter()
+                .find(|tool| tool.declaration().name == context.call.name)
+                .ok_or_else(|| HookError::new("missing tool registration"))?
+                .clone();
+            self.port
+                .authorize(context.call, registration)
+                .await
+                .map_err(|error| HookError::new(error.to_string()).with_source(error))
         })
     }
     fn after_tool_call(
@@ -198,10 +211,11 @@ impl AgentHooks for SessionPolicy {
         cancellation: CancellationToken,
     ) -> BoxFuture<'_, Result<Vec<Message>, HookError>> {
         Box::pin(async move {
-            let converted = self
+            let mut converted = self
                 .extensions
                 .convert_to_llm(plain_messages(messages), cancellation)
                 .await?;
+            unique_history_ids(&mut converted)?;
             if let Some(limit) = self.context_budget {
                 let bytes = serde_json::to_vec(&converted)
                     .map_err(|source| {
@@ -248,4 +262,63 @@ impl AgentHooks for SessionPolicy {
             Ok(update)
         })
     }
+}
+
+// Model-provided IDs are scoped to an assistant entry in the journal. Providers
+// require globally unique history IDs, so rename collisions only in the view.
+fn unique_history_ids(messages: &mut [Message]) -> Result<(), HookError> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut reserved: BTreeSet<String> = messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Assistant(assistant) => Some(assistant),
+            _ => None,
+        })
+        .flat_map(|assistant| {
+            assistant
+                .content
+                .iter()
+                .filter_map(|content| match content {
+                    rpi_ai::AssistantContent::ToolCall(call) => Some(call.id.clone()),
+                    _ => None,
+                })
+        })
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut batch = BTreeMap::new();
+    for (index, message) in messages.iter_mut().enumerate() {
+        match message {
+            Message::Assistant(assistant) => {
+                batch.clear();
+                for (block, content) in assistant.content.iter_mut().enumerate() {
+                    if let rpi_ai::AssistantContent::ToolCall(call) = content {
+                        let original = call.id.clone();
+                        if original.is_empty() || batch.contains_key(&original) {
+                            return Err(HookError::new(
+                                "empty or duplicate tool identity within assistant entry",
+                            ));
+                        }
+                        if !seen.insert(original.clone()) {
+                            let base = format!("rpi_{index}_{block}");
+                            let mut replacement = base.clone();
+                            let mut suffix = 0u64;
+                            while !reserved.insert(replacement.clone()) {
+                                suffix += 1;
+                                replacement = format!("{base}_{suffix}");
+                            }
+                            call.id = replacement;
+                        }
+                        batch.insert(original, call.id.clone());
+                    }
+                }
+            }
+            Message::ToolResult(result) => {
+                if let Some(replacement) = batch.get(&result.tool_call_id) {
+                    result.tool_call_id.clone_from(replacement);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }

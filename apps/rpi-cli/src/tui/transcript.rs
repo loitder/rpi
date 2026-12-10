@@ -936,7 +936,7 @@ pub(super) fn fixture() -> SessionView {
     serde_json::from_value(serde_json::json!({
         "session_id":"session-test", "cwd":"/workspace", "status":"running",
         "active_run":1, "last_run":null, "record_seq":1, "event_seq":0,
-        "messages":[], "error":null
+        "messages":[], "error":null, "pending_approvals":[]
     }))
     .unwrap()
 }

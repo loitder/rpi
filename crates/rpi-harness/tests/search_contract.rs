@@ -89,7 +89,7 @@ struct SearchResult {
     details: BTreeMap<String, Value>,
 }
 fn readonly(root: &Path) -> WorkspaceOptions {
-    let mut settings = WorkspaceOptions::new(root);
+    let mut settings = unrestricted_workspace(root);
     settings.builtin_tools = BuiltinTool::read_only();
     settings
 }
@@ -639,4 +639,10 @@ async fn oversized_ripgrep_records_fail_without_hanging_the_child() {
     .unwrap();
     assert!(output.results[0].is_error);
     assert!(output.results[0].content.contains("record exceeds 16 MiB"));
+}
+
+fn unrestricted_workspace(cwd: impl Into<std::path::PathBuf>) -> rpi_harness::WorkspaceOptions {
+    let mut options = rpi_harness::WorkspaceOptions::new(cwd);
+    options.permissions.mode = rpi_harness::ApprovalMode::AutoApprove;
+    options
 }

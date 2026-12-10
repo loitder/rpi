@@ -38,6 +38,10 @@ pub(crate) struct SessionState {
     final_tools: BTreeSet<(RunId, String)>,
     tool_executions: Vec<ToolExecutionView>,
     pub active: Option<RunId>,
+    pub pending_approvals: BTreeMap<rpi_protocol::ApprovalId, rpi_protocol::ApprovalRequest>,
+    approval_ids: BTreeSet<rpi_protocol::ApprovalId>,
+    permissions: BTreeMap<u64, (RunId, EntryId, String, rpi_protocol::ApprovalOutcome)>,
+    consumed_permissions: BTreeSet<u64>,
 }
 
 impl SessionState {
@@ -51,6 +55,10 @@ impl SessionState {
             inputs: Vec::new(),
             tools: BTreeMap::new(),
             active: None,
+            pending_approvals: BTreeMap::new(),
+            approval_ids: BTreeSet::new(),
+            permissions: BTreeMap::new(),
+            consumed_permissions: BTreeSet::new(),
             started_tools: BTreeSet::new(),
             raw_tools: BTreeSet::new(),
             final_tools: BTreeSet::new(),
@@ -111,6 +119,33 @@ impl SessionState {
                 input_id,
             },
         })
+    }
+    pub fn was_started(&self, run_id: RunId, call_id: &str) -> bool {
+        self.started_tools.contains(&(run_id, call_id.to_owned()))
+    }
+    pub fn declared_call(
+        &self,
+        run_id: RunId,
+        call: &rpi_ai::ToolCall,
+    ) -> Result<EntryId, SessionError> {
+        let projection = self.projection();
+        let declared = projection
+            .messages
+            .iter()
+            .zip(&projection.sources)
+            .rev()
+            .find_map(|(message, id)| match message {
+                AgentMessage::Model(Message::Assistant(assistant)) => Some((assistant, *id)),
+                _ => None,
+            });
+        if self.active == Some(run_id) && projection::pending_calls(&projection.messages)?.contains(&call.id)
+            && let Some((assistant, id)) = declared
+            && assistant.content.iter().any(|content| matches!(content, rpi_ai::AssistantContent::ToolCall(candidate) if candidate == call)) {
+                return Ok(id);
+            }
+        Err(SessionError::Invalid(
+            "no matching committed pending assistant call".into(),
+        ))
     }
     pub fn validate(&self, fact: &Fact) -> Result<(), SessionError> {
         let invalid = |reason: &str| SessionError::Invalid(reason.into());
@@ -200,7 +235,111 @@ impl SessionState {
                     return Err(invalid("cursor must be idle at a complete tool boundary"));
                 }
             }
-            Fact::ToolStarted { run_id, call } => {
+            Fact::ApprovalRequested { request } => {
+                let projection = self.projection();
+                let call = projection
+                    .messages
+                    .iter()
+                    .rev()
+                    .find_map(|message| match message {
+                        AgentMessage::Model(Message::Assistant(assistant)) => Some(
+                            assistant
+                                .content
+                                .iter()
+                                .filter_map(|content| match content {
+                                    rpi_ai::AssistantContent::ToolCall(call) => Some(call),
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>(),
+                        ),
+                        _ => None,
+                    })
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|call| call.id == request.call_id)
+                    .cloned()
+                    .ok_or_else(|| invalid("approval has no committed call"))?;
+                if request.session_id != self.session_id
+                    || request.cwd.as_os_str().is_empty()
+                    || request.name != call.name
+                    || self.declared_call(request.run_id, &call)? != request.entry_id
+                    || self.approval_ids.contains(&request.request_id)
+                    || self.pending_approvals.values().any(|p| {
+                        p.run_id == request.run_id
+                            && p.entry_id == request.entry_id
+                            && p.call_id == request.call_id
+                    })
+                    || self.was_started(request.run_id, &request.call_id)
+                    || self
+                        .final_tools
+                        .contains(&(request.run_id, request.call_id.clone()))
+                {
+                    return Err(invalid("invalid or duplicate approval request"));
+                }
+            }
+            Fact::PermissionDecided {
+                run_id,
+                entry_id,
+                call_id,
+                request_id,
+                outcome,
+                scope,
+                ..
+            } => {
+                if self.active != Some(*run_id)
+                    || !self.tool_executions.iter().any(|tool| {
+                        tool.run_id == *run_id
+                            && tool.entry_id == *entry_id
+                            && tool.call_id == *call_id
+                            && !tool.started
+                            && tool.result.is_none()
+                    })
+                    || self.permissions.values().any(|(run, entry, call, _)| {
+                        run == run_id && entry == entry_id && call == call_id
+                    })
+                {
+                    return Err(invalid("permission decision has no undecided pending call"));
+                }
+                if let Some(id) = request_id {
+                    let pending = self
+                        .pending_approvals
+                        .get(id)
+                        .ok_or_else(|| invalid("approval already resolved or unknown"))?;
+                    if pending.run_id != *run_id
+                        || pending.entry_id != *entry_id
+                        || pending.call_id != *call_id
+                        || (scope.is_some() && scope != &pending.session_scope)
+                    {
+                        return Err(invalid("approval decision differs from pending request"));
+                    }
+                } else if self.pending_approvals.values().any(|p| {
+                    p.run_id == *run_id && p.entry_id == *entry_id && p.call_id == *call_id
+                }) {
+                    return Err(invalid("pending approval requires request identity"));
+                }
+                if scope.is_some() && *outcome != rpi_protocol::ApprovalOutcome::Allowed {
+                    return Err(invalid("only allow decisions can grant scope"));
+                }
+            }
+            Fact::ToolStarted {
+                run_id,
+                call,
+                authorization_seq,
+            } => {
+                let entry_id = self.declared_call(*run_id, call)?;
+                if self.permissions.get(authorization_seq)
+                    != Some(&(
+                        *run_id,
+                        entry_id,
+                        call.id.clone(),
+                        rpi_protocol::ApprovalOutcome::Allowed,
+                    ))
+                    || self.consumed_permissions.contains(authorization_seq)
+                {
+                    return Err(invalid(
+                        "tool start requires an unconsumed matching allow decision",
+                    ));
+                }
                 let key = (*run_id, call.id.clone());
                 let projection = self.projection();
                 let committed = projection.messages.iter().rev().find_map(|message| match message {
@@ -240,6 +379,7 @@ impl SessionState {
             }
             Fact::RunSettled { result } => {
                 if self.active != Some(result.run_id)
+                    || !self.pending_approvals.is_empty()
                     || !projection::pending_calls(&self.projection().messages)?.is_empty()
                 {
                     return Err(invalid("invalid run settlement or incomplete tool batch"));
@@ -315,7 +455,50 @@ impl SessionState {
                 self.tree.entries.push(entry);
             }
             Fact::CursorMoved { cursor } => self.tree.cursor = cursor,
-            Fact::ToolStarted { run_id, call } => {
+            Fact::ApprovalRequested { mut request } => {
+                if let Some(entry) = self
+                    .tree
+                    .entries
+                    .iter()
+                    .find(|entry| entry.id == request.entry_id)
+                    && let AgentMessage::Model(Message::Assistant(assistant)) = &entry.message
+                    && let Some(call) = assistant
+                        .content
+                        .iter()
+                        .filter_map(|content| match content {
+                            rpi_ai::AssistantContent::ToolCall(call) => Some(call),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .find(|call| call.id == request.call_id)
+                {
+                    request.arguments = call.arguments.clone();
+                }
+                self.approval_ids.insert(request.request_id.clone());
+                self.pending_approvals
+                    .insert(request.request_id.clone(), request);
+            }
+            Fact::PermissionDecided {
+                run_id,
+                entry_id,
+                call_id,
+                request_id,
+                outcome,
+                ..
+            } => {
+                if let Some(id) = request_id {
+                    self.pending_approvals.remove(&id);
+                }
+                self.permissions
+                    .insert(self.record_seq, (run_id, entry_id, call_id, outcome));
+            }
+            Fact::ToolStarted {
+                run_id,
+                call,
+                authorization_seq,
+            } => {
+                self.consumed_permissions.insert(authorization_seq);
                 self.tool_execution(run_id, &call.id).started = true;
                 self.started_tools.insert((run_id, call.id));
             }

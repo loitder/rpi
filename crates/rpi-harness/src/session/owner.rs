@@ -32,12 +32,13 @@ pub(crate) enum Source {
 
 pub(crate) struct Session {
     pub(super) state: SessionState,
+    pub(super) approvals: super::approval::Approvals,
     log: Storage,
     fault: Option<String>,
-    settings: WorkspaceOptions,
+    pub(super) settings: WorkspaceOptions,
     resources: PromptSnapshot,
-    environment: Environment,
-    active: Option<ActiveRun>,
+    pub(super) environment: Environment,
+    pub(super) active: Option<ActiveRun>,
     revision: u64,
     event_seq: u64,
     closing: bool,
@@ -70,6 +71,18 @@ impl Session {
         {
             return Err(SessionError::Invalid("request limit, timeout and context budget must be positive; output limit must be at least 256 bytes; compaction requires a context budget".into()));
         }
+        let mut rule_ids = std::collections::BTreeSet::new();
+        if settings
+            .permissions
+            .rules
+            .iter()
+            .any(|rule| rule.id.trim().is_empty() || !rule_ids.insert(rule.id.clone()))
+            || options.approval.timeout.is_some_and(|timeout| {
+                timeout.is_zero() || tokio::time::Instant::now().checked_add(timeout).is_none()
+            })
+        {
+            return Err(SessionError::Invalid("permission rule IDs must be nonempty and unique; approval timeout must be positive and representable".into()));
+        }
         if !options.model.capabilities.tool_calling {
             return Err(SessionError::Invalid(
                 "model must support tool calling".into(),
@@ -83,6 +96,7 @@ impl Session {
         }
         let resources = crate::prompt::load(settings).await?;
         let tools = crate::extensions::tools(settings);
+        let registry = crate::permissions::Registry::new(settings, &tools);
         let context = AgentContext::new()
             .with_system_prompt(&resources.system_prompt)
             .with_tools(tools)?;
@@ -103,6 +117,7 @@ impl Session {
             messages: projection.messages,
             sources: projection.sources,
             error: None,
+            pending_approvals: Vec::new(),
         };
         let (snapshots, _) = watch::channel(initial);
         let (events, _) = broadcast::channel(128);
@@ -110,6 +125,7 @@ impl Session {
         let (display_tx, display) = broadcast::channel(128);
         let mut session = Self {
             state,
+            approvals: super::approval::Approvals::new(options.approval, registry),
             log,
             fault: None,
             settings: options.workspace,
@@ -204,7 +220,7 @@ impl Session {
             };
             state.validate(&body)?;
             log.append(&Record {
-                schema_version: 1,
+                schema_version: super::record::SCHEMA_VERSION,
                 record_seq: 1,
                 timestamp_ms: timestamp_ms(),
                 body: body.clone(),
@@ -247,7 +263,7 @@ impl Session {
         }
         Ok(())
     }
-    fn check_run(&self, run_id: RunId) -> Result<(), SessionError> {
+    pub(super) fn check_run(&self, run_id: RunId) -> Result<(), SessionError> {
         self.check()?;
         if self.active.as_ref().map(|active| active.id) != Some(run_id)
             || self.state.active != Some(run_id)
@@ -284,6 +300,8 @@ impl Session {
                 .is_some_and(|active| active.cancellation.is_cancelled())
             {
                 SessionStatus::Cancelling
+            } else if !self.approvals.pending.is_empty() {
+                SessionStatus::AwaitingApproval
             } else if self.active.is_some() {
                 SessionStatus::Running
             } else {
@@ -297,12 +315,18 @@ impl Session {
             messages: projection.messages,
             sources: projection.sources,
             error: self.error.clone().or_else(|| self.fault.clone()),
+            pending_approvals: self
+                .approvals
+                .pending
+                .values()
+                .map(|pending| pending.request.clone())
+                .collect(),
         }
     }
-    fn publish(&self) {
+    pub(super) fn publish(&self) {
         self.snapshots.send_replace(self.snapshot());
     }
-    fn emit(&mut self, event: DisplayEvent) {
+    pub(super) fn emit(&mut self, event: DisplayEvent) {
         self.event_seq = self.event_seq.saturating_add(1);
         self.publish();
         let _ = self.events.send(RuntimeEvent {
@@ -327,7 +351,7 @@ impl Session {
             return self.check().map(|()| seq);
         }
         let record = Record {
-            schema_version: 1,
+            schema_version: super::record::SCHEMA_VERSION,
             record_seq: seq,
             timestamp_ms: timestamp_ms(),
             body,
@@ -385,8 +409,38 @@ impl Session {
     }
     async fn recover(&mut self) -> Result<(), SessionError> {
         if let Some(run_id) = self.state.active {
+            let pending: Vec<_> = self.state.pending_approvals.values().cloned().collect();
+            for request in pending {
+                self.commit(Fact::PermissionDecided {
+                    run_id,
+                    entry_id: request.entry_id,
+                    call_id: request.call_id,
+                    request_id: Some(request.request_id),
+                    outcome: rpi_protocol::ApprovalOutcome::Expired,
+                    reason: "approval expired during recovery".into(),
+                    origin: request.origin,
+                    rule_id: request.rule_id,
+                    scope: None,
+                })
+                .await?;
+            }
             for call_id in projection::pending_calls(&self.state.projection().messages)? {
-                let result = self.state.tools.get(&(run_id, call_id.clone())).cloned().unwrap_or(ToolResultMessage { tool_call_id: call_id, content: "interrupted execution: tool side effects are unknown; this call was not replayed".into(), is_error: true });
+                let started = self.state.was_started(run_id, &call_id);
+                let content = if started {
+                    "interrupted execution: tool side effects are unknown; this call was not replayed"
+                } else {
+                    "interrupted before tool execution; tool was not executed; this call was not replayed"
+                };
+                let result = self
+                    .state
+                    .tools
+                    .get(&(run_id, call_id.clone()))
+                    .cloned()
+                    .unwrap_or(ToolResultMessage {
+                        tool_call_id: call_id,
+                        content: content.into(),
+                        is_error: true,
+                    });
                 self.append_message(Message::ToolResult(result).into())
                     .await?;
             }
@@ -400,6 +454,7 @@ impl Session {
         shutdown: rpi_agent::CancellationToken,
     ) -> Result<(), SessionError> {
         enum Event {
+            ApprovalTimeout,
             Shutdown,
             Command(Option<Command>),
             Request(Option<Request>),
@@ -410,7 +465,9 @@ impl Session {
             if self.closing && self.active.is_none() {
                 break;
             }
+            let deadline = self.approvals.deadline();
             let event = tokio::select! {
+                _ = async { match deadline { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => Event::ApprovalTimeout,
                 _ = shutdown.cancelled(), if !self.closing => Event::Shutdown,
                 request = self.requests.recv() => Event::Request(request),
                 command = commands.recv(), if !commands.is_closed() || !commands.is_empty() => Event::Command(command),
@@ -418,7 +475,8 @@ impl Session {
                 event = self.display.recv() => Event::Display(event),
             };
             match event {
-                Event::Shutdown | Event::Command(None) => self.begin_close(),
+                Event::ApprovalTimeout => self.expire_approvals().await,
+                Event::Shutdown | Event::Command(None) => self.begin_close().await,
                 Event::Command(Some(command)) => self.command(command).await,
                 Event::Request(Some(request)) => self.request(request).await,
                 Event::Request(None) => {
@@ -460,11 +518,13 @@ impl Session {
             }
         }
     }
-    fn begin_close(&mut self) {
+    async fn begin_close(&mut self) {
         self.closing = true;
         if let Some(active) = &self.active {
             active.cancellation.cancel();
         }
+        self.clear_approvals(rpi_protocol::ApprovalOutcome::Cancelled)
+            .await;
         self.publish();
     }
     fn current(&self, run_id: RunId) -> Result<&ActiveRun, RuntimeError> {
@@ -478,6 +538,10 @@ impl Session {
     }
     async fn command(&mut self, command: Command) {
         match command {
+            Command::RespondApproval { response, reply } => {
+                let result = self.respond_approval(response).await;
+                let _ = reply.send(result);
+            }
             Command::Submit { input, reply } => {
                 let result = if self.closing {
                     Err(RuntimeError::ShuttingDown)
@@ -530,6 +594,10 @@ impl Session {
                 let result = self
                     .current(run_id)
                     .map(|active| active.cancellation.cancel());
+                if result.is_ok() {
+                    self.clear_approvals(rpi_protocol::ApprovalOutcome::Cancelled)
+                        .await;
+                }
                 self.publish();
                 let _ = reply.send(result);
             }
@@ -581,7 +649,7 @@ impl Session {
             }
             Command::Close { reply } => {
                 self.closing_replies.push(reply);
-                self.begin_close();
+                self.begin_close().await;
             }
             #[cfg(test)]
             Command::FailAt { sequence, reply } => {
@@ -608,7 +676,7 @@ impl Session {
             Ok(active) => self.active = Some(active),
             // Acceptance is already a fact. Even setup failure must settle it,
             // rather than leave a durable active run with no execution future.
-            Err(error) => self.settle(run_id, Err(error)).await,
+            Err(error) => self.settle(run_id, Err(error), None).await,
         }
         self.publish();
         Ok(run_id)
@@ -643,6 +711,12 @@ impl Session {
     async fn request(&mut self, request: Request) {
         self.drain_display();
         match request {
+            Request::Authorize {
+                run_id,
+                call,
+                registration,
+                reply,
+            } => self.authorize(run_id, call, registration, reply).await,
             Request::Start { run_id, reply } => {
                 let result = async {
                     self.check_run(run_id)?;
@@ -679,10 +753,6 @@ impl Session {
                 reply,
             } => {
                 let result = self.accept_fact(run_id, fact).await;
-                if let Err(error) = &result {
-                    self.fault.get_or_insert_with(|| error.to_string());
-                    self.publish();
-                }
                 let _ = reply.send(result);
             }
             Request::Compact {
@@ -720,10 +790,7 @@ impl Session {
         self.check_run(run_id)?;
         match fact {
             CommitFact::Message(message) => self.append_message(message).await,
-            CommitFact::ToolStarted(call) => self
-                .commit(Fact::ToolStarted { run_id, call })
-                .await
-                .map(|_| ()),
+            CommitFact::ToolStarted(call) => self.start_authorized_tool(run_id, call).await,
             CommitFact::ToolResult {
                 call,
                 result,
@@ -824,17 +891,66 @@ impl Session {
         self.commit(fact).await?;
         Ok(self.projection())
     }
-    async fn finish(&mut self, report: Result<RunReport, SessionError>) {
+    async fn finish(&mut self, mut report: Result<RunReport, SessionError>) {
         self.drain_display();
+        self.clear_approvals(rpi_protocol::ApprovalOutcome::Cancelled)
+            .await;
         let active = self
             .active
             .take()
             .expect("finished future belongs to an active run");
         active.control.clear();
         let run_id = active.id;
-        self.settle(run_id, report).await;
+        // A denied start is a certain, non-storage barrier rejection. Core stops
+        // committing after a barrier error; the owner pairs accepted calls before
+        // publishing the failed/cancelled run, without replaying any tool.
+        if self.fault.is_none()
+            && let Err(error) = self.pair_unsettled_calls(run_id).await
+        {
+            report = Err(error);
+        }
+        let override_outcome = (active.cancellation.is_cancelled()
+            && self.fault.is_none()
+            && matches!(&report, Ok(report) if report.result.as_ref().is_err_and(|error| matches!(error.kind(), rpi_agent::AgentErrorKind::Commit(_)))))
+            .then_some(RunOutcome::Cancelled);
+        self.settle(run_id, report, override_outcome).await;
     }
-    async fn settle(&mut self, run_id: RunId, report: Result<RunReport, SessionError>) {
+    async fn pair_unsettled_calls(&mut self, run_id: RunId) -> Result<(), SessionError> {
+        for call_id in projection::pending_calls(&self.state.projection().messages)? {
+            let result = if let Some(result) = self.state.tools.get(&(run_id, call_id.clone())) {
+                result.clone()
+            } else {
+                let content = if self.state.was_started(run_id, &call_id) {
+                    "execution stopped after tool start; side effects may have occurred; call was not replayed"
+                } else {
+                    "execution stopped before tool start; tool was not executed"
+                };
+                self.commit(Fact::ToolSettled {
+                    run_id,
+                    call_id: call_id.clone(),
+                    content: content.into(),
+                    details: None,
+                    is_error: true,
+                    final_result: true,
+                })
+                .await?;
+                ToolResultMessage {
+                    tool_call_id: call_id,
+                    content: content.into(),
+                    is_error: true,
+                }
+            };
+            self.append_message(Message::ToolResult(result).into())
+                .await?;
+        }
+        Ok(())
+    }
+    async fn settle(
+        &mut self,
+        run_id: RunId,
+        report: Result<RunReport, SessionError>,
+        override_outcome: Option<RunOutcome>,
+    ) {
         let (mut outcome, mut diagnostic, count) = match report {
             Ok(report) => (
                 match &report.result {
@@ -853,6 +969,10 @@ impl Session {
             ),
             Err(error) => (RunOutcome::Failed, Some(error), 0),
         };
+        if let Some(override_outcome) = override_outcome {
+            outcome = override_outcome;
+            diagnostic = None;
+        }
         let projection = self.state.projection();
         let messages: Vec<_> = projection
             .messages

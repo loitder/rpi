@@ -22,6 +22,8 @@ pub(crate) async fn run(
 ) -> anyhow::Result<ExitCode> {
     let mut input = input_lines();
     let mut events = handle.subscribe();
+    let mut snapshots = handle.watch();
+    let mut shown_approval = None;
     let mut eof = false;
     let mut pending = None;
     let mut streamed = String::new();
@@ -52,11 +54,25 @@ pub(crate) async fn run(
                 }
             }
             line = input.recv(), if !eof => {
-                let Some(line) = line else { eof = true; continue; };
+                let Some(line) = line else { eof = true; if interactive && let Some(run_id) = pending { handle.cancel(run_id).await?; } continue; };
                 let line = match line {
                     Ok(line) => line,
-                    Err(error) => { report_error(args.json, &error.to_string()); eof = true; continue; }
+                    Err(error) => { report_error(args.json, &error.to_string()); eof = true; if interactive && let Some(run_id) = pending { handle.cancel(run_id).await?; } continue; }
                 };
+                // Only a numbered answer to a request already displayed to this
+                // interactive client is an approval. Other input keeps steering.
+                if interactive && !args.json {
+                    let snapshot = handle.snapshot();
+                    if let Some(request) = snapshot.pending_approvals.first()
+                        && shown_approval.as_ref() == Some(&request.request_id)
+                        && let Some(response) = numbered_approval(&line, request)
+                    {
+                        if let Err(error) = handle.respond_approval(response).await {
+                            report_error(false, &error.to_string());
+                        }
+                        continue;
+                    }
+                }
                 if line.trim().is_empty() { if interactive { prompt_marker(args); } continue; }
                 let result = match Input::parse(&line) {
                     Ok(input) => command::execute(runtime, &sessions.source, &handle, input).await,
@@ -71,6 +87,12 @@ pub(crate) async fn run(
                         handle = next;
                         sessions.handles.insert(handle.session_id().to_string(), handle.clone());
                         events = handle.subscribe();
+                        snapshots = handle.watch();
+                        shown_approval = None;
+                        if interactive && !args.json && let Some(request) = handle.snapshot().pending_approvals.first() {
+                            eprintln!("{}", crate::output::format_approval(request));
+                            shown_approval = Some(request.request_id.clone());
+                        }
                         pending = handle.watch().borrow().active_run;
                         streamed.clear();
                         announce_session(&handle, args, interactive);
@@ -82,9 +104,41 @@ pub(crate) async fn run(
                 }
                 if interactive && handle.snapshot().active_run.is_none() { prompt_marker(args); }
             }
+            changed = snapshots.changed() => {
+                if changed.is_ok() && interactive && !args.json {
+                    let snapshot = snapshots.borrow_and_update();
+                    if let Some(request) = snapshot.pending_approvals.first() {
+                        if shown_approval.as_ref() != Some(&request.request_id) {
+                            eprintln!("\n{}", crate::output::format_approval(request));
+                            shown_approval = Some(request.request_id.clone());
+                        }
+                    } else {
+                        shown_approval = None;
+                    }
+                }
+            }
             event = events.recv() => { display_event(event, args, interactive.then_some(&mut streamed)); }
         }
     }
+}
+
+fn numbered_approval(
+    line: &str,
+    request: &rpi_protocol::ApprovalRequest,
+) -> Option<rpi_protocol::ApprovalResponse> {
+    let index = match line.trim() {
+        "1" => 0,
+        "2" => 1,
+        "3" => 2,
+        _ => return None,
+    };
+    let choices = crate::approval::choices(request);
+    let (decision, _) = choices.get(index)?;
+    Some(rpi_protocol::ApprovalResponse {
+        request_id: request.request_id.clone(),
+        decision: *decision,
+        reason: None,
+    })
 }
 
 fn input_lines() -> mpsc::Receiver<io::Result<String>> {
@@ -99,4 +153,30 @@ fn input_lines() -> mpsc::Receiver<io::Result<String>> {
         }
     });
     receiver
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rpi_protocol::ApprovalDecision;
+
+    #[test]
+    fn numbered_answers_follow_the_displayed_choices() {
+        let mut request = crate::approval::fixture();
+        assert_eq!(
+            numbered_approval("2", &request).unwrap().decision,
+            ApprovalDecision::Session
+        );
+        request.session_scope = None;
+        assert_eq!(
+            numbered_approval("2", &request).unwrap().decision,
+            ApprovalDecision::Deny
+        );
+        for text in ["", "3", "yes", "1\nrun something", "4"] {
+            assert!(
+                numbered_approval(text, &request).is_none(),
+                "{text:?} must not approve"
+            );
+        }
+    }
 }

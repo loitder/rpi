@@ -103,7 +103,7 @@ fn failure(kind: StreamErrorKind) -> Vec<ScriptStep> {
 #[tokio::test]
 async fn retry_after_a_tool_batch_preserves_exactly_once_side_effects() {
     let root = tempfile::tempdir().unwrap();
-    let mut settings = WorkspaceOptions::new(root.path());
+    let mut settings = unrestricted_workspace(root.path());
     settings.model_retries = 1;
     let (mut session, adapter) = session(
         settings,
@@ -148,7 +148,7 @@ async fn retry_after_a_tool_batch_preserves_exactly_once_side_effects() {
 #[tokio::test]
 async fn a_failed_draft_is_discarded_before_retry_without_executing_its_tools() {
     let root = tempfile::tempdir().unwrap();
-    let mut settings = WorkspaceOptions::new(root.path());
+    let mut settings = unrestricted_workspace(root.path());
     settings.model_retries = 1;
     let mut draft = call(
         "draft",
@@ -182,7 +182,7 @@ async fn a_failed_draft_is_discarded_before_retry_without_executing_its_tools() 
 async fn retry_limit_and_total_request_budget_both_bound_attempts() {
     for (retries, limit, expected) in [(2, 10, 3), (10, 2, 2), (0, 10, 1)] {
         let root = tempfile::tempdir().unwrap();
-        let mut settings = WorkspaceOptions::new(root.path());
+        let mut settings = unrestricted_workspace(root.path());
         settings.model_retries = retries;
         settings.max_model_requests = limit;
         let (mut session, adapter) = session(
@@ -216,7 +216,7 @@ async fn authentication_and_invalid_generation_failures_are_never_retried() {
         (StreamErrorKind::Protocol, None),
     ] {
         let root = tempfile::tempdir().unwrap();
-        let mut settings = WorkspaceOptions::new(root.path());
+        let mut settings = unrestricted_workspace(root.path());
         settings.model_retries = 3;
         let mut error = GenerationError::new(kind);
         error.status = status;
@@ -255,7 +255,7 @@ impl AgentHooks for FailedTurn {
 #[tokio::test]
 async fn cancellation_during_retry_backoff_ends_without_another_request() {
     let root = tempfile::tempdir().unwrap();
-    let mut settings = WorkspaceOptions::new(root.path());
+    let mut settings = unrestricted_workspace(root.path());
     settings.model_retries = 5;
     let failed = Arc::new(Notify::new());
     let mut extension = Extension::new("notify failed turn");
@@ -297,7 +297,7 @@ impl AgentHooks for WaitingHook {
 #[tokio::test]
 async fn cooperative_cancellation_while_awaiting_a_request_hook_is_a_cancelled_run() {
     let root = tempfile::tempdir().unwrap();
-    let mut settings = WorkspaceOptions::new(root.path());
+    let mut settings = unrestricted_workspace(root.path());
     let entered = Arc::new(Notify::new());
     let mut extension = Extension::new("waiting hook");
     extension.hooks = Some(Arc::new(WaitingHook(entered.clone())));
@@ -313,4 +313,10 @@ async fn cooperative_cancellation_while_awaiting_a_request_hook_is_a_cancelled_r
     assert_eq!(result.unwrap().outcome, RunOutcome::Cancelled);
     assert_eq!(adapter.calls(), 0);
     assert_eq!(session.history().len(), 1);
+}
+
+fn unrestricted_workspace(cwd: impl Into<std::path::PathBuf>) -> rpi_harness::WorkspaceOptions {
+    let mut options = rpi_harness::WorkspaceOptions::new(cwd);
+    options.permissions.mode = rpi_harness::ApprovalMode::AutoApprove;
+    options
 }

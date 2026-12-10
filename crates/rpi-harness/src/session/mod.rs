@@ -1,7 +1,8 @@
 //! Single-owner coding conversations and their command handles.
+mod approval;
 mod command;
 mod handle;
-mod identity;
+pub(crate) mod identity;
 mod input;
 pub(crate) mod owner;
 mod persistence;

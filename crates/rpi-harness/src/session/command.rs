@@ -13,6 +13,10 @@ pub(crate) enum InputQueue {
 }
 pub(crate) type Reply<T> = oneshot::Sender<Result<T, RuntimeError>>;
 pub(crate) enum Command {
+    RespondApproval {
+        response: rpi_protocol::ApprovalResponse,
+        reply: Reply<()>,
+    },
     Submit {
         input: PromptInput,
         reply: Reply<RunId>,

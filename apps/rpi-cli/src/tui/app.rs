@@ -60,6 +60,7 @@ type Watches =
 
 pub(super) struct UiSession {
     pub snapshot: SessionView,
+    pub approvals: super::approvals::Approvals,
     pub editor: Editor,
     pub transcript: Transcript,
     pub skills: Skills,
@@ -68,6 +69,9 @@ pub(super) struct UiSession {
 
 impl UiSession {
     fn input(&mut self, event: crossterm::event::Event) -> Action {
+        if let Some(request) = self.snapshot.pending_approvals.first() {
+            return self.approvals.event(&event, request);
+        }
         if self.skills.panel_open() {
             return self
                 .skills
@@ -90,6 +94,7 @@ impl UiSession {
         transcript.baseline(&snapshot);
         Self {
             snapshot,
+            approvals: super::approvals::Approvals::default(),
             editor: Editor::default(),
             transcript,
             skills: Skills::default(),
@@ -267,7 +272,12 @@ impl App {
                     self.notice(&id, &line, sessions);
                 }
             }
-            Err(error) => self.notice(&id, &format!("{error:#}"), sessions),
+            Err(error) => {
+                if !serial && let Some(state) = self.states.get_mut(&id) {
+                    state.approvals.failed(format!("{error:#}"));
+                }
+                self.notice(&id, &format!("{error:#}"), sessions);
+            }
         }
         self.frames.dirty = true;
         Ok(())
@@ -288,7 +298,8 @@ impl App {
                 .expect("watched session registered");
             let changed = state.snapshot.record_seq != latest.record_seq
                 || state.snapshot.active_run != latest.active_run
-                || state.snapshot.status != latest.status;
+                || state.snapshot.status != latest.status
+                || state.snapshot.pending_approvals != latest.pending_approvals;
             if changed {
                 if id == self.current && state.snapshot.record_seq != latest.record_seq {
                     state.snapshot = latest.clone();
@@ -298,6 +309,10 @@ impl App {
                     state.snapshot.active_run = latest.active_run;
                     state.snapshot.last_run.clone_from(&latest.last_run);
                     state.snapshot.error.clone_from(&latest.error);
+                    state
+                        .snapshot
+                        .pending_approvals
+                        .clone_from(&latest.pending_approvals);
                 }
                 state.transcript.sync(&latest);
                 state.unread |= id != self.current;
@@ -481,6 +496,11 @@ async fn drive(
                 };
                 let changed = action != Action::None;
                 match action {
+                    Action::Approve(response) => {
+                        let handle = sessions.handles[&app.current.0].clone();
+                        let id = app.current.clone();
+                        app.operations.push(async move { let request_id = response.request_id.clone(); let result = handle.respond_approval(response).await.map(|_| Outcome::ApprovalResponded(request_id)).map_err(Into::into); (id, false, result) }.boxed());
+                    }
                     Action::Cancel => cancel(app, lifecycle, sessions)?,
                     Action::Exit => app.exiting = Some(ExitCode::SUCCESS),
                     Action::Submit(line) => match Input::parse(&line) {
@@ -516,12 +536,16 @@ async fn drive(
 }
 
 fn cancel(app: &mut App, lifecycle: &Lifecycle, sessions: &Sessions) -> anyhow::Result<()> {
-    if app
-        .states
-        .get_mut(&app.current)
-        .expect("current session registered")
-        .skills
-        .close()
+    if sessions.handles[&app.current.0]
+        .snapshot()
+        .pending_approvals
+        .is_empty()
+        && app
+            .states
+            .get_mut(&app.current)
+            .expect("current session registered")
+            .skills
+            .close()
     {
         app.frames.dirty = true;
         return Ok(());
@@ -666,6 +690,7 @@ mod tests {
         let second = lifecycle.runtime.create_session(options).await.unwrap();
         let mut sessions = Sessions {
             source: Arc::new(SessionSource {
+                approval: rpi_harness::ApprovalOptions::default(),
                 client,
                 model,
                 settings: WorkspaceOptions::new(root.path()),

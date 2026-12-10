@@ -55,7 +55,7 @@ async fn add(
     (
         runtime
             .create_session(SessionOptions {
-                workspace: WorkspaceOptions::new(cwd),
+                workspace: unrestricted_workspace(cwd),
                 ..SessionOptions::new(client, model)
             })
             .await
@@ -377,7 +377,7 @@ async fn acceptance_is_durable_and_close_releases_ownership_with_clients_attache
     let handle = runtime
         .create_session(SessionOptions {
             persistence: SessionPersistence::Jsonl(path.clone()),
-            workspace: WorkspaceOptions::new(root.path()),
+            workspace: unrestricted_workspace(root.path()),
             ..SessionOptions::new(client.clone(), model.clone())
         })
         .await
@@ -402,7 +402,7 @@ async fn acceptance_is_durable_and_close_releases_ownership_with_clients_attache
     let reopened = runtime
         .open_session(
             SessionOptions {
-                workspace: WorkspaceOptions::new(root.path()),
+                workspace: unrestricted_workspace(root.path()),
                 ..SessionOptions::new(client, model)
             },
             &path,
@@ -495,7 +495,7 @@ async fn accepted_hook_environment_changes_persist_into_the_next_run() {
     let root = tempfile::tempdir().unwrap();
     let runtime = Runtime::new();
     let (client, model, adapter) = client(vec![text("first"), text("second")]);
-    let mut settings = WorkspaceOptions::new(root.path());
+    let mut settings = unrestricted_workspace(root.path());
     let mut extension = rpi_harness::Extension::new("persistent environment");
     extension.hooks = Some(Arc::new(PersistEnvironment::default()));
     settings.extensions.push(extension);
@@ -574,7 +574,7 @@ async fn concurrent_close_and_shutdown_join_before_releasing_the_writer() {
     let runtime = Runtime::new();
     let (client, model, adapter) = client(vec![gated("pending", Arc::new(Notify::new()))]);
     let options = SessionOptions {
-        workspace: WorkspaceOptions::new(root.path()),
+        workspace: unrestricted_workspace(root.path()),
         ..SessionOptions::new(client, model)
     };
     let session = runtime
@@ -603,4 +603,10 @@ async fn concurrent_close_and_shutdown_join_before_releasing_the_writer() {
     assert_eq!(reopened.session_id(), session.session_id());
     assert_eq!(session.snapshot().status, SessionStatus::Closed);
     next_runtime.shutdown().await.unwrap();
+}
+
+fn unrestricted_workspace(cwd: impl Into<std::path::PathBuf>) -> rpi_harness::WorkspaceOptions {
+    let mut options = rpi_harness::WorkspaceOptions::new(cwd);
+    options.permissions.mode = rpi_harness::ApprovalMode::AutoApprove;
+    options
 }

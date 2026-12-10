@@ -13,6 +13,8 @@ pub enum SessionStatus {
     Idle,
     /// Driving a model request or tool batch.
     Running,
+    /// Tool execution is paused for a trusted client decision.
+    AwaitingApproval,
     /// Cancellation was requested; started work is still settling.
     Cancelling,
     /// Storage failed; this runner will accept no further work.
@@ -46,6 +48,8 @@ pub struct ToolExecutionView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SessionView {
+    /// Committed requests still awaiting a decision; reliable after event lag.
+    pub pending_approvals: Vec<rpi_protocol::ApprovalRequest>,
     /// Stable conversation identity.
     pub session_id: SessionId,
     /// Canonical execution directory, independent of other sessions.

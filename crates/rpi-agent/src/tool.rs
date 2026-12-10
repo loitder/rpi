@@ -177,6 +177,11 @@ pub struct RegisteredTool {
     inner: Arc<dyn ErasedTool>,
 }
 impl RegisteredTool {
+    /// Whether both handles refer to the same registered implementation.
+    pub fn same_registration(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Generates and caches a typed tool's schema; context registration validates it.
     pub fn new<T: Tool + 'static>(tool: T) -> Self {
         let declaration = ToolDeclaration {

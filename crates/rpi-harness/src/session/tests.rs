@@ -76,8 +76,13 @@ async fn tool_display_metadata_replays_by_declaring_entry_and_filters_branches()
         let snapshot = session.snapshot();
         call_entries.push(*snapshot.sources.last().unwrap());
         assert!(!snapshot.tool_executions.last().unwrap().started);
+        let authorization_seq = test_allow(&mut session, run_id, &call).await;
         session
-            .commit(Fact::ToolStarted { run_id, call })
+            .commit(Fact::ToolStarted {
+                run_id,
+                call,
+                authorization_seq,
+            })
             .await
             .unwrap();
         let mut result = AgentToolResult::text(format!("FINAL-{index}"));
@@ -160,23 +165,23 @@ async fn tool_display_metadata_replays_by_declaring_entry_and_filters_branches()
 }
 
 #[tokio::test]
-async fn schema_v1_fixture_recovers_and_accepts_new_records_without_rewriting_history() {
+async fn schema_v2_fixture_recovers_and_accepts_new_records_without_rewriting_history() {
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().canonicalize().unwrap();
     let path = root.path().join("legacy.jsonl");
     // Keep literal wire records independent of the current encoder.
     let header = serde_json::json!({
-        "schema_version": 1, "record_seq": 1, "timestamp_ms": 1,
-        "type": "header", "session_id": "legacy-v1", "cwd": cwd,
+        "schema_version": 2, "record_seq": 1, "timestamp_ms": 1,
+        "type": "header", "session_id": "fixture-v2", "cwd": cwd,
     });
     let prefix = format!(
         "{header}\n{}\n{}\n",
-        r#"{"schema_version":1,"record_seq":2,"timestamp_ms":2,"type":"run_accepted","run_id":1,"input":{"text":"legacy task"}}"#,
-        r#"{"schema_version":1,"record_seq":3,"timestamp_ms":3,"type":"run_started","run_id":1}"#
+        r#"{"schema_version":2,"record_seq":2,"timestamp_ms":2,"type":"run_accepted","run_id":1,"input":{"text":"legacy task"}}"#,
+        r#"{"schema_version":2,"record_seq":3,"timestamp_ms":3,"type":"run_started","run_id":1}"#
     );
     std::fs::write(&path, &prefix).unwrap();
     let mut journal = load_existing(&path, &cwd).await.unwrap();
-    assert_eq!(journal.state.session_id.0, "legacy-v1");
+    assert_eq!(journal.state.session_id.0, "fixture-v2");
     assert_eq!(
         journal.state.last_run.as_ref().unwrap().outcome,
         RunOutcome::Interrupted
@@ -218,7 +223,7 @@ async fn schema_v1_fixture_recovers_and_accepts_new_records_without_rewriting_hi
     assert!(bytes.starts_with(&prefix));
     assert_eq!(load_existing(&path, &cwd).await.unwrap().state, expected);
     assert!(bytes.lines().all(
-        |line| serde_json::from_str::<serde_json::Value>(line).unwrap()["schema_version"] == 1
+        |line| serde_json::from_str::<serde_json::Value>(line).unwrap()["schema_version"] == 2
     ));
 }
 
@@ -249,8 +254,13 @@ async fn every_commit_window_recovers_without_replaying_and_preserves_input() {
         .append_message(assistant(Some(call.clone())))
         .await
         .unwrap();
+    let authorization_seq = test_allow(&mut journal, run_id, &call).await;
     journal
-        .commit(Fact::ToolStarted { run_id, call })
+        .commit(Fact::ToolStarted {
+            run_id,
+            call,
+            authorization_seq,
+        })
         .await
         .unwrap();
     journal
@@ -338,7 +348,7 @@ async fn every_commit_window_recovers_without_replaying_and_preserves_input() {
                     .any(|input| input.input.text == "task")
             );
         }
-        if (4..8).contains(&index) {
+        if (4..9).contains(&index) {
             let result = recovered
                 .projection()
                 .messages
@@ -348,7 +358,7 @@ async fn every_commit_window_recovers_without_replaying_and_preserves_input() {
                     _ => None,
                 })
                 .unwrap();
-            if index == 7 {
+            if index == 8 {
                 assert_eq!(result.content, "final");
             } else {
                 assert!(result.is_error && result.content.contains("not replayed"));
@@ -745,7 +755,7 @@ async fn create_new(path: &Path, cwd: &Path) -> Result<Session, SessionError> {
     let (client, model, _) = setup();
     Session::build(
         SessionOptions {
-            workspace: WorkspaceOptions::new(cwd),
+            workspace: unrestricted_workspace(cwd),
             ..SessionOptions::new(client, model)
         },
         Source::Create(path.into()),
@@ -756,7 +766,7 @@ async fn load_existing(path: &Path, cwd: &Path) -> Result<Session, SessionError>
     let (client, model, _) = setup();
     Session::build(
         SessionOptions {
-            workspace: WorkspaceOptions::new(cwd),
+            workspace: unrestricted_workspace(cwd),
             ..SessionOptions::new(client, model)
         },
         Source::Open(path.into()),
@@ -767,7 +777,7 @@ async fn memory_session(cwd: &Path) -> Result<Session, SessionError> {
     let (client, model, _) = setup();
     Session::build(
         SessionOptions {
-            workspace: WorkspaceOptions::new(cwd),
+            workspace: unrestricted_workspace(cwd),
             ..SessionOptions::new(client, model)
         },
         Source::Memory,
@@ -867,9 +877,9 @@ fn setup_with_scripts(scripts: Vec<Vec<ScriptStep>>) -> (Client, Model, Scripted
 
 #[tokio::test]
 async fn commit_failures_block_execution_and_all_recovered_runs_are_safe() {
-    for sequence in 2..=11 {
+    for sequence in 2..=12 {
         let root = tempfile::tempdir().unwrap();
-        let settings = WorkspaceOptions::new(root.path());
+        let settings = unrestricted_workspace(root.path());
         let path = root.path().join("fault.jsonl");
         let (client, model, adapter) = setup();
         let runtime = crate::Runtime::new();
@@ -897,7 +907,7 @@ async fn commit_failures_block_execution_and_all_recovered_runs_are_safe() {
         assert_eq!(snapshot.record_seq, sequence - 1);
         assert_eq!(
             root.path().join("side-effect").exists(),
-            sequence >= 7,
+            sequence >= 8,
             "record {sequence}: tools must follow ToolStarted"
         );
         assert!(snapshot.last_run.is_none());
@@ -945,7 +955,7 @@ async fn commit_failures_block_execution_and_all_recovered_runs_are_safe() {
 async fn resume_branch_and_compaction_preserve_source_history() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("conversation.jsonl");
-    let settings = WorkspaceOptions::new(root.path());
+    let settings = unrestricted_workspace(root.path());
     let (client, model, _) = setup();
     let runtime = crate::Runtime::new();
     let session = runtime
@@ -1011,7 +1021,7 @@ async fn crash_child() {
     let (client, model, _) = setup();
     let mut session = Session::build(
         SessionOptions {
-            workspace: WorkspaceOptions::new(path.parent().unwrap()),
+            workspace: unrestricted_workspace(path.parent().unwrap()),
             ..SessionOptions::new(client, model)
         },
         Source::Create(path.clone()),
@@ -1033,7 +1043,7 @@ async fn crash_child() {
 
 #[tokio::test]
 async fn process_exit_at_every_execution_barrier_recovers_without_side_effect_replay() {
-    for sequence in 2..=11 {
+    for sequence in 2..=12 {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("crash.jsonl");
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1057,7 +1067,7 @@ async fn process_exit_at_every_execution_barrier_recovers_without_side_effect_re
         let session = runtime
             .open_session(
                 SessionOptions {
-                    workspace: WorkspaceOptions::new(root.path()),
+                    workspace: unrestricted_workspace(root.path()),
                     ..SessionOptions::new(client, model)
                 },
                 &path,
@@ -1067,13 +1077,13 @@ async fn process_exit_at_every_execution_barrier_recovers_without_side_effect_re
         assert_eq!(adapter.calls(), 0);
         assert_eq!(
             session.snapshot().last_run.unwrap().outcome,
-            if sequence == 11 {
+            if sequence == 12 {
                 RunOutcome::Completed
             } else {
                 RunOutcome::Interrupted
             }
         );
-        assert_eq!(root.path().join("side-effect").exists(), sequence >= 7);
+        assert_eq!(root.path().join("side-effect").exists(), sequence >= 8);
         assert!(
             projection::pending_calls(&session.projection().await.unwrap().messages)
                 .unwrap()
@@ -1179,7 +1189,7 @@ async fn storage_failure_replies_to_core_and_close_reaps_the_started_tool() {
     let (client, model, _) = setup_with_scripts(vec![events]);
     let runtime = crate::Runtime::new();
     let options = SessionOptions {
-        workspace: WorkspaceOptions::new(root.path()),
+        workspace: unrestricted_workspace(root.path()),
         ..SessionOptions::new(client, model)
     };
     let handle = runtime
@@ -1336,7 +1346,7 @@ async fn display_order_preserves_tool_preparation_and_last_delta_before_settleme
         let runtime = crate::Runtime::new();
         let handle = runtime
             .create_session(SessionOptions {
-                workspace: WorkspaceOptions::new(root.path()),
+                workspace: unrestricted_workspace(root.path()),
                 ..SessionOptions::new(client, model)
             })
             .await
@@ -1407,3 +1417,30 @@ async fn display_order_preserves_tool_preparation_and_last_delta_before_settleme
         runtime.shutdown().await.unwrap();
     }
 }
+
+fn unrestricted_workspace(cwd: impl Into<std::path::PathBuf>) -> crate::WorkspaceOptions {
+    let mut options = crate::WorkspaceOptions::new(cwd);
+    options.permissions.mode = crate::ApprovalMode::AutoApprove;
+    options
+}
+
+async fn test_allow(session: &mut Session, run_id: RunId, call: &ToolCall) -> u64 {
+    let entry_id = session.state.declared_call(run_id, call).unwrap();
+    session
+        .commit(Fact::PermissionDecided {
+            run_id,
+            entry_id,
+            call_id: call.id.clone(),
+            request_id: None,
+            outcome: rpi_protocol::ApprovalOutcome::Allowed,
+            reason: "test fixture".into(),
+            origin: rpi_protocol::ToolOrigin::Builtin,
+            rule_id: None,
+            scope: None,
+        })
+        .await
+        .unwrap()
+}
+
+#[path = "approval_tests.rs"]
+mod approval_tests;

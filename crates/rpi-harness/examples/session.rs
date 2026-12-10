@@ -20,7 +20,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = Runtime::new();
     let session = runtime
         .create_session(SessionOptions {
-            workspace: WorkspaceOptions::new(std::env::current_dir()?),
+            workspace: trusted_workspace(std::env::current_dir()?),
             ..SessionOptions::new(client, model)
         })
         .await?;
@@ -45,4 +45,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     runtime.shutdown().await?;
     Ok(())
+}
+
+fn trusted_workspace(cwd: impl Into<std::path::PathBuf>) -> WorkspaceOptions {
+    let mut settings = WorkspaceOptions::new(cwd);
+    // This example has no approval UI and explicitly trusts the project.
+    settings.permissions.mode = rpi_harness::ApprovalMode::AutoApprove;
+    settings
 }

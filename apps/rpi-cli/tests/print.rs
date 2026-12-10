@@ -15,7 +15,7 @@ fn config(root: &std::path::Path, url: &str) {
     std::fs::write(
         root.join("agent.local.json"),
         json!({
-            "api":"openai-chat", "base_url":url,"model":"fixture","api_key":null,"max_tokens":128,
+            "permissions":{"mode":"auto-approve"}, "api":"openai-chat", "base_url":url,"model":"fixture","api_key":null,"max_tokens":128,
         })
         .to_string(),
     )
@@ -1250,4 +1250,147 @@ fn explicit_configuration_and_session_paths_are_relative_to_the_launch_directory
     );
     assert!(!workspace.join("logs").exists());
     assert!(!workspace.join(".rpi").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn terminal_approval_controls_actual_execution_in_repl_and_tui() {
+    for frontend in ["repl", "tui"] {
+        for decision in ["once", "session", "deny", "feedback"] {
+            let root = tempfile::tempdir().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            config(
+                root.path(),
+                &format!("http://{}/v1", listener.local_addr().unwrap()),
+            );
+            let server = serve(
+                listener,
+                vec![
+                    json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"approval-call","type":"function","function":{"name":"write","arguments":json!({"path":"approved-file","content":"approved"}).to_string()}}]},"finish_reason":"tool_calls"}]}),
+                    json!({"choices":[{"index":0,"delta":{"content":"Approval test complete."},"finish_reason":"stop"}]}),
+                ],
+            );
+            let script = r#"
+import errno, fcntl, glob, json, os, pty, select, struct, subprocess, sys, termios, time
+binary, root, frontend, decision = sys.argv[1:]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 100, 0, 0))
+before = termios.tcgetattr(slave)
+args = [binary, '--cwd', root, '--approval', 'ask']
+if frontend == 'tui': args.append('--tui')
+child = subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave)
+output = bytearray()
+def read_for(seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if select.select([master], [], [], min(0.02, max(0, end-time.monotonic())))[0]:
+            try: output.extend(os.read(master, 65536))
+            except OSError as e:
+                if e.errno != errno.EIO: raise
+                break
+def until(predicate):
+    end = time.monotonic() + 10
+    while not predicate() and time.monotonic() < end: read_for(0.03)
+    assert predicate(), repr(output[-2500:])
+def records():
+    return [json.loads(line) for path in glob.glob(os.path.join(root, '.rpi/sessions/*.jsonl')) for line in open(path)]
+try:
+    until(lambda: b'Welcome to rpi' in output if frontend == 'tui' else b'rpi>' in output)
+    os.write(master, b'write file\r')
+    until(lambda: any(r['type'] == 'approval_requested' for r in records()))
+    until(lambda: b'Permission required' in output)
+    assert not os.path.exists(os.path.join(root, 'approved-file'))
+    request = next(r['request'] for r in records() if r['type'] == 'approval_requested')
+    if frontend == 'tui':
+        if decision == 'once': os.write(master, b'\r')
+        elif decision == 'session': os.write(master, b'2')
+        elif decision == 'deny': os.write(master, b'\x1b[B\x1b[B\r')
+        else:
+            os.write(master, b'e')
+            until(lambda: b'feedback & deny' in output)
+            os.write(master, b'Please use a different path\r')
+    else:
+        if decision == 'feedback':
+            os.write(master, ('/approve ' + request['request_id'] + ' deny Please use a different path\r').encode())
+        else: os.write(master, {'once': b'1\r', 'session': b'2\r', 'deny': b'3\r'}[decision])
+    until(lambda: any(r['type'] == 'run_settled' for r in records()))
+    assert os.path.exists(os.path.join(root, 'approved-file')) == (decision in ['once', 'session'])
+    if decision == 'feedback':
+        assert any(r.get('reason') == 'Please use a different path' for r in records()), records()
+    os.write(master, b'\x04' if frontend == 'tui' else b'/exit\r')
+    until(lambda: child.poll() is not None)
+    assert child.wait() == 0
+    assert termios.tcgetattr(slave) == before
+finally:
+    if child.poll() is None: child.kill(); child.wait()
+    os.close(master); os.close(slave)
+"#;
+            let output = Command::new("python3")
+                .args([
+                    "-c",
+                    script,
+                    env!("CARGO_BIN_EXE_rpi"),
+                    root.path().to_str().unwrap(),
+                    frontend,
+                    decision,
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{frontend}/{decision}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(server.join().unwrap().len(), 2);
+        }
+    }
+}
+
+#[test]
+fn json_print_with_no_approval_channel_rejects_default_asks() {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    config(
+        root.path(),
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+    );
+    let server = serve(
+        listener,
+        vec![
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"no-channel","type":"function","function":{"name":"write","arguments":json!({"path":"forbidden","content":"bad"}).to_string()}}]},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[{"index":0,"delta":{"content":"Write was denied."},"finish_reason":"stop"}]}),
+        ],
+    );
+    let output = binary()
+        .args([
+            "--cwd",
+            root.path().to_str().unwrap(),
+            "--approval",
+            "ask",
+            "--json",
+            "-p",
+            "write file",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!root.path().join("forbidden").exists());
+    let events: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(events.iter().any(
+        |event| event["event"]["event"]["type"] == "permission_decided"
+            && event["event"]["event"]["outcome"] == "denied"
+    ));
+    assert!(
+        server.join().unwrap()[1]["messages"]
+            .to_string()
+            .contains("approval required")
+    );
 }

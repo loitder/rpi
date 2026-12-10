@@ -9,3 +9,5 @@
 - `DisplayEvent`：有界、尽力投递的运行、文本与工具展示事件。开始通知和最终结算结果有明确区别。
 
 类型不包含模型凭证、Core AgentState、存储条目或网络请求封装。Runtime 的 `SessionView / RuntimeEvent` 由 `rpi-harness` 导出；`record_seq` 是已提交事实位置，`event_seq` 是临时展示游标。远程协议尚未实现。
+
+工具审批协议包含 `ApprovalRequest / ApprovalResponse / ApprovalDecision / ApprovalScope / ToolOrigin`，与 UI 和 transport 无关。请求由 Harness 生成，以独立 `ApprovalId` 关联 session/run/entry/call；客户端不能修改参数或授权范围。`DisplayEvent` 提供审批请求及决策通知，可靠 pending 状态由 Harness Session 快照提供。详见[审批设计](../../docs/tool-approval-design.md)。

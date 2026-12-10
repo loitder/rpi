@@ -1,5 +1,6 @@
 //! Local coding sessions with persistent history, interactive control and JSON output.
 mod app;
+mod approval;
 mod args;
 mod command;
 mod error;

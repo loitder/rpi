@@ -35,6 +35,9 @@ pub(crate) struct Args {
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Overrides {
+    /// Tool approvals: ask, never, or explicit default auto-approval
+    #[arg(long, value_enum)]
+    pub approval: Option<Approval>,
     /// Workspace directory (default: current directory)
     #[arg(long)]
     pub cwd: Option<PathBuf>,
@@ -163,6 +166,22 @@ fn tools(text: &str) -> Result<Tools, String> {
         tools.push(tool);
     }
     Ok(Tools(tools))
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum Approval {
+    Ask,
+    Never,
+    AutoApprove,
+}
+impl From<Approval> for rpi_harness::ApprovalMode {
+    fn from(value: Approval) -> Self {
+        match value {
+            Approval::Ask => Self::Ask,
+            Approval::Never => Self::Never,
+            Approval::AutoApprove => Self::AutoApprove,
+        }
+    }
 }
 
 #[cfg(test)]

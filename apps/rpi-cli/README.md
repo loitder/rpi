@@ -130,3 +130,13 @@ cargo test -p rpi-cli cached_history -- --nocapture
 ```
 
 单元测试覆盖参数边界、非 Unicode 路径、原文尾部、Unicode 输入和撤销、会话隔离、事件重同步、滚动和布局。集成测试复用本地模型/MCP fixture，并以 PTY 检查 raw mode 恢复、取消收尾、多行粘贴、resize、空闲输出和后台会话关闭。布局文字通过 TestBackend 校验，PTY 不依赖 Ratatui 差量输出中空格的字节排列。
+
+## 工具审批
+
+默认 `--approval ask`：终端 REPL/TUI 可审批，print/JSON/管道拒绝需要审批的调用。`--approval never` 不询问并拒绝未授权动作；可信自动化显式使用 `--approval auto-approve`，它不会覆盖配置中的 deny/强制 ask。
+
+TUI 在聊天底部展示审批卡片，保留聊天上下文与未发送的草稿。先展示命令、文件内容或编辑替换片段，再展示编号选项：默认选中单次允许，`↑/↓` 选择、Enter 确认，也可直接按编号。会话选项明确标注同一工具的精确路径、完整命令或完整参数；强制逐次确认时不提供会话选项。`e` 输入拒绝反馈，Enter 发送，Esc 返回选择；在选项界面按 Esc 或 Ctrl+C 停止整个运行。`PgUp/PgDn` 或滚轮滚动内容，`Ctrl+O` 查看含策略原因、来源及原始参数的详情，Tab 切换会话。小到无法展示动作和选项的窗口只允许取消，放大后继续审批。
+
+普通 REPL 展示相同的动作预览与编号选项，直接输入编号即可回复已显示的当前请求。也可通过 `/approvals` 查看请求，使用 `/approve ID once|session|deny|cancel [reason]` 回复并附上拒绝反馈。会话批准不跨进程保留。其他普通输入继续作为 steering；终端 EOF 取消活动运行，管道 EOF 仍等待任务完成。
+
+配置文件可添加 `permissions` 规则，CLI 参数覆盖模式；详见[权限审批设计](../../docs/tool-approval-design.md)。Session 日志仅使用 schema v2。

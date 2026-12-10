@@ -15,6 +15,7 @@ pub(crate) struct Sessions {
 }
 
 pub(crate) struct SessionSource {
+    pub approval: rpi_harness::ApprovalOptions,
     pub client: Client,
     pub model: Model,
     pub settings: WorkspaceOptions,
@@ -31,6 +32,7 @@ impl SessionSource {
             }
         }
         let options = SessionOptions {
+            approval: self.approval.clone(),
             workspace: self.settings.clone(),
             ..SessionOptions::new(self.client.clone(), self.model.clone())
         };
