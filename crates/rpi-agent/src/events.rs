@@ -1,6 +1,6 @@
 use crate::{
-    AgentError, AgentMessage, AgentState, AgentToolResult, BoxFuture, RunResult, SubscriberError,
-    TurnOutcome,
+    AgentError, AgentMessage, AgentState, AgentToolResult, BoxFuture, RunResult, StepOutcome,
+    SubscriberError,
 };
 use rpi_ai::{StreamError, StreamEvent, ToolCall};
 
@@ -18,13 +18,21 @@ pub enum MessageStart {
 #[non_exhaustive]
 pub enum AgentEvent {
     /// A run has entered the running state.
-    AgentStart,
+    RunStart,
     /// A run has exited; an execution commit failure may leave history unpaired.
-    AgentEnd(Result<RunResult, AgentError>),
-    /// A new turn is about to append its inputs and prepare a request.
-    TurnStart,
-    /// A turn has settled, after its finish-turn hook.
-    TurnEnd(TurnOutcome),
+    RunEnd(Result<RunResult, AgentError>),
+    /// A step is about to append its inputs and prepare a request.
+    StepStart {
+        /// One-based step index within the current run.
+        step_index: usize,
+    },
+    /// A step has settled, after its finish-step hook.
+    StepEnd {
+        /// One-based step index within the current run.
+        step_index: usize,
+        /// Final outcome for this step attempt.
+        outcome: StepOutcome,
+    },
     /// A new input, generation or tool-result lifecycle begins.
     MessageStart(MessageStart),
     /// An accepted SDK stream event; core does not duplicate its accumulator.
@@ -33,10 +41,12 @@ pub enum AgentEvent {
     MessageEnd(AgentMessage),
     /// Generation failed or was cancelled; a draft may be present on the error.
     MessageFailed(AgentError),
-    /// A failed model draft was discarded and another generation will be attempted.
-    ModelRetry {
-        /// One-based retry number within the current model turn.
-        retry: usize,
+    /// A failed model draft was discarded and another generation will be attempted for this step.
+    StepRetry {
+        /// One-based step index within the current run.
+        step_index: usize,
+        /// One-based retry attempt number within the current step.
+        attempt: usize,
         /// Original stream failure, including its uncommitted draft.
         error: StreamError,
     },

@@ -1,0 +1,537 @@
+//! HTTP control-plane request, response, filter, and configuration DTOs.
+
+use crate::{Input, InputDelivery, Item, ItemId, Sequence, Session, SessionId};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Response body for `GET /healthz`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct HealthResponse {
+    /// Process health status (for example `"ok"`).
+    pub status: String,
+}
+
+/// Response body for `GET /readyz`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ReadyResponse {
+    /// Whether the server is ready to accept new requests.
+    pub ready: bool,
+    /// Human-readable readiness status (for example `"ready"` or `"shutting_down"`).
+    pub status: String,
+}
+
+/// Response body for `GET /v1/info`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ServerInfo {
+    /// Service name (for example `"rpi-server"`).
+    pub name: String,
+    /// Running server crate version.
+    pub version: String,
+    /// Wire protocol version identifier (for example `"v1"`).
+    pub protocol_version: String,
+    /// Advertised capability/feature flags.
+    #[serde(default)]
+    pub features: Vec<String>,
+    /// Number of sessions currently loaded in memory.
+    pub loaded_sessions: usize,
+}
+
+/// Sanitized server default configuration returned by `GET /v1/config` (never contains secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PublicConfig {
+    /// Default working directory used when `CreateSessionRequest::cwd` is omitted.
+    pub default_cwd: String,
+    /// Allowed workspace root directories; empty means unrestricted.
+    #[serde(default)]
+    pub allowed_roots: Vec<String>,
+    /// Default model profile identifier, if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model_id: Option<String>,
+    /// Server-enforced permission ceiling merged with client session policies.
+    pub permissions_ceiling: PermissionsConfigDto,
+    /// Whether clients are allowed to select `auto_approve` permission mode.
+    pub allow_auto_approve: bool,
+    /// Built-in tool names available by default.
+    #[serde(default)]
+    pub builtin_tools: Vec<String>,
+    /// Default per-run `maxSteps` budget.
+    pub default_max_steps: usize,
+    /// Default approval deadline in milliseconds, if configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_approval_timeout_ms: Option<u64>,
+    /// Idle session auto-unload timeout in seconds, if enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_unload_seconds: Option<u64>,
+}
+
+/// Declarative capability flags exposed for a configured model profile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCapabilitiesDto {
+    /// Whether the model accepts image inputs.
+    pub image_input: bool,
+    /// Whether the model supports reasoning controls and thinking output.
+    pub reasoning: bool,
+    /// Whether the model supports tool calling.
+    pub tool_calling: bool,
+}
+
+/// Sanitized model profile descriptor returned by `GET /v1/models` (never contains API keys).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ModelInfo {
+    /// Model profile identifier accepted by session creation APIs.
+    pub id: String,
+    /// Configured provider name.
+    pub provider: String,
+    /// Wire API adapter name (for example `"openai-chat"` or `"anthropic-messages"`).
+    pub api: String,
+    /// Whether this profile is the server's default model.
+    #[serde(default)]
+    pub is_default: bool,
+    /// Informational context window size in tokens, if declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    /// Maximum output tokens per inference step, if declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    /// Declared model capabilities.
+    pub capabilities: ModelCapabilitiesDto,
+}
+
+/// Scope filter for `GET /v1/sessions`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SessionScopeFilter {
+    /// Include both loaded and persisted-only sessions.
+    #[default]
+    All,
+    /// Include only sessions currently loaded in memory.
+    Loaded,
+    /// Include only persisted sessions discovered on disk.
+    Persisted,
+}
+
+/// Archive visibility filter for `GET /v1/sessions`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ArchivedFilter {
+    /// Exclude archived sessions (default).
+    #[default]
+    False,
+    /// Return only archived sessions.
+    True,
+    /// Include both archived and non-archived sessions.
+    All,
+}
+
+/// Storage persistence mode requested when creating a new session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PersistenceMode {
+    /// Keep the session exclusively in memory without writing a JSONL log.
+    Memory,
+    /// Persist the session durably as a JSONL log file.
+    #[default]
+    Jsonl,
+}
+
+/// Model reasoning effort level exposed across session and run options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    /// Low reasoning effort.
+    Low,
+    /// Medium reasoning effort.
+    Medium,
+    /// High reasoning effort.
+    High,
+}
+
+/// Partial model generation option override for sessions and runs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOptionsPatch {
+    /// Optional sampling temperature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    /// Optional maximum output tokens per step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    /// Optional explicit reasoning effort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningEffort>,
+}
+
+/// Default approval mode configured for a session's permission policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionModeDto {
+    /// Ask an approval client for unresolved calls (default).
+    #[default]
+    Ask,
+    /// Reject unresolved calls without prompting.
+    Never,
+    /// Allow default unresolved calls while still honoring explicit `deny` and mandatory `ask` rules.
+    AutoApprove,
+}
+
+/// Effect of an explicit permission rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionEffectDto {
+    /// Explicitly authorize matching tool calls.
+    Allow,
+    /// Require per-call confirmation (disallowing reusable session grants).
+    Ask,
+    /// Explicitly reject matching tool calls.
+    Deny,
+}
+
+/// Exact tool selector used inside a [`PermissionRuleDto`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ToolSelectorDto {
+    /// Match any registered tool.
+    Any,
+    /// Match one built-in tool by exact name.
+    #[serde(rename_all = "camelCase")]
+    Builtin {
+        /// Exact built-in tool name.
+        name: String,
+    },
+    /// Match one compiled extension tool.
+    #[serde(rename_all = "camelCase")]
+    Extension {
+        /// Exact extension name.
+        extension: String,
+        /// Exact tool name.
+        name: String,
+    },
+    /// Match one remote MCP tool.
+    #[serde(rename_all = "camelCase")]
+    Mcp {
+        /// Configured MCP server name.
+        server: String,
+        /// Original remote tool name.
+        tool: String,
+    },
+    /// Match one dynamically registered tool.
+    #[serde(rename_all = "camelCase")]
+    Dynamic {
+        /// Exact dynamic tool name.
+        name: String,
+    },
+}
+
+/// Optional resource scope condition attached to a [`PermissionRuleDto`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ResourceMatcherDto {
+    /// Match resolved paths inside the session working directory.
+    Workspace,
+    /// Match resolved paths outside the session working directory.
+    External,
+    /// Match one exact filesystem path.
+    #[serde(rename_all = "camelCase")]
+    Path {
+        /// Target path string.
+        path: String,
+    },
+    /// Match one exact shell command string.
+    #[serde(rename_all = "camelCase")]
+    Command {
+        /// Exact shell command source.
+        command: String,
+    },
+}
+
+/// One explicit permission rule evaluated as part of [`PermissionsConfigDto`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionRuleDto {
+    /// Unique non-empty rule identifier.
+    pub id: String,
+    /// Tool selector matched against trusted tool provenance.
+    pub tool: ToolSelectorDto,
+    /// Optional resource scope matcher.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<ResourceMatcherDto>,
+    /// Policy decision applied when matched.
+    pub effect: PermissionEffectDto,
+}
+
+/// Session-level or server-ceiling permission policy DTO.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionsConfigDto {
+    /// Default mode for unresolved tool calls.
+    #[serde(default)]
+    pub mode: PermissionModeDto,
+    /// Explicit rules (deny outranks ask, which outranks allow).
+    #[serde(default)]
+    pub rules: Vec<PermissionRuleDto>,
+}
+
+/// Request body for `POST /v1/sessions`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSessionRequest {
+    /// Optional human-readable session title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Optional working directory (must fall within server `allowedRoots` when configured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Optional model profile identifier (defaults to server default model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    /// Optional storage persistence mode (`jsonl` or `memory`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistence: Option<PersistenceMode>,
+    /// Optional initial model generation options.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<ModelOptionsPatch>,
+    /// Optional permission policy (intersected with server ceiling).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<PermissionsConfigDto>,
+    /// Optional approval timeout in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_timeout_ms: Option<u64>,
+    /// Optional ordered list of enabled built-in tool names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_tools: Option<Vec<String>>,
+    /// Optional default `maxSteps` limit for runs in this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<usize>,
+    /// Optional conservative context byte budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_budget: Option<usize>,
+    /// Optional toggle for automatic context compaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact: Option<bool>,
+    /// Optional arbitrary key-value metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BTreeMap<String, String>>,
+}
+
+/// Request body for `PATCH /v1/sessions/{sessionId}`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSessionRequest {
+    /// Updated session title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Replacement metadata key-value entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BTreeMap<String, String>>,
+    /// Archive or unarchive the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+    /// Updated model generation options (permitted only while the session is idle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<ModelOptionsPatch>,
+}
+
+/// Request body for `POST /v1/sessions/{sessionId}/open`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct OpenSessionRequest {
+    /// Optional model option overrides for the loaded owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<ModelOptionsPatch>,
+    /// Optional approval timeout override in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_timeout_ms: Option<u64>,
+}
+
+/// Diagnostics describing crash recovery actions performed while opening a persisted session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RecoverySummary {
+    /// Trailing partial bytes truncated from an incomplete last JSONL line.
+    pub truncated_tail_bytes: u64,
+    /// Number of previously in-flight runs settled as `incomplete` (`interrupted`).
+    pub interrupted_runs: usize,
+    /// Number of previously pending approvals marked `expired`.
+    pub expired_approvals: usize,
+}
+
+/// Response body for `POST /v1/sessions/{sessionId}/open`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct OpenSessionResponse {
+    /// Loaded session snapshot.
+    pub session: Session,
+    /// Recovery diagnostics, present when crash recovery repaired the log or settled interrupted work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered: Option<RecoverySummary>,
+}
+
+/// Request body for `POST /v1/sessions/{sessionId}/close`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CloseSessionRequest {
+    /// Whether to force cancellation and closure if a run is currently active (defaults to `false`).
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Response body for `POST /v1/sessions/{sessionId}/close`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CloseSessionResponse {
+    /// Closed session identity (`ses_*`).
+    pub id: SessionId,
+    /// Always `true` once the session has been closed and unloaded.
+    pub closed: bool,
+}
+
+/// Request body for `POST /v1/sessions/{sessionId}/fork`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ForkSessionRequest {
+    /// Optional inclusive item boundary to fork from (defaults to the active branch head).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_item_id: Option<ItemId>,
+    /// Optional title for the forked child session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Optional metadata for the forked child session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BTreeMap<String, String>>,
+}
+
+/// Request body for `POST /v1/sessions/{sessionId}/compact`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CompactSessionRequest {
+    /// Optional caller-supplied summary text (generated by the model when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Optional first verbatim item retained after the compaction boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_from_item_id: Option<ItemId>,
+}
+
+/// Response body for `POST /v1/sessions/{sessionId}/compact`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CompactSessionResponse {
+    /// Newly committed [`Item::Compaction`] item.
+    pub compaction_item: Item,
+    /// Durable commit sequence after appending the compaction record.
+    pub record_seq: Sequence,
+}
+
+/// Request body for `POST /v1/sessions/{sessionId}/checkout`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutRequest {
+    /// Target branch head item, or `None` (`null`) to check out an empty context.
+    #[serde(default)]
+    pub item_id: Option<ItemId>,
+}
+
+/// Response body for `POST /v1/sessions/{sessionId}/checkout`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutResponse {
+    /// Resulting active branch head item, or `None` (`null`) for an empty context.
+    pub head_item_id: Option<ItemId>,
+    /// Durable commit sequence after moving the branch pointer.
+    pub record_seq: Sequence,
+}
+
+/// Request body for `POST /v1/sessions/{sessionId}/runs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct StartRunRequest {
+    /// User prompt as either a bare string or an array of [`ContentPart`](crate::ContentPart).
+    pub input: Input,
+    /// Optional per-run override for `maxSteps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<usize>,
+    /// Optional per-run model generation option overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<ModelOptionsPatch>,
+}
+
+/// Request body for `POST /v1/sessions/{sessionId}/runs/{runId}/inputs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct EnqueueInputRequest {
+    /// Delivery channel (`steer` or `follow_up`).
+    pub delivery: InputDelivery,
+    /// User input payload as either a bare string or an array of [`ContentPart`](crate::ContentPart).
+    pub input: Input,
+}
+
+/// Response body for `POST /v1/sessions/{sessionId}/runs/{runId}/inputs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct EnqueueInputResponse {
+    /// Always `true` once accepted into the active run's queue.
+    pub accepted: bool,
+    /// Durable commit sequence after recording the queued input.
+    pub record_seq: Sequence,
+}
+
+/// Response body for `DELETE /v1/sessions/{sessionId}/runs/{runId}/inputs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ClearInputsResponse {
+    /// Always `true` once unconsumed queued inputs have been cleared.
+    pub cleared: bool,
+}
+
+/// Status filter for `GET /v1/approvals`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatusFilter {
+    /// Return only currently pending approvals (default).
+    #[default]
+    Pending,
+    /// Return both pending and resolved approvals.
+    All,
+}

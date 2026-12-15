@@ -5,12 +5,12 @@ mod handle;
 pub(crate) mod identity;
 mod input;
 pub(crate) mod owner;
-mod persistence;
-mod record;
-mod state;
+pub(crate) mod persistence;
+pub(crate) mod record;
+pub(crate) mod state;
 mod view;
 
 pub use handle::SessionHandle;
 pub(crate) use input::{plain_message, plain_messages};
 pub(crate) use owner::Session;
-pub use view::{RuntimeEvent, SessionStatus, SessionView, ToolExecutionView};
+pub use view::{SessionStatus, SessionView};

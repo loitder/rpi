@@ -1,11 +1,12 @@
-use rpi_ai::{Client, Model};
+use rpi_ai::{Client, Model, RequestOptions};
 use rpi_harness::{
-    ResourceCatalog, Runtime, SessionHandle, SessionOptions, SessionPersistence, WorkspaceOptions,
+    ResourceCatalog, Runtime, SessionHandle, SessionOptions, SessionPersistence, SessionStore,
+    WorkspaceOptions,
 };
 use rpi_protocol::SessionId;
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -18,9 +19,20 @@ pub(crate) struct SessionSource {
     pub approval: rpi_harness::ApprovalOptions,
     pub client: Client,
     pub model: Model,
+    pub request_options: RequestOptions,
     pub settings: WorkspaceOptions,
-    pub directory: PathBuf,
+    pub store: SessionStore,
     pub resources: ResourceCatalog,
+}
+
+fn fresh_cli_session_id() -> anyhow::Result<SessionId> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    Ok(SessionId::from_suffix(format!(
+        "{nanos:x}_{:x}_{seq:x}",
+        std::process::id()
+    ))?)
 }
 
 impl SessionSource {
@@ -34,21 +46,19 @@ impl SessionSource {
         let options = SessionOptions {
             approval: self.approval.clone(),
             workspace: self.settings.clone(),
+            request_options: self.request_options.clone(),
             ..SessionOptions::new(self.client.clone(), self.model.clone())
         };
         let handle = if let Some(id) = id {
             let id: SessionId = id.parse()?;
-            runtime
-                .open_session(options, self.directory.join(format!("{id}.jsonl")))
-                .await?
+            let path = self.store.session_path(&id);
+            runtime.open_session(options, path).await?
         } else {
-            let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-            let name = format!("session-{nanos}-{}", std::process::id());
+            let new_id = fresh_cli_session_id()?;
+            let path = self.store.session_path(&new_id);
             runtime
                 .create_session(SessionOptions {
-                    persistence: SessionPersistence::Jsonl(
-                        self.directory.join(format!("{name}.jsonl")),
-                    ),
+                    persistence: SessionPersistence::Jsonl(path),
                     ..options
                 })
                 .await?

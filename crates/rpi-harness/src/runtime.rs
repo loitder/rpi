@@ -1,10 +1,10 @@
-//! Session registration, task ownership and coordinated shutdown.
+//! Session registration, task ownership, and coordinated shutdown.
 use crate::{
     RuntimeError, SessionError, SessionHandle, SessionOptions, SessionPersistence, SessionStatus,
     session::{Session, owner::Source},
 };
 use rpi_agent::CancellationToken;
-use rpi_protocol::SessionId;
+use rpi_protocol::{SessionCloseReason, SessionId};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 use tokio::{sync::Mutex, task::JoinHandle};
 
@@ -13,12 +13,14 @@ struct Registry {
     sessions: BTreeMap<SessionId, SessionHandle>,
     tasks: Vec<Arc<SessionTask>>,
 }
-/// Execution host owning every session task until shutdown has joined it.
+
+/// Execution host owning every live session task until close or shutdown has joined it.
 #[derive(Default)]
 pub struct Runtime {
     registry: Mutex<Registry>,
     shutdown: CancellationToken,
 }
+
 impl std::fmt::Debug for Runtime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Runtime")
@@ -26,23 +28,27 @@ impl std::fmt::Debug for Runtime {
             .finish_non_exhaustive()
     }
 }
+
 #[derive(Default)]
 struct TaskState {
     task: Option<JoinHandle<Result<(), SessionError>>>,
     outcome: Option<Result<(), Arc<SessionError>>>,
 }
+
 /// Shared completion waits for the actual task, including concurrent closers.
 #[derive(Default)]
 pub(crate) struct SessionTask {
     state: Mutex<TaskState>,
 }
+
 impl std::fmt::Debug for SessionTask {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionTask").finish_non_exhaustive()
     }
 }
+
 impl SessionTask {
-    pub async fn join(&self) -> Result<(), RuntimeError> {
+    pub async fn join(&self) -> Result<(), SessionError> {
         // Keep the lock across join: another closer must observe the cached
         // outcome, never an absent handle while the first closer is awaiting it.
         let mut state = self.state.lock().await;
@@ -57,7 +63,7 @@ impl SessionTask {
                 state.task.take();
                 state.outcome = Some(outcome.map_err(Arc::new));
             } else {
-                return Err(RuntimeError::Closed);
+                return Err(SessionError::Closed);
             }
         }
         state
@@ -65,18 +71,21 @@ impl SessionTask {
             .as_ref()
             .expect("joined session task has an outcome")
             .clone()
-            .map_err(RuntimeError::RunFailed)
+            .map_err(SessionError::RunFailed)
     }
 }
+
 impl Runtime {
     /// Creates an empty host; session creation requires a Tokio runtime.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
+
     /// Creates a new conversation and transfers it to its unique owner task.
     ///
     /// # Errors
-    /// Rejects invalid setup, existing log paths, duplicate identities or shutdown.
+    /// Rejects invalid setup, existing log paths, duplicate identities, or shutdown.
     pub async fn create_session(
         &self,
         mut options: SessionOptions,
@@ -89,12 +98,13 @@ impl Runtime {
         let session = Session::build(options, source).await?;
         self.register(session).await
     }
+
     /// Recovers an existing log before registering its unique owner task.
     ///
     /// Uses `path` regardless of the creation destination in `options.persistence`.
     ///
     /// # Errors
-    /// Rejects locked/corrupt logs, unsafe recovery, invalid setup or shutdown.
+    /// Rejects locked/corrupt logs, unsafe recovery, invalid setup, or shutdown.
     pub async fn open_session(
         &self,
         options: SessionOptions,
@@ -104,6 +114,42 @@ impl Runtime {
         let session = Session::build(options, Source::Open(path.as_ref().to_owned())).await?;
         self.register(session).await
     }
+
+    /// Closes and unloads a registered session, releasing its exclusive log write lock.
+    ///
+    /// When `force == false` and a run is active, returns `Err(RuntimeError::Session(SessionError::Busy { .. }))`
+    /// without closing or unloading the session.
+    ///
+    /// # Errors
+    /// Rejects unknown sessions, busy sessions when `force == false`, or task join failures.
+    pub async fn close_session(&self, id: &SessionId, force: bool) -> Result<(), RuntimeError> {
+        self.close_session_with_reason(id, force, SessionCloseReason::ClientClosed)
+            .await
+    }
+
+    /// Closes and unloads a registered session with an explicit [`SessionCloseReason`].
+    ///
+    /// # Errors
+    /// Rejects unknown sessions, busy sessions when `force == false`, or task join failures.
+    pub async fn close_session_with_reason(
+        &self,
+        id: &SessionId,
+        force: bool,
+        reason: SessionCloseReason,
+    ) -> Result<(), RuntimeError> {
+        let handle = self.session(id).await?;
+        handle.close_with_reason(force, reason).await?;
+        let mut registry = self.registry.lock().await;
+        if registry
+            .sessions
+            .get(id)
+            .is_some_and(|existing| existing.snapshot().session.status == SessionStatus::Closed)
+        {
+            registry.sessions.remove(id);
+        }
+        Ok(())
+    }
+
     fn ensure_open(&self) -> Result<(), RuntimeError> {
         if self.shutdown.is_cancelled() {
             Err(RuntimeError::ShuttingDown)
@@ -111,6 +157,7 @@ impl Runtime {
             Ok(())
         }
     }
+
     #[cfg(test)]
     pub(crate) async fn register_test(
         &self,
@@ -118,6 +165,7 @@ impl Runtime {
     ) -> Result<SessionHandle, RuntimeError> {
         self.register(session).await
     }
+
     async fn register(&self, session: Session) -> Result<SessionHandle, RuntimeError> {
         let mut registry = self.registry.lock().await;
         // Setup and recovery happen before this lock. If shutdown won the race,
@@ -127,7 +175,7 @@ impl Runtime {
         if registry
             .sessions
             .get(&id)
-            .is_some_and(|handle| handle.snapshot().status != SessionStatus::Closed)
+            .is_some_and(|handle| handle.snapshot().session.status != SessionStatus::Closed)
         {
             return Err(RuntimeError::DuplicateSession(id));
         }
@@ -138,9 +186,11 @@ impl Runtime {
         registry.sessions.insert(id, handle.clone());
         Ok(handle)
     }
-    /// Looks up a registered conversation, including its final closed view.
+
+    /// Looks up a registered conversation, including its final closed view if not yet unloaded.
+    ///
     /// # Errors
-    /// Returns unknown-session for an unregistered identity.
+    /// Returns [`RuntimeError::UnknownSession`] for an unregistered identity.
     pub async fn session(&self, id: &SessionId) -> Result<SessionHandle, RuntimeError> {
         self.registry
             .lock()
@@ -150,6 +200,19 @@ impl Runtime {
             .cloned()
             .ok_or_else(|| RuntimeError::UnknownSession(id.clone()))
     }
+
+    /// Lists handles for all currently loaded (non-closed) sessions in stable session ID order.
+    pub async fn loaded_handles(&self) -> Vec<SessionHandle> {
+        self.registry
+            .lock()
+            .await
+            .sessions
+            .values()
+            .filter(|handle| handle.snapshot().session.status != SessionStatus::Closed)
+            .cloned()
+            .collect()
+    }
+
     /// Lists immutable published snapshots in stable session identity order.
     pub async fn list(&self) -> Vec<crate::SessionView> {
         self.registry
@@ -160,6 +223,7 @@ impl Runtime {
             .map(SessionHandle::snapshot)
             .collect()
     }
+
     /// Cancels and joins every task before returning the first shutdown error.
     ///
     /// # Errors
@@ -170,12 +234,13 @@ impl Runtime {
         let mut first = None;
         for task in tasks {
             if let Err(error) = task.join().await {
-                first.get_or_insert(error);
+                first.get_or_insert(RuntimeError::from(error));
             }
         }
         first.map_or(Ok(()), Err)
     }
 }
+
 impl Drop for Runtime {
     fn drop(&mut self) {
         self.shutdown.cancel();

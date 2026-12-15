@@ -95,7 +95,7 @@ impl Agent {
         self.handle.clone()
     }
 
-    /// Builds a request that appends input and drives model/tool turns when awaited.
+    /// Builds a request that appends input and drives model/tool steps when awaited.
     ///
     /// Strings become user messages. A message or message batch preserves its roles.
     /// Repeated calls share history while each awaited request starts a new run.

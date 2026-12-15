@@ -1,5 +1,5 @@
-//! JSONL ownership, locking, synchronization and physical tail repair.
-use super::{identity::fresh_id, record::Record};
+//! JSONL ownership, locking, synchronization, read-only scanning, and physical tail repair.
+use super::{identity::fresh_session_id, record::Record};
 use crate::{SessionError, error};
 use std::{
     fs::{File, OpenOptions},
@@ -12,18 +12,21 @@ pub(crate) enum Storage {
     Memory,
     Jsonl(FileLog),
 }
+
 #[derive(Debug)]
 pub(crate) struct FileLog {
     file: File,
     path: PathBuf,
 }
+
 pub(crate) struct Loaded {
     pub records: Vec<Record>,
     pub tail: Option<Tail>,
 }
+
 pub(crate) struct Tail {
     valid_end: u64,
-    bytes: Vec<u8>,
+    pub bytes: Vec<u8>,
 }
 
 impl Storage {
@@ -41,6 +44,7 @@ impl Storage {
             path: path.into(),
         }))
     }
+
     pub fn open(path: &Path) -> Result<(Self, Loaded), SessionError> {
         let file = OpenOptions::new()
             .read(true)
@@ -56,21 +60,22 @@ impl Storage {
         log.file
             .read_to_end(&mut bytes)
             .map_err(|source| error::io(path, source))?;
-        let valid_end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        let mut records = Vec::new();
-        for (index, line) in bytes[..valid_end.saturating_sub(1)]
-            .split(|b| *b == b'\n')
-            .filter(|_| valid_end > 0)
-            .enumerate()
-        {
-            records.push(Record::decode(line, index as u64 + 1)?);
-        }
-        let tail = (valid_end < bytes.len()).then(|| Tail {
-            valid_end: valid_end as u64,
-            bytes: bytes[valid_end..].to_vec(),
-        });
+        let (records, tail) = parse_bytes(&bytes)?;
         Ok((Self::Jsonl(log), Loaded { records, tail }))
     }
+
+    /// Reads complete JSONL records without acquiring any write lock or modifying the file.
+    ///
+    /// Trailing partial bytes (from a crash or concurrent in-flight write) are safely ignored.
+    pub fn read_readonly(path: &Path) -> Result<Vec<Record>, SessionError> {
+        let mut file = File::open(path).map_err(|source| error::io(path, source))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|source| error::io(path, source))?;
+        let (records, _ignored_tail) = parse_bytes(&bytes)?;
+        Ok(records)
+    }
+
     pub fn append(&mut self, record: &Record) -> Result<(), SessionError> {
         let bytes = record.encode()?;
         if let Self::Jsonl(log) = self {
@@ -81,18 +86,22 @@ impl Storage {
         }
         Ok(())
     }
+
     pub fn sync_parent(&self) -> Result<(), SessionError> {
         if let Self::Jsonl(log) = self {
             sync_directory(parent(&log.path))?;
         }
         Ok(())
     }
-    pub fn repair_tail(&mut self, tail: Option<Tail>) -> Result<(), SessionError> {
+
+    pub fn repair_tail(&mut self, tail: Option<Tail>) -> Result<u64, SessionError> {
+        let mut truncated_bytes = 0;
         if let Self::Jsonl(log) = self {
             if let Some(tail) = tail {
+                truncated_bytes = tail.bytes.len() as u64;
                 let backup = log
                     .path
-                    .with_extension(format!("tail-{}.jsonl", fresh_id()));
+                    .with_extension(format!("tail-{}.jsonl", fresh_session_id()));
                 let mut file = OpenOptions::new()
                     .write(true)
                     .create_new(true)
@@ -111,25 +120,46 @@ impl Storage {
                 .seek(SeekFrom::End(0))
                 .map_err(|source| error::io(&log.path, source))?;
         }
-        Ok(())
+        Ok(truncated_bytes)
     }
 }
+
+fn parse_bytes(bytes: &[u8]) -> Result<(Vec<Record>, Option<Tail>), SessionError> {
+    let valid_end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let mut records = Vec::new();
+    for (index, line) in bytes[..valid_end.saturating_sub(1)]
+        .split(|b| *b == b'\n')
+        .filter(|_| valid_end > 0)
+        .enumerate()
+    {
+        records.push(Record::decode(line, index as u64 + 1)?);
+    }
+    let tail = (valid_end < bytes.len()).then(|| Tail {
+        valid_end: valid_end as u64,
+        bytes: bytes[valid_end..].to_vec(),
+    });
+    Ok((records, tail))
+}
+
 fn parent(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
 }
+
 fn sync_directory(path: &Path) -> Result<(), SessionError> {
     File::open(path)
         .and_then(|file| file.sync_all())
         .map_err(|source| error::io(path, source))
 }
+
 impl Drop for FileLog {
     fn drop(&mut self) {
         // A fork can briefly inherit this open file description before exec.
         let _ = self.file.unlock();
     }
 }
+
 fn create_durable_directories(directory: &Path) -> Result<(), SessionError> {
     let mut missing = Vec::new();
     let mut candidate = directory;

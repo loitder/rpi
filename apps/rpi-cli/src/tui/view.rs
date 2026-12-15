@@ -11,7 +11,7 @@ use ratatui::{
 };
 use rpi_harness::SessionStatus;
 use rpi_protocol::SessionId;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 pub(super) const ACCENT: Color = Color::Indexed(173);
 pub(super) const MUTED: Color = Color::DarkGray;
@@ -47,7 +47,9 @@ pub(super) fn draw(
             let state = sessions
                 .get_mut(current)
                 .expect("current session is registered");
-            state.skills.draw_panel(frame, &state.snapshot.cwd);
+            state
+                .skills
+                .draw_panel(frame, Path::new(&state.snapshot.session.cwd));
         }
         return;
     }
@@ -68,7 +70,7 @@ pub(super) fn draw(
         );
         if height >= 3 { height } else { 0 }
     };
-    let welcome = state.snapshot.messages.is_empty()
+    let welcome = state.snapshot.items.is_empty()
         && !state.transcript.has_temporary_content()
         && !state.skills.panel_open()
         && completion_height == 0
@@ -146,7 +148,9 @@ pub(super) fn draw(
         layout[7],
     );
     if !closing {
-        state.skills.draw_panel(frame, &state.snapshot.cwd);
+        state
+            .skills
+            .draw_panel(frame, Path::new(&state.snapshot.session.cwd));
     }
 }
 
@@ -160,7 +164,7 @@ fn draw_approval(
     let session_height = u16::from(sessions.len() > 1 && content.height >= 22) * 2;
     let state = sessions
         .get_mut(current)
-        .expect("current session registered");
+        .expect("current session is registered");
     let request = &state.snapshot.pending_approvals[0];
     let height = state.approvals.height(
         request,
@@ -180,7 +184,7 @@ fn draw_approval(
     }
     let state = sessions
         .get_mut(current)
-        .expect("current session registered");
+        .expect("current session is registered");
     state.transcript.viewport(rows[2]);
     state.transcript.prepare(&state.snapshot, rows[2].width);
     frame.render_widget(
@@ -210,7 +214,7 @@ fn draw_header(frame: &mut Frame, area: Rect, model: &str, state: &UiSession) {
     frame.render_widget(
         Paragraph::new(sanitize(&format!(
             "{model} · {}",
-            state.snapshot.cwd.display()
+            state.snapshot.session.cwd
         )))
         .style(Style::default().fg(MUTED))
         .right_aligned(),
@@ -237,7 +241,7 @@ fn draw_welcome(frame: &mut Frame, area: Rect, model: &str, state: &UiSession) {
             Line::styled("╰──────╯", Style::default().fg(ACCENT)),
             Line::from(sanitize(model)),
             Line::styled(
-                sanitize(&state.snapshot.cwd.display().to_string()),
+                sanitize(&state.snapshot.session.cwd),
                 Style::default().fg(MUTED),
             ),
         ])
@@ -282,15 +286,16 @@ fn draw_sessions(
     let start = (selected + 1).saturating_sub(capacity);
     let mut spans = vec![Span::styled("Sessions ", Style::default().fg(MUTED))];
     for (index, (id, state)) in sessions.iter().enumerate().skip(start).take(capacity) {
-        let suffix: String =
-            id.0.chars()
-                .rev()
-                .take(6)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-        let (status, color) = status(state.snapshot.status);
+        let suffix: String = id
+            .as_str()
+            .chars()
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let (status, color) = status(state.snapshot.session.status);
         let marker = if state.unread { "●" } else { "·" };
         let style = if id == current {
             Style::default().fg(ACCENT).bold().underlined()
@@ -308,8 +313,8 @@ fn draw_sessions(
 fn status(status: SessionStatus) -> (&'static str, Color) {
     match status {
         SessionStatus::Idle => ("Ready", Color::Green),
-        SessionStatus::AwaitingApproval => ("Awaiting approval", Color::Yellow),
-        SessionStatus::Running => ("Working", ACCENT),
+        SessionStatus::RequiresAction => ("Awaiting approval", Color::Yellow),
+        SessionStatus::Busy => ("Working", ACCENT),
         SessionStatus::Cancelling => ("Cancelling", Color::Yellow),
         SessionStatus::Faulted => ("Error", Color::Red),
         SessionStatus::Closed => ("Closed", MUTED),
@@ -321,19 +326,29 @@ fn draw_status(frame: &mut Frame, area: Rect, state: &UiSession, closing: bool) 
     let (label, color) = if closing {
         ("Closing; waiting for tools to settle...", Color::Yellow)
     } else {
-        status(state.snapshot.status)
+        status(state.snapshot.session.status)
     };
     let mut spans = vec![Span::styled(
         format!("● {label}"),
         Style::default().fg(color),
     )];
+    let usage = &state.snapshot.session.usage;
+    if !usage.is_empty() {
+        let total = usage
+            .compute_total()
+            .unwrap_or_else(|| usage.input_tokens.unwrap_or(0) + usage.output_tokens.unwrap_or(0));
+        spans.push(Span::styled(
+            format!("  ·  {total} tok"),
+            Style::default().fg(MUTED),
+        ));
+    }
     if state.transcript.detailed() {
         spans.push(Span::styled(
             "  ·  Detailed transcript",
             Style::default().fg(ACCENT),
         ));
     }
-    if !closing && state.snapshot.active_run.is_some() {
+    if !closing && state.snapshot.session.active_run_id.is_some() {
         spans.push(Span::styled(
             "  ·  Ctrl+C cancel  ·  Send a message to steer",
             Style::default().fg(MUTED),
@@ -363,7 +378,7 @@ fn draw_input(frame: &mut Frame, area: Rect, state: &mut UiSession, closing: boo
     );
     state.editor.area.set_placeholder_text(if closing {
         "Waiting for shutdown..."
-    } else if state.snapshot.active_run.is_some() {
+    } else if state.snapshot.session.active_run_id.is_some() {
         "Add guidance while rpi is working..."
     } else {
         "Ask rpi to do something..."
@@ -392,14 +407,14 @@ mod tests {
     #[test]
     fn layout_fits_real_area_and_resize_preserves_each_sessions_draft() {
         let snapshot = fixture();
-        let id = snapshot.session_id.clone();
+        let id = snapshot.session.id.clone();
         let mut first = UiSession::new(snapshot.clone());
         first.editor.event(crossterm::event::Event::Paste(
             "你好 é 👨‍👩‍👧‍👦\nsecond line".into(),
         ));
         let mut other = snapshot;
-        other.session_id = SessionId("other".into());
-        let other_id = other.session_id.clone();
+        other.session.id = SessionId::try_new("ses_other").unwrap();
+        let other_id = other.session.id.clone();
         let mut sessions = BTreeMap::from([
             (id.clone(), first),
             (other_id.clone(), UiSession::new(other)),
@@ -432,7 +447,7 @@ mod tests {
     fn approval_keeps_conversation_header_and_draft_and_discloses_details() {
         let mut snapshot = fixture();
         snapshot.pending_approvals = vec![crate::approval::fixture()];
-        let id = snapshot.session_id.clone();
+        let id = snapshot.session.id.clone();
         let mut state = UiSession::new(snapshot);
         state
             .transcript
@@ -453,7 +468,7 @@ mod tests {
         ] {
             assert!(rendered.contains(expected), "missing {expected:?}");
         }
-        assert!(!rendered.contains("approval-1"));
+        assert!(!rendered.contains("apr_01"));
         let state = sessions.get_mut(&id).unwrap();
         state.approvals.event(
             &crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
@@ -465,7 +480,7 @@ mod tests {
         terminal
             .draw(|frame| draw(frame, &id, &mut sessions, "test-model", false))
             .unwrap();
-        assert!(text(terminal.backend().buffer()).contains("approval-1"));
+        assert!(text(terminal.backend().buffer()).contains("apr_01"));
         sessions
             .get_mut(&id)
             .unwrap()
@@ -481,9 +496,9 @@ mod tests {
     #[test]
     fn conversation_uses_full_width_and_closing_remains_visible() {
         let mut snapshot = fixture();
-        snapshot.status = SessionStatus::Idle;
-        snapshot.active_run = None;
-        let id = snapshot.session_id.clone();
+        snapshot.session.status = SessionStatus::Idle;
+        snapshot.session.active_run_id = None;
+        let id = snapshot.session.id.clone();
         let mut state = UiSession::new(snapshot);
         state.transcript.notice("A conversation message");
         let mut sessions = BTreeMap::from([(id.clone(), state)]);
@@ -513,7 +528,7 @@ mod tests {
     #[test]
     fn multiline_input_keeps_status_and_hints_when_welcome_no_longer_fits() {
         let snapshot = fixture();
-        let id = snapshot.session_id.clone();
+        let id = snapshot.session.id.clone();
         let mut state = UiSession::new(snapshot);
         state.editor.event(crossterm::event::Event::Paste(
             "first\nsecond\nthird\nfourth\nfifth\nsixth".into(),
@@ -535,25 +550,25 @@ mod tests {
         let mut sessions = BTreeMap::new();
         for index in 0..12 {
             let mut snapshot = fixture();
-            snapshot.session_id = SessionId(format!("session-{index:02}"));
+            snapshot.session.id = SessionId::try_new(format!("ses_s{index:02}")).unwrap();
             let mut state = UiSession::new(snapshot.clone());
             state.unread = index == 10;
-            sessions.insert(snapshot.session_id, state);
+            sessions.insert(snapshot.session.id, state);
         }
-        let current = SessionId("session-11".into());
+        let current = SessionId::try_new("ses_s11").unwrap();
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
         terminal
             .draw(|frame| draw(frame, &current, &mut sessions, "test", false))
             .unwrap();
         let symbols = text(terminal.backend().buffer());
-        assert!(symbols.contains("12 ion-11"));
-        assert!(symbols.contains("11 ion-10 ●"));
+        assert!(symbols.contains("12 es_s11"));
+        assert!(symbols.contains("11 es_s10 ●"));
     }
 
     #[test]
     fn skill_panel_and_completion_fit_the_conversation_layout_and_hide_on_shutdown() {
         let snapshot = fixture();
-        let id = snapshot.session_id.clone();
+        let id = snapshot.session.id.clone();
         let mut state = UiSession::new(snapshot);
         state.skills = crate::tui::skills::Skills::new(crate::tui::skills::fixture());
         state.editor.replace("/skill rust");

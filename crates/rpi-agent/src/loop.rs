@@ -1,28 +1,28 @@
-//! 一次 Run 可包含多轮 Turn；每轮包含一次模型生成尝试和可选的工具批次。
+//! 一次 Run 可包含多步 Step；每步包含一次模型生成尝试（含步内瞬态重试）和可选的工具批次。
 //!
-//! 执行主线：入口校验 → AgentStart → PreparingTurn → Generating
-//! → 可选的 ExecutingTools → FinishingTurn → 下一轮 PreparingTurn 或结束 Run。
-//! FinishingTurn 先处理失败与取消，再按 steering、工具续轮、follow-up、
-//! hook 强制继续的顺序决定是否续轮；模型流失败可经重试策略回到 PreparingTurn。
+//! 执行主线：入口校验 → RunStart → PreparingStep → Generating
+//! → 可选的 ExecutingTools → FinishingStep → 下一步 PreparingStep 或结束 Run。
+//! FinishingStep 先处理失败与取消，再按 steering、工具续步、follow-up、
+//! hook 强制继续的顺序决定是否续步；模型流失败可经重试策略在同一步内回到 PreparingStep。
 //!
 //! AgentState 保存已提交历史；各阶段只携带推进所需的数据。
 //! ExecutionSink 确认执行事实后才能推进，EventSink 则负责观察通知。
-//! 取消或失败后仍须等待已启动工具收尾，再发送 AgentEnd 并返回。
+//! 取消或失败后仍须等待已启动工具收尾，再发送 RunEnd 并返回。
 
 use crate::{
     Agent, AgentError, AgentErrorKind, AgentEvent, AgentHooks, AgentInput, AgentMessage,
-    AgentState, AgentToolResult, AgentTurnContext, BoxFuture, CancellationToken, EventSink,
-    ExecutionFact, ExecutionSink, MessageStart, ModelRetryContext, ModelRetryDecision,
-    RegisteredTool, RequestContext, RequestUpdate, RunOutcome, RunResult, ToolCallContext,
-    ToolCallDecision, ToolContext, ToolExecutionMode, ToolResultStage, ToolScheduling,
-    ToolUpdateSink, TurnDecision, TurnOutcome,
+    AgentState, AgentToolResult, BoxFuture, CancellationToken, EventSink, ExecutionFact,
+    ExecutionSink, LoopOutcome, MessageStart, ModelRetryContext, ModelRetryDecision,
+    RegisteredTool, RequestContext, RequestUpdate, RunResult, StepContext, StepDecision,
+    StepOutcome, ToolCallContext, ToolCallDecision, ToolContext, ToolExecutionMode,
+    ToolResultStage, ToolScheduling, ToolUpdateSink,
     execution::Committer,
     tool::{self, ToolUpdate},
 };
 use futures::{StreamExt, stream::FuturesUnordered};
 use rpi_ai::{
     AssistantContent, AssistantMessage, Context, Message, RequestControl, StopReason,
-    StreamErrorKind, ToolCall, ToolResultMessage,
+    StreamErrorKind, ToolCall, ToolResultMessage, Usage,
 };
 use std::{
     future::IntoFuture,
@@ -172,30 +172,30 @@ fn initial_inputs(
 
 /// 每个阶段返回下一阶段或终止结果，由唯一的驱动循环推进。
 enum AgentLoopPhase {
-    /// 选择输入、执行准备 hook，构造本轮模型上下文。
-    PreparingTurn(AgentLoopPreparation),
+    /// 选择输入、执行准备 hook，构造本步模型上下文。
+    PreparingStep(AgentLoopPreparation),
     /// 消费模型流；完整回复提交后，按是否包含工具调用分流。
     Generating(Context),
     /// 执行或合成整批工具结果，等待已启动工具完成并补齐历史。
     ExecutingTools(Box<ToolBatch>),
-    /// 收尾本轮，决定重试、常规续轮或结束整个 Run。
-    FinishingTurn(TurnOutcome),
+    /// 收尾本步，决定重试、常规续步或结束整个 Run。
+    FinishingStep(StepOutcome),
 }
 
-/// 区分轮次来源，避免重试重复消费输入，或续轮重复读取已选中的 steering。
+/// 区分步骤来源，避免重试重复消费输入，或续步重复读取已选中的 steering。
 enum AgentLoopPreparation {
-    /// 首轮跳过 prepare_next_turn；入口可能已经选好排队输入。
+    /// 首步跳过 prepare_next_step；入口可能已经选好排队输入。
     Initial {
         inputs: Vec<AgentMessage>,
-        // false 表示已在入口选好输入，本轮不再补读 steering。
+        // false 表示已在入口选好输入，本步不再补读 steering。
         poll_steering: bool,
     },
-    /// 使用已提交历史重建请求；不追加输入、不读队列、不调用 prepare_next_turn。
+    /// 使用已提交历史重建请求；不追加输入、不读队列、不调用 prepare_next_step，且保持当前 step_index。
     Retry,
-    /// 常规续轮先调用 prepare_next_turn，再追加选中输入和 hook 返回的消息。
+    /// 常规续步先调用 prepare_next_step，再追加选中输入和 hook 返回的消息。
     Next {
         inputs: Vec<AgentMessage>,
-        previous: Box<AgentTurnContext>,
+        previous: Box<StepContext>,
         // 尚未选中 steering 时，允许补读准备 hook 执行期间到达的指令。
         poll_steering: bool,
     },
@@ -203,7 +203,7 @@ enum AgentLoopPreparation {
 
 enum AgentLoopTransition {
     Next(AgentLoopPhase),
-    Terminal(Result<RunOutcome, AgentError>),
+    Terminal(Result<LoopOutcome, AgentError>),
 }
 
 struct ToolBatch {
@@ -226,10 +226,11 @@ struct AgentLoopDriver<'a> {
     delivery_failed: bool,
     step_count: usize,
     retry_count: usize,
+    usage: Usage,
     commits: Committer,
 }
 impl AgentLoopDriver<'_> {
-    /// 管理 Run 生命周期：先校验，再驱动阶段循环，最后统一更新状态和发送 AgentEnd。
+    /// 管理 Run 生命周期：先校验，再驱动阶段循环，最后统一更新状态和发送 RunEnd。
     async fn agent_loop(request: AgentLoopRequest<'_>) -> Result<RunResult, AgentError> {
         let AgentLoopRequest {
             agent,
@@ -257,19 +258,20 @@ impl AgentLoopDriver<'_> {
             delivery_failed: false,
             step_count: 0,
             retry_count: 0,
+            usage: Usage::default(),
             commits: Committer::new(execution_sink),
         };
         let result = 'execution: {
-            if let Err(error) = driver.emit(AgentEvent::AgentStart).await {
+            if let Err(error) = driver.emit(AgentEvent::RunStart).await {
                 break 'execution Err(error);
             }
-            let mut phase = AgentLoopPhase::PreparingTurn(preparation);
+            let mut phase = AgentLoopPhase::PreparingStep(preparation);
             loop {
                 let transition: AgentLoopTransition = match phase {
-                    AgentLoopPhase::PreparingTurn(plan) => driver.prepare_turn(plan).await,
+                    AgentLoopPhase::PreparingStep(plan) => driver.prepare_step(plan).await,
                     AgentLoopPhase::Generating(request) => driver.generate(request).await,
                     AgentLoopPhase::ExecutingTools(batch) => driver.execute_tools(*batch).await,
-                    AgentLoopPhase::FinishingTurn(outcome) => driver.finish_turn(outcome).await,
+                    AgentLoopPhase::FinishingStep(outcome) => driver.finish_step(outcome).await,
                 };
                 match transition {
                     AgentLoopTransition::Next(next) => phase = next,
@@ -277,16 +279,18 @@ impl AgentLoopDriver<'_> {
                 }
             }
         };
-        // Terminal 只结束阶段循环；所有出口仍在此补齐运行结果和 AgentEnd。
+        // Terminal 只结束阶段循环；所有出口仍在此补齐运行结果和 RunEnd。
         let mut result = result
             .map(|outcome| RunResult {
                 new_messages: driver.new_messages.clone(),
                 outcome,
+                step_count: driver.step_count,
+                usage: driver.usage.clone(),
             })
             .map_err(|error| driver.enrich(error));
         driver.state.is_running = false;
         driver.state.error = result.as_ref().err().cloned();
-        if let Err(error) = driver.emit(AgentEvent::AgentEnd(result.clone())).await
+        if let Err(error) = driver.emit(AgentEvent::RunEnd(result.clone())).await
             && !matches!(&result, Err(error) if matches!(error.kind(), AgentErrorKind::Commit(_)))
         {
             let error = driver.enrich(error);
@@ -336,8 +340,9 @@ impl AgentLoopDriver<'_> {
         .await?;
         self.commit(message).await
     }
-    fn turn_context(&self, outcome: TurnOutcome) -> AgentTurnContext {
-        AgentTurnContext {
+    fn step_context(&self, outcome: StepOutcome) -> StepContext {
+        StepContext {
+            step_index: self.step_count,
             context: self.state.context.clone(),
             outcome,
             new_messages: self.new_messages.clone(),
@@ -357,20 +362,21 @@ impl AgentLoopDriver<'_> {
         }
         Ok(())
     }
-    fn failed_turn(&mut self, error: AgentError) -> TurnOutcome {
+    fn failed_step(&mut self, error: AgentError) -> StepOutcome {
         let error = self.enrich(error);
         self.state.error = Some(error.clone());
-        TurnOutcome::Failed(error)
+        StepOutcome::Failed(error)
     }
 
-    /// PreparingTurn：按来源选择输入；TurnStart 前退出直接结束 Run，之后退出需收尾本轮。
-    async fn prepare_turn(&mut self, preparation: AgentLoopPreparation) -> AgentLoopTransition {
+    /// PreparingStep：按来源选择输入；StepStart 前退出直接结束 Run，之后退出需收尾本步。
+    async fn prepare_step(&mut self, preparation: AgentLoopPreparation) -> AgentLoopTransition {
+        let is_retry = matches!(preparation, AgentLoopPreparation::Retry);
         let inputs = match preparation {
             AgentLoopPreparation::Initial {
                 mut inputs,
                 poll_steering,
             } => {
-                // Initial steering is consumed after AgentStart, before cancellation.
+                // Initial steering is consumed after RunStart, before cancellation.
                 if poll_steering {
                     inputs.extend(self.queues.take_steering());
                 }
@@ -383,11 +389,11 @@ impl AgentLoopDriver<'_> {
                 poll_steering,
             } => {
                 if self.cancellation.is_cancelled() {
-                    return AgentLoopTransition::Terminal(Ok(RunOutcome::Cancelled));
+                    return AgentLoopTransition::Terminal(Ok(LoopOutcome::Cancelled));
                 }
                 let update = match self
                     .hooks
-                    .prepare_next_turn(*previous, self.cancellation.clone())
+                    .prepare_next_step(*previous, self.cancellation.clone())
                     .await
                 {
                     Ok(update) => update,
@@ -407,25 +413,31 @@ impl AgentLoopDriver<'_> {
                 inputs
             }
         };
-        // Preparation before TurnStart has no turn lifecycle to finish.
+        // Preparation before StepStart has no step lifecycle to finish.
         if self.cancellation.is_cancelled() {
-            return AgentLoopTransition::Terminal(Ok(RunOutcome::Cancelled));
+            return AgentLoopTransition::Terminal(Ok(LoopOutcome::Cancelled));
+        }
+        if !is_retry {
+            self.step_count = self.step_count.saturating_add(1);
         }
         let phase = match self.prepare_request(inputs).await {
             Ok(Some(request)) => AgentLoopPhase::Generating(request),
-            Ok(None) => AgentLoopPhase::FinishingTurn(TurnOutcome::Cancelled { partial: None }),
-            Err(error) => AgentLoopPhase::FinishingTurn(self.failed_turn(error)),
+            Ok(None) => AgentLoopPhase::FinishingStep(StepOutcome::Cancelled { partial: None }),
+            Err(error) => AgentLoopPhase::FinishingStep(self.failed_step(error)),
         };
         AgentLoopTransition::Next(phase)
     }
 
-    /// 开始本轮并提交输入，随后执行请求准备、上下文变换和模型消息转换。
-    /// 返回 None 表示准备期间取消，此时本轮已开始，仍需进入 FinishingTurn。
+    /// 开始本步并提交输入，随后执行请求准备、上下文变换和模型消息转换。
+    /// 返回 None 表示准备期间取消，此时本步已开始，仍需进入 FinishingStep。
     async fn prepare_request(
         &mut self,
         inputs: Vec<AgentMessage>,
     ) -> Result<Option<Context>, AgentError> {
-        self.emit(AgentEvent::TurnStart).await?;
+        self.emit(AgentEvent::StepStart {
+            step_index: self.step_count,
+        })
+        .await?;
         for input in inputs {
             self.append(input).await?;
         }
@@ -476,8 +488,8 @@ impl AgentLoopDriver<'_> {
             .emit(AgentEvent::MessageStart(MessageStart::Assistant))
             .await
         {
-            return AgentLoopTransition::Next(AgentLoopPhase::FinishingTurn(
-                self.failed_turn(error),
+            return AgentLoopTransition::Next(AgentLoopPhase::FinishingStep(
+                self.failed_step(error),
             ));
         }
         let assistant = match self.receive_assistant(request).await {
@@ -492,15 +504,15 @@ impl AgentLoopDriver<'_> {
                 let notification = self.emit(AgentEvent::MessageFailed(error.clone())).await;
                 let outcome = if cancelled {
                     match notification {
-                        Ok(()) => TurnOutcome::Cancelled {
+                        Ok(()) => StepOutcome::Cancelled {
                             partial: error.partial().cloned(),
                         },
-                        Err(error) => self.failed_turn(error),
+                        Err(error) => self.failed_step(error),
                     }
                 } else {
-                    TurnOutcome::Failed(error)
+                    StepOutcome::Failed(error)
                 };
-                return AgentLoopTransition::Next(AgentLoopPhase::FinishingTurn(outcome));
+                return AgentLoopTransition::Next(AgentLoopPhase::FinishingStep(outcome));
             }
         };
         let calls: Vec<_> = assistant
@@ -518,19 +530,19 @@ impl AgentLoopDriver<'_> {
             .await
             .err();
         if self.new_messages.len() == committed_count {
-            return AgentLoopTransition::Next(AgentLoopPhase::FinishingTurn(self.failed_turn(
+            return AgentLoopTransition::Next(AgentLoopPhase::FinishingStep(self.failed_step(
                 error.expect("failed execution barrier prevented assistant insertion"),
             )));
         }
         if calls.is_empty() {
             let outcome = match error {
-                Some(error) => self.failed_turn(error),
-                None => TurnOutcome::Completed {
+                Some(error) => self.failed_step(error),
+                None => StepOutcome::Completed {
                     assistant,
                     tool_results: Vec::new(),
                 },
             };
-            AgentLoopTransition::Next(AgentLoopPhase::FinishingTurn(outcome))
+            AgentLoopTransition::Next(AgentLoopPhase::FinishingStep(outcome))
         } else {
             AgentLoopTransition::Next(AgentLoopPhase::ExecutingTools(Box::new(ToolBatch {
                 assistant,
@@ -545,7 +557,6 @@ impl AgentLoopDriver<'_> {
         &mut self,
         context: Context,
     ) -> Result<AssistantMessage, AgentError> {
-        self.step_count = self.step_count.saturating_add(1);
         let mut stream = self
             .client
             .stream(
@@ -568,9 +579,9 @@ impl AgentLoopDriver<'_> {
             .map_err(|error| AgentError::new(AgentErrorKind::Stream(error)))
     }
 
-    /// FinishingTurn：检查提交失败 → finish hook → TurnEnd → 失败/取消判断 → 续轮选择。
-    async fn finish_turn(&mut self, mut outcome: TurnOutcome) -> AgentLoopTransition {
-        // A failed barrier bypasses policy, turn notifications and retries. The
+    /// FinishingStep：检查提交失败 → finish hook → 累加用量 → StepEnd → 失败/取消判断 → 续步选择。
+    async fn finish_step(&mut self, mut outcome: StepOutcome) -> AgentLoopTransition {
+        // A failed barrier bypasses policy, step notifications and retries. The
         // ExecutingTools phase has already awaited every started implementation.
         if let Some(error) = self.commits.failure().await {
             return AgentLoopTransition::Terminal(Err(AgentError::new(AgentErrorKind::Commit(
@@ -579,55 +590,64 @@ impl AgentLoopDriver<'_> {
         }
         let decision = match self
             .hooks
-            .finish_turn(
-                self.turn_context(outcome.clone()),
+            .finish_step(
+                self.step_context(outcome.clone()),
                 self.cancellation.clone(),
             )
             .await
         {
             Ok(decision) => decision,
             Err(error) => {
-                outcome = self.failed_turn(AgentError::new(AgentErrorKind::Hook(error)));
-                TurnDecision::End
+                outcome = self.failed_step(AgentError::new(AgentErrorKind::Hook(error)));
+                StepDecision::End
             }
         };
-        if let Err(error) = self.emit(AgentEvent::TurnEnd(outcome.clone())).await {
+        if let StepOutcome::Completed { assistant, .. } = &outcome {
+            self.usage.accumulate(&assistant.usage);
+        }
+        if let Err(error) = self
+            .emit(AgentEvent::StepEnd {
+                step_index: self.step_count,
+                outcome: outcome.clone(),
+            })
+            .await
+        {
             return AgentLoopTransition::Terminal(Err(error));
         }
-        if let TurnOutcome::Failed(error) = outcome {
+        if let StepOutcome::Failed(error) = outcome {
             return self.failed_decision(error, decision).await;
         }
         self.retry_count = 0;
-        if self.cancellation.is_cancelled() || matches!(outcome, TurnOutcome::Cancelled { .. }) {
-            return AgentLoopTransition::Terminal(Ok(RunOutcome::Cancelled));
+        if self.cancellation.is_cancelled() || matches!(outcome, StepOutcome::Cancelled { .. }) {
+            return AgentLoopTransition::Terminal(Ok(LoopOutcome::Cancelled));
         }
-        if decision == TurnDecision::End {
-            return AgentLoopTransition::Terminal(Ok(RunOutcome::EndedByHook));
+        if decision == StepDecision::End {
+            return AgentLoopTransition::Terminal(Ok(LoopOutcome::EndedByHook));
         }
-        // 优先级：steering > 工具自动续轮 > follow-up > hook 强制继续。
-        // 工具结果已在历史中，工具续轮无需追加输入；仅当所有结果都 terminate 才停止自动续轮。
+        // 优先级：steering > 工具自动续步 > follow-up > hook 强制继续。
+        // 工具结果已在历史中，工具续步无需追加输入；仅当所有结果都 terminate 才停止自动续步。
         let mut inputs = self.queues.take_steering();
         let poll_steering = inputs.is_empty();
-        let tool_continuation = matches!(&outcome, TurnOutcome::Completed { tool_results, .. }
+        let tool_continuation = matches!(&outcome, StepOutcome::Completed { tool_results, .. }
             if !tool_results.is_empty() && !tool_results.iter().all(|result| result.terminate));
         if inputs.is_empty() && !tool_continuation {
             inputs = self.queues.take_follow_up();
         }
-        if inputs.is_empty() && !tool_continuation && decision != TurnDecision::Continue {
-            return AgentLoopTransition::Terminal(Ok(RunOutcome::Completed));
+        if inputs.is_empty() && !tool_continuation && decision != StepDecision::Continue {
+            return AgentLoopTransition::Terminal(Ok(LoopOutcome::Completed));
         }
-        AgentLoopTransition::Next(AgentLoopPhase::PreparingTurn(AgentLoopPreparation::Next {
+        AgentLoopTransition::Next(AgentLoopPhase::PreparingStep(AgentLoopPreparation::Next {
             inputs,
-            previous: Box::new(self.turn_context(outcome)),
+            previous: Box::new(self.step_context(outcome)),
             poll_steering,
         }))
     }
 
-    /// 失败轮只能按约定转为取消，或由 retry_model 允许重试模型流；Continue 不能抹掉错误。
+    /// 失败步只能按约定转为取消，或由 retry_model 允许重试模型流；Continue 不能抹掉错误。
     async fn failed_decision(
         &mut self,
         error: AgentError,
-        decision: TurnDecision,
+        decision: StepDecision,
     ) -> AgentLoopTransition {
         if self.cancellation.is_cancelled()
             && matches!(
@@ -635,15 +655,16 @@ impl AgentLoopDriver<'_> {
                 AgentErrorKind::Hook(_) | AgentErrorKind::Stream(_)
             )
         {
-            return AgentLoopTransition::Terminal(Ok(RunOutcome::Cancelled));
+            return AgentLoopTransition::Terminal(Ok(LoopOutcome::Cancelled));
         }
-        if decision != TurnDecision::End
+        if decision != StepDecision::End
             && let AgentErrorKind::Stream(stream) = error.kind()
         {
             let retry = match self
                 .hooks
                 .retry_model(
                     ModelRetryContext {
+                        step_index: self.step_count,
                         error: stream.clone(),
                         retries: self.retry_count,
                     },
@@ -659,22 +680,23 @@ impl AgentLoopDriver<'_> {
                 }
             };
             if self.cancellation.is_cancelled() {
-                return AgentLoopTransition::Terminal(Ok(RunOutcome::Cancelled));
+                return AgentLoopTransition::Terminal(Ok(LoopOutcome::Cancelled));
             }
             if retry == ModelRetryDecision::Retry {
                 self.retry_count = self.retry_count.saturating_add(1);
                 if let Err(error) = self
-                    .emit(AgentEvent::ModelRetry {
-                        retry: self.retry_count,
+                    .emit(AgentEvent::StepRetry {
+                        step_index: self.step_count,
+                        attempt: self.retry_count,
                         error: stream.clone(),
                     })
                     .await
                 {
                     return AgentLoopTransition::Terminal(Err(error));
                 }
-                // 失败轮已发 TurnEnd；重试重新发 TurnStart，但不重放已提交输入或工具。
+                // 失败步已发 StepEnd；步内重试重新发 StepStart（保持同一 step_index），不重放已提交输入或工具。
                 self.state.error = None;
-                return AgentLoopTransition::Next(AgentLoopPhase::PreparingTurn(
+                return AgentLoopTransition::Next(AgentLoopPhase::PreparingStep(
                     AgentLoopPreparation::Retry,
                 ));
             }
@@ -682,17 +704,17 @@ impl AgentLoopDriver<'_> {
         AgentLoopTransition::Terminal(Err(error))
     }
 
-    /// ExecutingTools：整批结算完毕后才交给 FinishingTurn，错误也不能提前丢下已启动工具。
+    /// ExecutingTools：整批结算完毕后才交给 FinishingStep，错误也不能提前丢下已启动工具。
     async fn execute_tools(&mut self, batch: ToolBatch) -> AgentLoopTransition {
         let (tool_results, error) = self.tools(&batch.assistant, batch.calls, batch.error).await;
         let outcome = match error {
-            Some(error) => self.failed_turn(error),
-            None => TurnOutcome::Completed {
+            Some(error) => self.failed_step(error),
+            None => StepOutcome::Completed {
                 assistant: batch.assistant,
                 tool_results,
             },
         };
-        AgentLoopTransition::Next(AgentLoopPhase::FinishingTurn(outcome))
+        AgentLoopTransition::Next(AgentLoopPhase::FinishingStep(outcome))
     }
 
     /// 调度整批调用，以原始下标收集结果；完成通知按完成顺序，历史按调用顺序。
@@ -1104,7 +1126,7 @@ mod tests {
                 _: &'a AgentState,
             ) -> BoxFuture<'a, Result<(), SubscriberError>> {
                 Box::pin(async move {
-                    if matches!(event, AgentEvent::AgentStart) {
+                    if matches!(event, AgentEvent::RunStart) {
                         self.0.steer(user("late steering"));
                     }
                     Ok(())

@@ -8,12 +8,12 @@ use rpi_ai::{
     stream::AdapterEvent,
 };
 use rpi_harness::WorkspaceOptions;
-use rpi_protocol::{DisplayEvent, PromptInput, RunOutcome};
+use rpi_protocol::{IncompleteReason, Input, Item, ItemDelta, RunStatus, ServerEventPayload};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
-fn input(text: &str) -> PromptInput {
-    PromptInput { text: text.into() }
+fn input(text: &str) -> Input {
+    Input::from(text)
 }
 
 fn response(blocks: &[(&str, &str, Value)]) -> Vec<ScriptStep> {
@@ -261,9 +261,12 @@ async fn coding_task_reads_edits_writes_and_runs_real_rust_tests_with_memory() {
         .prompt(input("Fix the value and test it"), CancellationToken::new())
         .await
         .unwrap();
-    assert_eq!(result.outcome, RunOutcome::Completed);
-    assert_eq!(result.model_requests, 2);
-    assert_eq!(result.text, "Fixed value; the Rust test passed.");
+    assert_eq!(result.status, RunStatus::Completed);
+    assert_eq!(result.step_count, 2);
+    assert_eq!(
+        result.output_text.as_deref(),
+        Some("Fixed value; the Rust test passed.")
+    );
     assert!(
         results(&session).iter().all(|r| !r.is_error),
         "{:?}",
@@ -292,8 +295,10 @@ async fn coding_task_reads_edits_writes_and_runs_real_rust_tests_with_memory() {
     );
     let mut tools = Vec::new();
     while let Ok(event) = events.try_recv() {
-        if let DisplayEvent::ToolSettled { name, .. } = event {
-            tools.push(name);
+        if let ServerEventPayload::ItemCompleted { item, .. } = event
+            && let Item::ToolCall { tool_name, .. } = *item
+        {
+            tools.push(tool_name);
         }
     }
     assert_eq!(tools, ["read", "edit", "write", "bash"]);
@@ -302,7 +307,7 @@ async fn coding_task_reads_edits_writes_and_runs_real_rust_tests_with_memory() {
         .prompt(input("What is the value now?"), CancellationToken::new())
         .await
         .unwrap();
-    assert_eq!(next.run_id.0, 2);
+    assert_eq!(next.id.as_str(), "run_000002");
     assert_eq!(session.history().len(), old_length + 2);
     assert_eq!(adapter.requests()[2].context.messages.len(), old_length + 1);
     assert_eq!(session.last_run(), Some(&next));
@@ -400,13 +405,14 @@ async fn truncated_file_and_shell_output_retain_full_artifacts() {
     );
     let mut artifact_count = 0;
     while let Ok(event) = events.try_recv() {
-        if let DisplayEvent::ToolSettled {
-            details: Some(details),
-            ..
-        } = event
+        if let ServerEventPayload::ItemCompleted { item, .. } = event
+            && let Item::ToolCall {
+                metadata: Some(details),
+                ..
+            } = *item
         {
             for key in ["artifact", "stdout_artifact", "stderr_artifact"] {
-                if let Some(path) = details[key].as_str() {
+                if let Some(path) = details.get(key).and_then(|value| value.as_str()) {
                     assert_eq!(std::fs::read_to_string(path).unwrap(), content);
                     std::fs::remove_file(path).unwrap();
                     artifact_count += 1;
@@ -418,10 +424,10 @@ async fn truncated_file_and_shell_output_retain_full_artifacts() {
 }
 
 #[tokio::test]
-async fn request_limit_leaves_history_and_final_diagnostics() {
+async fn step_limit_settles_incomplete_and_leaves_history() {
     let root = tempfile::tempdir().unwrap();
     let mut settings = unrestricted_workspace(root.path());
-    settings.max_model_requests = 1;
+    settings.max_steps = 1;
     let (mut session, adapter) = session(
         settings,
         vec![
@@ -430,20 +436,24 @@ async fn request_limit_leaves_history_and_final_diagnostics() {
         ],
     )
     .await;
-    let error = session
+    let run = session
         .prompt(input("go"), CancellationToken::new())
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("request limit"));
-    assert_eq!(session.last_run().unwrap().outcome, RunOutcome::Failed);
-    assert_eq!(session.last_run().unwrap().model_requests, 1);
+        .unwrap();
+    assert_eq!(run.status, RunStatus::Incomplete);
+    assert_eq!(
+        run.incomplete_details.as_ref().unwrap().reason,
+        IncompleteReason::MaxSteps
+    );
+    assert_eq!(run.step_count, 1);
     assert_eq!(results(&session).len(), 1);
     assert_eq!(adapter.calls(), 1);
-    // A new task resets the per-run request budget while retaining prior work.
-    session
+    // A new task resets the per-run step budget while retaining prior work.
+    let next = session
         .prompt(input("continue"), CancellationToken::new())
         .await
         .unwrap();
+    assert_eq!(next.status, RunStatus::Completed);
     assert_eq!(adapter.calls(), 2);
     assert_eq!(
         std::fs::read_to_string(root.path().join("created")).unwrap(),
@@ -465,7 +475,7 @@ async fn cancel_during_generation_does_not_commit_or_execute_draft_calls() {
         token.cancel();
     };
     let (result, _) = tokio::join!(run, cancel);
-    assert_eq!(result.unwrap().outcome, RunOutcome::Cancelled);
+    assert_eq!(result.unwrap().status, RunStatus::Cancelled);
     assert_eq!(session.history().len(), 1);
     assert!(!root.path().join("never").exists());
 }
@@ -487,15 +497,33 @@ async fn failed_generation_retains_diagnostic_draft_without_executing_calls() {
         panic!("expected an accepted run failure");
     };
     assert_eq!(source.partial().unwrap().blocks.len(), 1);
-    assert_eq!(session.last_run().unwrap().outcome, RunOutcome::Failed);
+    assert_eq!(session.last_run().unwrap().status, RunStatus::Failed);
     assert_eq!(session.history().len(), 1);
     assert!(!root.path().join("never").exists());
 }
 
 #[tokio::test]
-async fn truncated_filtered_and_empty_answers_are_failed_results_with_history() {
+async fn truncated_answer_is_incomplete_while_filtered_and_empty_fail_with_history() {
+    {
+        let root = tempfile::tempdir().unwrap();
+        let mut script = text("partial answer");
+        *script.last_mut().unwrap() = ScriptStep::Event(AdapterEvent::Done {
+            reason: StopReason::Length,
+        });
+        let (mut session, _) = session(unrestricted_workspace(root.path()), vec![script]).await;
+        let result = session
+            .prompt(input("go"), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(result.status, RunStatus::Incomplete);
+        assert_eq!(
+            result.incomplete_details.as_ref().unwrap().reason,
+            IncompleteReason::MaxTokens
+        );
+        assert_eq!(result.output_text.as_deref(), Some("partial answer"));
+        assert_eq!(session.history().len(), 2);
+    }
     for (answer, reason) in [
-        ("partial answer", StopReason::Length),
         ("filtered answer", StopReason::ContentFilter),
         ("", StopReason::Stop),
     ] {
@@ -512,9 +540,9 @@ async fn truncated_filtered_and_empty_answers_are_failed_results_with_history() 
             Err(rpi_harness::SessionError::Incomplete { .. })
         ));
         let result = session.last_run().unwrap();
-        assert_eq!(result.outcome, RunOutcome::Failed);
+        assert_eq!(result.status, RunStatus::Failed);
         assert!(result.error.is_some());
-        assert_eq!(result.text, answer);
+        assert_eq!(result.output_text.as_deref().unwrap_or(""), answer);
         assert_eq!(
             session.history().len(),
             2,
@@ -543,8 +571,8 @@ async fn independent_sessions_keep_their_cwd_and_history_separate() {
         left.prompt(input("left"), CancellationToken::new()),
         right.prompt(input("right"), CancellationToken::new()),
     );
-    assert_eq!(a.unwrap().outcome, RunOutcome::Completed);
-    assert_eq!(b.unwrap().outcome, RunOutcome::Completed);
+    assert_eq!(a.unwrap().status, RunStatus::Completed);
+    assert_eq!(b.unwrap().status, RunStatus::Completed);
     assert_eq!(
         std::fs::read_to_string(first.path().join("location")).unwrap(),
         first.path().canonicalize().unwrap().to_str().unwrap()
@@ -576,7 +604,10 @@ async fn cancellation_reaps_shell_and_children_and_pairs_unstarted_calls() {
     let token = CancellationToken::new();
     let cancel = async {
         loop {
-            if let DisplayEvent::ToolProgress { update, .. } = events.recv().await.unwrap()
+            if let ServerEventPayload::ItemDelta {
+                delta: ItemDelta::ToolOutputDelta { update, .. },
+                ..
+            } = events.recv().await.unwrap()
                 && update["text"].as_str().is_some_and(|s| s.contains("ready"))
             {
                 token.cancel();
@@ -592,7 +623,7 @@ async fn cancellation_reaps_shell_and_children_and_pairs_unstarted_calls() {
     })
     .await
     .expect("cancellation must settle promptly");
-    assert_eq!(result.unwrap().outcome, RunOutcome::Cancelled);
+    assert_eq!(result.unwrap().status, RunStatus::Cancelled);
     assert_eq!(adapter.calls(), 1);
     assert_eq!(results(&session).len(), 2);
     assert!(results(&session).iter().all(|r| r.is_error));
@@ -678,8 +709,8 @@ async fn slow_display_consumers_never_block_completion_and_blank_input_is_reject
         .prompt(input("go"), CancellationToken::new())
         .await
         .unwrap();
-    assert_eq!(result.run_id.0, 1);
-    assert_eq!(result.text.len(), 257);
+    assert_eq!(result.id.as_str(), "run_000001");
+    assert_eq!(result.output_text.as_deref().unwrap().len(), 257);
     assert!(matches!(
         slow.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))

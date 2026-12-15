@@ -1,6 +1,6 @@
 use crate::{AgentError, RegisteredTool, ToolRegistrationError};
 use rpi_ai::message::PartialAssistantMessage;
-use rpi_ai::{AssistantMessage, Message};
+use rpi_ai::{AssistantMessage, Message, Usage};
 use serde::{Deserialize, Serialize};
 
 /// An application history entry, independently convertible to model input.
@@ -95,27 +95,31 @@ impl AgentContext {
 /// Why a successfully settled run stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum RunOutcome {
+pub enum LoopOutcome {
     /// No further model work or queued input remained.
     Completed,
     /// Cancellation was observed and committed tool calls were settled.
     Cancelled,
-    /// The finish-turn hook explicitly ended execution.
+    /// The finish-step hook explicitly ended execution.
     EndedByHook,
 }
-/// Messages committed during one run and its final scheduling outcome.
+/// Messages committed during one run, its scheduling outcome, step count and usage.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct RunResult {
     /// Entries committed during this run, excluding existing history.
     pub new_messages: Vec<AgentMessage>,
     /// Final scheduling outcome.
-    pub outcome: RunOutcome,
+    pub outcome: LoopOutcome,
+    /// Number of steps started during this run (in-step retries do not increment this).
+    pub step_count: usize,
+    /// Aggregated token usage across all completed steps in this run.
+    pub usage: Usage,
 }
-/// A settled model turn or a failure before its assistant could be committed.
+/// A settled model step or a failure before its assistant could be committed.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub enum TurnOutcome {
+pub enum StepOutcome {
     /// A complete assistant and ordered application tool results.
     Completed {
         /// Committed model response.

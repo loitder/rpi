@@ -1,6 +1,8 @@
 use crate::args::Overrides;
 use anyhow::Context;
-use rpi_ai::{ApiKind, Auth, Client, Model, ProviderOptions, Secret};
+use rpi_ai::{
+    ApiKind, Auth, Client, Model, ProviderOptions, ReasoningLevel, RequestOptions, Secret,
+};
 use rpi_harness::{WorkspaceOptions, mcp::McpServerOptions};
 use serde::Deserialize;
 use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
@@ -16,6 +18,9 @@ struct Config {
     api_key: Option<String>,
     #[serde(default = "default_tokens")]
     max_tokens: u32,
+    reasoning: Option<ReasoningLevel>,
+    reasoning_capable: Option<bool>,
+    max_steps: Option<usize>,
     context_budget: Option<usize>,
     #[serde(default)]
     auto_compact: bool,
@@ -46,6 +51,7 @@ struct McpConfig {
 pub(crate) struct Loaded {
     pub client: Client,
     pub model: Model,
+    pub request_options: RequestOptions,
     pub settings: WorkspaceOptions,
     pub mcp_servers: Vec<McpServerOptions>,
 }
@@ -82,6 +88,7 @@ pub(crate) fn load(args: &Overrides) -> anyhow::Result<Loaded> {
     if let Some(tokens) = args.max_tokens {
         config.max_tokens = tokens;
     }
+    let reasoning = args.reasoning.map(Into::into).or(config.reasoning);
     let auth = match config.api_key {
         Some(key) => match config.api {
             ApiKind::OpenAiChat => Auth::Bearer(Secret::new(key)),
@@ -94,7 +101,13 @@ pub(crate) fn load(args: &Overrides) -> anyhow::Result<Loaded> {
     };
     let mut model = Model::new("local", config.model, config.api);
     model.capabilities.tool_calling = true;
+    model.capabilities.reasoning = config.reasoning_capable.unwrap_or(false) || reasoning.is_some();
     model.max_output_tokens = Some(config.max_tokens);
+    let request_options = RequestOptions {
+        max_tokens: Some(config.max_tokens),
+        reasoning,
+        ..Default::default()
+    };
     let client = Client::builder()
         .provider(ProviderOptions::new("local", config.base_url, auth))
         .model(model.clone())
@@ -112,8 +125,8 @@ pub(crate) fn load(args: &Overrides) -> anyhow::Result<Loaded> {
     {
         settings.builtin_tools = tools;
     }
-    if let Some(limit) = args.max_requests {
-        settings.max_model_requests = limit;
+    if let Some(limit) = args.max_steps.or(config.max_steps) {
+        settings.max_steps = limit;
     }
     if let Some(seconds) = args.bash_timeout {
         settings.bash_timeout = Duration::from_secs(seconds);
@@ -144,6 +157,7 @@ pub(crate) fn load(args: &Overrides) -> anyhow::Result<Loaded> {
     Ok(Loaded {
         client,
         model,
+        request_options,
         settings,
         mcp_servers,
     })
@@ -163,7 +177,8 @@ mod tests {
             root.path().join("agent.local.json"),
             json!({
                 "api":"anthropic-messages", "base_url":"http://127.0.0.1:1", "model":"configured",
-                "max_tokens":1234, "model_retries":7, "builtin_tools":["ls"], "context_budget":9000,
+                "max_tokens":1234, "max_steps":18, "reasoning":"high", "model_retries":7,
+                "builtin_tools":["ls"], "context_budget":9000,
             })
             .to_string(),
         )
@@ -178,6 +193,9 @@ mod tests {
         assert_eq!(loaded.model.key.id, "configured");
         assert_eq!(loaded.model.api, ApiKind::AnthropicMessages);
         assert_eq!(loaded.model.max_output_tokens, Some(1234));
+        assert!(loaded.model.capabilities.reasoning);
+        assert_eq!(loaded.request_options.reasoning, Some(ReasoningLevel::High));
+        assert_eq!(loaded.settings.max_steps, 18);
         assert_eq!(loaded.settings.model_retries, 7);
         assert_eq!(loaded.settings.context_budget, Some(9000));
         assert_eq!(

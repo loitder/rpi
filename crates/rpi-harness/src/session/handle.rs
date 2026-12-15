@@ -1,273 +1,496 @@
-use super::{
-    RuntimeEvent, SessionStatus, SessionView,
-    command::{Command, InputQueue},
-};
-use crate::{ContextProjection, RuntimeError, SessionTree};
+use super::{SessionStatus, SessionView, command::Command};
+use crate::{ContextProjection, ItemQuery, PromptSnapshot, SessionError};
 use rpi_agent::CancellationToken;
-use rpi_protocol::{EntryId, PromptInput, RunId, RunResult, SessionId};
+use rpi_ai::RequestOptions;
+use rpi_protocol::{
+    ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, Input, InputDelivery, Item,
+    ItemId, ListPage, Run, RunId, Sequence, ServerEvent, Session, SessionCloseReason, SessionId,
+    SessionResources, SessionTreeView, SortOrder, StepSummary, UpdateSessionRequest,
+};
+use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-/// Client for one runner; controls remain responsive during model and tool work.
+/// Client handle for one live session owner; controls remain responsive during model and tool work.
 #[derive(Debug, Clone)]
 pub struct SessionHandle {
     pub(crate) session_id: SessionId,
     pub(crate) commands: mpsc::Sender<Command>,
     pub(crate) snapshot: watch::Receiver<SessionView>,
-    pub(crate) events: broadcast::Sender<RuntimeEvent>,
+    pub(crate) events: broadcast::Sender<ServerEvent>,
     pub(crate) shutdown: CancellationToken,
-    pub(crate) task: std::sync::Arc<crate::runtime::SessionTask>,
+    pub(crate) task: Arc<crate::runtime::SessionTask>,
 }
 
 impl SessionHandle {
-    /// Resolves an approval without blocking queries or execution control.
-    ///
-    /// # Errors
-    /// Rejects unknown, expired, conflicting or invalid decisions.
-    pub async fn respond_approval(
-        &self,
-        response: rpi_protocol::ApprovalResponse,
-    ) -> Result<(), RuntimeError> {
-        let (reply, receive) = oneshot::channel();
-        self.send(Command::RespondApproval { response, reply })
-            .await?;
-        receive.await.map_err(|_| RuntimeError::Closed)?
-    }
-
-    /// Stable conversation identity.
+    /// Stable conversation identity (`ses_*`).
+    #[must_use]
     pub fn session_id(&self) -> &SessionId {
         &self.session_id
     }
 
-    /// Returns current committed history even while the runner is busy.
+    /// Returns the current live [`SessionView`] snapshot without blocking execution.
+    #[must_use]
     pub fn snapshot(&self) -> SessionView {
         self.snapshot.borrow().clone()
     }
 
+    /// Returns the authoritative [`rpi_protocol::Session`] snapshot.
+    #[must_use]
+    pub fn session_snapshot(&self) -> Session {
+        self.snapshot.borrow().session.clone()
+    }
+
     /// Subscribes to latest-state changes, coalescing updates for slow readers.
+    #[must_use]
     pub fn watch(&self) -> watch::Receiver<SessionView> {
         self.snapshot.clone()
     }
 
-    /// Subscribes to bounded display events; lag never delays execution or commits.
-    pub fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent> {
+    /// Subscribes to bounded real-time [`ServerEvent`]s; lag never delays execution or commits.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<ServerEvent> {
         self.events.subscribe()
     }
 
-    /// Durably accepts input and returns its run identity before executing it.
+    /// Durably accepts input and starts a new [`Run`] using session default limits/options.
     ///
     /// # Errors
-    /// Rejects blank input, a busy/faulted session, or a closing execution host.
-    pub async fn submit(&self, input: PromptInput) -> Result<RunId, RuntimeError> {
-        if self.shutdown.is_cancelled() {
-            return Err(RuntimeError::ShuttingDown);
-        }
-        let (reply, receive) = oneshot::channel();
-        self.send(Command::Submit { input, reply }).await?;
-        receive.await.map_err(|_| RuntimeError::Closed)?
+    /// Rejects blank/invalid input, a busy/faulted session, or a closing execution host.
+    pub async fn submit(&self, input: Input) -> Result<Run, SessionError> {
+        self.submit_with_options(input, None, None).await
     }
 
-    /// Waits for a run's final result independently of its best-effort event stream.
+    /// Durably accepts input and starts a new [`Run`] with optional per-run `max_steps` and
+    /// model [`RequestOptions`] overrides.
     ///
-    /// Multiple clients may wait, and earlier results remain queryable until close.
     /// # Errors
-    /// Rejects unknown identities and reports an uncommittable final result.
-    pub async fn wait(&self, run_id: RunId) -> Result<RunResult, RuntimeError> {
-        if let Some(result) = self.settled_result(run_id) {
-            return Ok(result);
+    /// Rejects blank/invalid input, zero `max_steps`, a busy/faulted session, or shutdown.
+    pub async fn submit_with_options(
+        &self,
+        input: Input,
+        max_steps: Option<usize>,
+        options: Option<RequestOptions>,
+    ) -> Result<Run, SessionError> {
+        if self.shutdown.is_cancelled() {
+            return Err(SessionError::ShuttingDown);
         }
         let (reply, receive) = oneshot::channel();
-        if self.send(Command::Wait { run_id, reply }).await.is_err() {
-            return self.settled_result(run_id).ok_or(RuntimeError::Closed);
+        self.send(Command::Submit {
+            input,
+            max_steps,
+            options,
+            reply,
+        })
+        .await?;
+        receive.await.map_err(|_| SessionError::Closed)?
+    }
+
+    /// Waits for a run's authoritative terminal [`Run`] independently of its event stream.
+    ///
+    /// Multiple clients may wait concurrently, and settled runs remain queryable until close.
+    ///
+    /// # Errors
+    /// Rejects unknown run identities and reports storage settlement failures.
+    pub async fn wait(&self, run_id: &RunId) -> Result<Run, SessionError> {
+        if let Some(run) = self.settled_run(run_id) {
+            return Ok(run);
+        }
+        let (reply, receive) = oneshot::channel();
+        if self
+            .send(Command::Wait {
+                run_id: run_id.clone(),
+                reply,
+            })
+            .await
+            .is_err()
+        {
+            return self.settled_run(run_id).ok_or(SessionError::Closed);
         }
         match receive.await {
             Ok(result) => result,
-            Err(_) => self.settled_result(run_id).ok_or(RuntimeError::Closed),
+            Err(_) => self.settled_run(run_id).ok_or(SessionError::Closed),
         }
     }
 
-    fn settled_result(&self, run_id: RunId) -> Option<RunResult> {
+    fn settled_run(&self, run_id: &RunId) -> Option<Run> {
         let snapshot = self.snapshot();
-        if snapshot.active_run.is_some() {
+        if snapshot.session.active_run_id.is_some() {
             return None;
         }
-        snapshot.last_run.filter(|result| result.run_id == run_id)
+        snapshot
+            .latest_run
+            .filter(|run| &run.id == run_id && run.status.is_terminal())
     }
 
-    /// Queues input at the next steering boundary of the specified active run.
+    /// Queries the authoritative snapshot of a single run by ID.
     ///
     /// # Errors
-    /// Rejects stale run identities, blank text, cancellation, or storage failure.
-    pub async fn steer(&self, run_id: RunId, input: PromptInput) -> Result<(), RuntimeError> {
-        self.enqueue(run_id, input, InputQueue::Steering).await
+    /// Returns [`SessionError::UnknownRun`] if `run_id` does not belong to this session.
+    pub async fn run(&self, run_id: &RunId) -> Result<Run, SessionError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::Run {
+            run_id: run_id.clone(),
+            reply,
+        })
+        .await?;
+        receive.await.map_err(|_| SessionError::Closed)?
     }
 
-    /// Queues input after steering and automatic tool continuation are exhausted.
+    /// Lists paginated runs in this session.
     ///
     /// # Errors
-    /// Rejects stale run identities, blank text, cancellation, or storage failure.
-    pub async fn follow_up(&self, run_id: RunId, input: PromptInput) -> Result<(), RuntimeError> {
-        self.enqueue(run_id, input, InputQueue::FollowUp).await
+    /// Rejects invalid cursors, zero limits, or a closed session.
+    pub async fn runs(
+        &self,
+        order: SortOrder,
+        cursor: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<ListPage<Run>, SessionError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::Runs {
+            order,
+            cursor: cursor.map(str::to_owned),
+            limit,
+            reply,
+        })
+        .await?;
+        receive.await.map_err(|_| SessionError::Closed)?
+    }
+
+    /// Lists paginated [`StepSummary`] entries for a run.
+    ///
+    /// # Errors
+    /// Rejects unknown runs, invalid cursors, zero limits, or a closed session.
+    pub async fn steps(
+        &self,
+        run_id: &RunId,
+        cursor: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<ListPage<StepSummary>, SessionError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::Steps {
+            run_id: run_id.clone(),
+            cursor: cursor.map(str::to_owned),
+            limit,
+            reply,
+        })
+        .await?;
+        receive.await.map_err(|_| SessionError::Closed)?
+    }
+
+    /// Lists paginated active-path [`Item`]s in this session.
+    ///
+    /// # Errors
+    /// Rejects invalid cursors, zero limits, or a closed session.
+    pub async fn items(&self, query: ItemQuery) -> Result<ListPage<Item>, SessionError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::Items { query, reply }).await?;
+        receive.await.map_err(|_| SessionError::Closed)?
+    }
+
+    /// Queues steering input at the next safe step boundary of the specified active run.
+    ///
+    /// # Errors
+    /// Rejects stale run identities, blank/invalid input, cancellation, or storage failure.
+    pub async fn steer(&self, run_id: &RunId, input: Input) -> Result<Sequence, SessionError> {
+        self.enqueue(run_id, input, InputDelivery::Steer).await
+    }
+
+    /// Queues follow-up input consumed after current tool continuations wind down.
+    ///
+    /// # Errors
+    /// Rejects stale run identities, blank/invalid input, cancellation, or storage failure.
+    pub async fn follow_up(&self, run_id: &RunId, input: Input) -> Result<Sequence, SessionError> {
+        self.enqueue(run_id, input, InputDelivery::FollowUp).await
     }
 
     async fn enqueue(
         &self,
-        run_id: RunId,
-        input: PromptInput,
-        queue: InputQueue,
-    ) -> Result<(), RuntimeError> {
+        run_id: &RunId,
+        input: Input,
+        delivery: InputDelivery,
+    ) -> Result<Sequence, SessionError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::Enqueue {
-            run_id,
+            run_id: run_id.clone(),
             input,
-            queue,
+            delivery,
             reply,
         })
         .await?;
-        receive.await.map_err(|_| RuntimeError::Closed)?
+        receive.await.map_err(|_| SessionError::Closed)?
     }
 
-    /// Requests cooperative cancellation; [`Self::wait`] waits for complete cleanup.
+    /// Discards unconsumed queued inputs for the active run.
     ///
     /// # Errors
-    /// Rejects a stale run identity or a closed runner.
-    pub async fn cancel(&self, run_id: RunId) -> Result<(), RuntimeError> {
+    /// Rejects a stale run or a closed session.
+    pub async fn clear_inputs(&self, run_id: &RunId) -> Result<(), SessionError> {
         let (reply, receive) = oneshot::channel();
-        self.send(Command::Cancel { run_id, reply }).await?;
-        receive.await.map_err(|_| RuntimeError::Closed)?
+        self.send(Command::Clear {
+            run_id: run_id.clone(),
+            reply,
+        })
+        .await?;
+        receive.await.map_err(|_| SessionError::Closed)?
     }
 
-    /// Reads the complete committed conversation tree without waiting for execution.
+    /// Requests cooperative cancellation of the active run; use [`Self::wait`] for terminal state.
     ///
     /// # Errors
-    /// Returns closed if the runner has already stopped accepting commands.
-    pub async fn tree(&self) -> Result<SessionTree, RuntimeError> {
+    /// Rejects a stale run identity or a closed session.
+    pub async fn cancel(&self, run_id: &RunId) -> Result<Run, SessionError> {
         let (reply, receive) = oneshot::channel();
-        self.send(Command::Tree { reply }).await?;
-        receive.await.map_err(|_| RuntimeError::Closed)?
+        self.send(Command::Cancel {
+            run_id: run_id.clone(),
+            reply,
+        })
+        .await?;
+        receive.await.map_err(|_| SessionError::Closed)?
     }
 
-    /// Moves the active cursor to a valid complete-message boundary while idle.
+    /// Reads the complete immutable conversation tree without waiting for execution.
     ///
-    /// Passing `None` selects an empty context and preserves all prior branches.
     /// # Errors
-    /// Rejects busy sessions, invalid boundaries, storage failure, or closure.
-    pub async fn navigate(&self, entry: Option<EntryId>) -> Result<(), RuntimeError> {
+    /// Returns [`SessionError::Closed`] if the owner has stopped accepting commands.
+    pub async fn tree(&self, include_items: bool) -> Result<SessionTreeView, SessionError> {
         let (reply, receive) = oneshot::channel();
-        self.send(Command::Navigate { entry, reply }).await?;
-        receive.await.map_err(|_| RuntimeError::Closed)?
+        self.send(Command::Tree {
+            include_items,
+            reply,
+        })
+        .await?;
+        receive.await.map_err(|_| SessionError::Closed)?
     }
 
-    /// Selects a prior entry as the parent of the next accepted run.
+    /// Queries loaded `AGENTS.md` instructions, skills, prompt templates, and tool declarations.
     ///
     /// # Errors
-    /// Rejects busy sessions, incomplete tool groups, unknown entries, or closure.
-    pub async fn branch(&self, entry: EntryId) -> Result<(), RuntimeError> {
-        self.navigate(Some(entry)).await
+    /// Returns [`SessionError::Closed`] when the owner no longer accepts requests.
+    pub async fn resources(&self) -> Result<SessionResources, SessionError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::Resources { reply }).await?;
+        receive.await.map_err(|_| SessionError::Closed)?
     }
 
-    /// Commits a supplied summary while retaining complete original history.
+    /// Moves the active branch pointer to a complete-message boundary while idle (`None` for empty).
     ///
-    /// The retained boundary must preserve complete tool-call/result groups.
     /// # Errors
-    /// Rejects active runs, invalid boundaries, empty summaries, or storage failure.
+    /// Rejects busy sessions, unknown items, invalid tool boundaries, or storage failure.
+    pub async fn checkout(
+        &self,
+        item_id: Option<ItemId>,
+    ) -> Result<(Option<ItemId>, Sequence), SessionError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::Checkout { item_id, reply }).await?;
+        receive.await.map_err(|_| SessionError::Closed)?
+    }
+
+    /// Compacts active context while preserving complete original history in the log.
+    ///
+    /// When `summary` is `None`, the configured model summarizes the compacted prefix.
+    /// When `retained_from_item_id` is `None`, the latest safe user boundary is selected.
+    ///
+    /// # Errors
+    /// Rejects active runs, invalid boundaries, blank summaries, or storage failure.
     pub async fn compact(
         &self,
-        summary: String,
-        retained_from: EntryId,
-    ) -> Result<ContextProjection, RuntimeError> {
+        summary: Option<String>,
+        retained_from_item_id: Option<ItemId>,
+    ) -> Result<(Item, Sequence), SessionError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::Compact {
             summary,
-            retained_from,
+            retained_from_item_id,
             reply,
         })
         .await?;
-        receive.await.map_err(|_| RuntimeError::Closed)?
+        receive.await.map_err(|_| SessionError::Closed)?
     }
 
-    /// Stops accepting commands, cancels an active run, and waits for its cleanup.
+    /// Applies partial session metadata / archive / idle-only model option updates.
     ///
     /// # Errors
-    /// Reports a runner that terminates without publishing its closed snapshot.
-    pub async fn close(&self) -> Result<(), RuntimeError> {
-        if self.snapshot().status == SessionStatus::Closed {
+    /// Returns [`SessionError::Busy`] if `patch.options` is supplied while a run is active.
+    pub async fn update_metadata(
+        &self,
+        patch: UpdateSessionRequest,
+    ) -> Result<Session, SessionError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::UpdateMetadata { patch, reply }).await?;
+        receive.await.map_err(|_| SessionError::Closed)?
+    }
+
+    /// Lists pending or all approval requests recorded in this session.
+    ///
+    /// # Errors
+    /// Returns [`SessionError::Closed`] when the owner no longer accepts requests.
+    pub async fn approvals(
+        &self,
+        status: ApprovalStatusFilter,
+    ) -> Result<Vec<ApprovalRequest>, SessionError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::Approvals { status, reply }).await?;
+        receive.await.map_err(|_| SessionError::Closed)?
+    }
+
+    /// Queries one approval request by ID.
+    ///
+    /// # Errors
+    /// Returns [`SessionError::UnknownApproval`] if the approval does not belong to this session.
+    pub async fn approval(
+        &self,
+        approval_id: &ApprovalId,
+    ) -> Result<ApprovalRequest, SessionError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::Approval {
+            approval_id: approval_id.clone(),
+            reply,
+        })
+        .await?;
+        receive.await.map_err(|_| SessionError::Closed)?
+    }
+
+    /// Resolves a pending approval request without blocking queries or execution control.
+    ///
+    /// Re-submitting the exact same decision is idempotent; a different decision returns
+    /// [`SessionError::ApprovalConflict`]; disallowed decisions return
+    /// [`SessionError::InvalidApprovalDecision`].
+    ///
+    /// # Errors
+    /// Rejects unknown, expired, conflicting, or disallowed decisions.
+    pub async fn respond_approval(
+        &self,
+        approval_id: &ApprovalId,
+        reply_body: ApprovalReply,
+    ) -> Result<ApprovalRequest, SessionError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::RespondApproval {
+            approval_id: approval_id.clone(),
+            reply_body,
+            reply,
+        })
+        .await?;
+        receive.await.map_err(|_| SessionError::Closed)?
+    }
+
+    /// Cancels any active run, closes the session owner, and releases its log write lock.
+    ///
+    /// # Errors
+    /// Reports a session task that terminated with a storage or runtime fault.
+    pub async fn close(&self) -> Result<(), SessionError> {
+        self.close_force(true).await
+    }
+
+    /// Closes the session owner; when `force == false` and a run is active, returns
+    /// [`SessionError::Busy`] without cancelling or closing.
+    ///
+    /// # Errors
+    /// Returns [`SessionError::Busy`] when `force == false` and busy, or a task fault on join.
+    pub async fn close_force(&self, force: bool) -> Result<(), SessionError> {
+        self.close_with_reason(force, SessionCloseReason::ClientClosed)
+            .await
+    }
+
+    /// Closes the session owner with an explicit [`SessionCloseReason`] emitted in `session.closed`.
+    ///
+    /// # Errors
+    /// Returns [`SessionError::Busy`] when `force == false` and busy, or a task fault on join.
+    pub async fn close_with_reason(
+        &self,
+        force: bool,
+        reason: SessionCloseReason,
+    ) -> Result<(), SessionError> {
+        if self.snapshot().session.status == SessionStatus::Closed {
             return self.task.join().await;
         }
         let (reply, receive) = oneshot::channel();
-        if self.send(Command::Close { reply }).await.is_err() {
-            return self.task.join().await;
-        }
-        if receive.await.is_err() {
-            return self.task.join().await;
-        }
-        self.task.join().await
-    }
-
-    async fn send(&self, command: Command) -> Result<(), RuntimeError> {
-        self.commands
-            .send(command)
+        if self
+            .send(Command::Close {
+                force,
+                reason,
+                reply,
+            })
             .await
-            .map_err(|_| RuntimeError::Closed)
+            .is_err()
+        {
+            return self.task.join().await;
+        }
+        match receive.await {
+            Ok(Ok(())) => self.task.join().await,
+            Ok(Err(err)) => Err(err),
+            Err(_) => self.task.join().await,
+        }
     }
 
-    /// Returns the retained concrete failure, including an SDK draft and source chain.
+    /// Returns the retained concrete failure for a run, including SDK drafts and source chains.
     ///
     /// # Errors
     /// Rejects unknown runs or a closed session task.
     pub async fn run_error(
         &self,
-        run_id: RunId,
-    ) -> Result<Option<std::sync::Arc<crate::SessionError>>, RuntimeError> {
+        run_id: &RunId,
+    ) -> Result<Option<Arc<SessionError>>, SessionError> {
         let (reply, receive) = oneshot::channel();
-        self.send(Command::Error { run_id, reply }).await?;
-        receive.await.map_err(|_| RuntimeError::Closed)?
+        self.send(Command::Error {
+            run_id: run_id.clone(),
+            reply,
+        })
+        .await?;
+        receive.await.map_err(|_| SessionError::Closed)?
     }
-    /// Reads the committed active context and source mapping.
+
+    /// Reads the committed active context projection and source mapping.
+    ///
     /// # Errors
-    /// Returns closed when the owner no longer accepts requests.
-    pub async fn projection(&self) -> Result<ContextProjection, RuntimeError> {
+    /// Returns [`SessionError::Closed`] when the owner no longer accepts requests.
+    pub async fn projection(&self) -> Result<ContextProjection, SessionError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::Projection { reply }).await?;
-        receive.await.map_err(|_| RuntimeError::Closed)?
+        receive.await.map_err(|_| SessionError::Closed)?
     }
+
     /// Lists accepted inputs not yet materialized in history.
+    ///
     /// # Errors
-    /// Returns closed when the owner no longer accepts requests.
-    pub async fn pending_inputs(&self) -> Result<Vec<PromptInput>, RuntimeError> {
+    /// Returns [`SessionError::Closed`] when the owner no longer accepts requests.
+    pub async fn pending_inputs(&self) -> Result<Vec<Input>, SessionError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::Pending { reply }).await?;
-        receive.await.map_err(|_| RuntimeError::Closed)?
+        receive.await.map_err(|_| SessionError::Closed)?
     }
-    /// Reads loaded settings and resource metadata without accessing execution state.
+
+    /// Reads the loaded prompt snapshot (system prompt, instruction sources, and skill catalog).
+    ///
     /// # Errors
-    /// Returns closed when the owner no longer accepts requests.
-    pub async fn resources(
-        &self,
-    ) -> Result<(crate::WorkspaceOptions, crate::PromptSnapshot), RuntimeError> {
+    /// Returns [`SessionError::Closed`] when the owner no longer accepts requests.
+    pub async fn prompt_snapshot(&self) -> Result<PromptSnapshot, SessionError> {
         let (reply, receive) = oneshot::channel();
-        self.send(Command::Resources { reply }).await?;
-        receive.await.map_err(|_| RuntimeError::Closed)?
+        self.send(Command::PromptSnapshot { reply }).await?;
+        receive.await.map_err(|_| SessionError::Closed)?
     }
-    /// Replaces options for subsequent runs while idle.
+
+    /// Replaces model generation options for subsequent runs while idle.
+    ///
     /// # Errors
     /// Rejects busy or closed sessions.
-    pub async fn set_options(&self, options: rpi_ai::RequestOptions) -> Result<(), RuntimeError> {
+    pub async fn set_options(&self, options: RequestOptions) -> Result<(), SessionError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::Options { options, reply }).await?;
-        receive.await.map_err(|_| RuntimeError::Closed)?
+        receive.await.map_err(|_| SessionError::Closed)?
     }
-    /// Discards queued Core inputs; their durable acceptance remains inspectable.
-    /// # Errors
-    /// Rejects a stale run or a closed session.
-    pub async fn clear_inputs(&self, run_id: RunId) -> Result<(), RuntimeError> {
-        let (reply, receive) = oneshot::channel();
-        self.send(Command::Clear { run_id, reply }).await?;
-        receive.await.map_err(|_| RuntimeError::Closed)?
+
+    async fn send(&self, command: Command) -> Result<(), SessionError> {
+        self.commands
+            .send(command)
+            .await
+            .map_err(|_| SessionError::Closed)
     }
+
     #[cfg(test)]
-    pub(crate) async fn fail_at(&self, sequence: u64) -> Result<(), RuntimeError> {
+    pub(crate) async fn fail_at(&self, sequence: u64) -> Result<(), SessionError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::FailAt { sequence, reply }).await?;
-        receive.await.map_err(|_| RuntimeError::Closed)?
+        receive.await.map_err(|_| SessionError::Closed)?
     }
 }

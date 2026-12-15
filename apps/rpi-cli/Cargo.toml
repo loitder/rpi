@@ -24,6 +24,7 @@ rpi-ai = { path = "../../crates/rpi-ai" }
 rpi-agent = { path = "../../crates/rpi-agent" }
 rpi-harness = { path = "../../crates/rpi-harness" }
 rpi-protocol = { path = "../../crates/rpi-protocol" }
+rpi-server = { path = "../../crates/rpi-server" }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["signal"] }

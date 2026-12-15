@@ -6,9 +6,9 @@ use crate::{
     session::{plain_message, plain_messages},
 };
 use rpi_agent::{
-    AgentContext, AgentHooks, AgentMessage, AgentToolResult, AgentTurnContext, BoxFuture,
-    CancellationToken, HookError, ModelRetryContext, ModelRetryDecision, NextTurnUpdate,
-    RequestContext, RequestUpdate, ToolCallContext, ToolCallDecision, TurnDecision, TurnOutcome,
+    AgentContext, AgentHooks, AgentMessage, AgentToolResult, BoxFuture, CancellationToken,
+    HookError, ModelRetryContext, ModelRetryDecision, NextStepUpdate, RequestContext,
+    RequestUpdate, StepContext, StepDecision, StepOutcome, ToolCallContext, ToolCallDecision,
 };
 use rpi_ai::{Client, Message};
 use std::sync::Arc;
@@ -21,6 +21,7 @@ pub(crate) struct SessionPolicy {
     port: crate::execution::RunPort,
     context_budget: Option<usize>,
 }
+
 impl SessionPolicy {
     pub fn new(
         client: Client,
@@ -29,7 +30,7 @@ impl SessionPolicy {
         run: Arc<RunPolicy>,
     ) -> Self {
         Self {
-            run: run.clone(),
+            run,
             extensions: crate::extensions::hooks(settings),
             compaction: settings.auto_compact.then(|| {
                 AutoCompact::new(
@@ -38,19 +39,20 @@ impl SessionPolicy {
                     settings
                         .context_budget
                         .expect("validated compaction budget"),
-                    run,
                 )
             }),
             port,
             context_budget: settings.context_budget,
         }
     }
+
     async fn gate(&self) -> Result<(), HookError> {
         self.port
             .check()
             .await
             .map_err(|error| HookError::new(error.to_string()).with_source(error))
     }
+
     async fn guard_update(
         &self,
         update: RequestUpdate,
@@ -79,11 +81,11 @@ fn plain_context(context: AgentContext) -> AgentContext {
     context.with_messages(messages)
 }
 
-fn plain_turn(mut context: AgentTurnContext) -> AgentTurnContext {
+fn plain_step(mut context: StepContext) -> StepContext {
     context.context = plain_context(context.context);
     context.new_messages = plain_messages(context.new_messages);
-    if let TurnOutcome::Failed(error) = context.outcome {
-        context.outcome = TurnOutcome::Failed(error.map_messages(plain_message));
+    if let StepOutcome::Failed(error) = context.outcome {
+        context.outcome = StepOutcome::Failed(error.map_messages(plain_message));
     }
     context
 }
@@ -117,6 +119,7 @@ impl AgentHooks for SessionPolicy {
             Ok(decision)
         })
     }
+
     fn prepare_request(
         &self,
         mut context: RequestContext,
@@ -127,7 +130,6 @@ impl AgentHooks for SessionPolicy {
             let normalized = plain_context(context.context.clone());
             let changed = normalized.messages() != context.context.messages();
             context.context = normalized.clone();
-            self.run.reserve_request()?;
             let effective_before = context.context.clone();
             let base = context.clone();
             let mut update = self
@@ -156,6 +158,7 @@ impl AgentHooks for SessionPolicy {
             Ok(update)
         })
     }
+
     fn before_tool_call(
         &self,
         context: ToolCallContext,
@@ -184,6 +187,7 @@ impl AgentHooks for SessionPolicy {
                 .map_err(|error| HookError::new(error.to_string()).with_source(error))
         })
     }
+
     fn after_tool_call(
         &self,
         context: ToolCallContext,
@@ -193,6 +197,7 @@ impl AgentHooks for SessionPolicy {
         self.extensions
             .after_tool_call(plain_tool(context), result, cancellation)
     }
+
     fn transform_context(
         &self,
         messages: Vec<AgentMessage>,
@@ -205,6 +210,7 @@ impl AgentHooks for SessionPolicy {
                 .map(plain_messages)
         })
     }
+
     fn convert_to_llm(
         &self,
         messages: Vec<AgentMessage>,
@@ -231,22 +237,26 @@ impl AgentHooks for SessionPolicy {
             Ok(converted)
         })
     }
-    fn finish_turn(
+
+    fn finish_step(
         &self,
-        context: AgentTurnContext,
+        context: StepContext,
         cancellation: CancellationToken,
-    ) -> BoxFuture<'_, Result<TurnDecision, HookError>> {
+    ) -> BoxFuture<'_, Result<StepDecision, HookError>> {
         self.extensions
-            .finish_turn(plain_turn(context), cancellation)
+            .finish_step(plain_step(context), cancellation)
     }
-    fn prepare_next_turn(
+
+    fn prepare_next_step(
         &self,
-        context: AgentTurnContext,
+        context: StepContext,
         cancellation: CancellationToken,
-    ) -> BoxFuture<'_, Result<NextTurnUpdate, HookError>> {
+    ) -> BoxFuture<'_, Result<NextStepUpdate, HookError>> {
         Box::pin(async move {
             self.gate().await?;
-            let context = plain_turn(context);
+            // Enforce max_steps strictly by 1-based step index; in-step retries never reach here.
+            self.run.check_next_step(context.step_index)?;
+            let context = plain_step(context);
             let snapshot = self
                 .port
                 .context()
@@ -255,7 +265,7 @@ impl AgentHooks for SessionPolicy {
             let base = snapshot.request;
             let mut update = self
                 .extensions
-                .prepare_next_turn(context, cancellation)
+                .prepare_next_step(context, cancellation)
                 .await?;
             self.gate().await?;
             update.request = self.guard_update(update.request, base).await?;

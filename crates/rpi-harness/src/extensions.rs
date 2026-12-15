@@ -1,8 +1,8 @@
 use crate::{WorkspaceOptions, tools};
 use rpi_agent::{
-    AgentHooks, AgentMessage, AgentToolResult, AgentTurnContext, BoxFuture, CancellationToken,
-    HookError, ModelRetryContext, ModelRetryDecision, NextTurnUpdate, NoHooks, RegisteredTool,
-    RequestContext, RequestUpdate, ToolCallContext, ToolCallDecision, TurnDecision,
+    AgentHooks, AgentMessage, AgentToolResult, BoxFuture, CancellationToken, HookError,
+    ModelRetryContext, ModelRetryDecision, NextStepUpdate, NoHooks, RegisteredTool, RequestContext,
+    RequestUpdate, StepContext, StepDecision, ToolCallContext, ToolCallDecision,
 };
 use rpi_ai::Message;
 use std::sync::Arc;
@@ -202,20 +202,20 @@ impl AgentHooks for HookChain {
         })
     }
 
-    fn finish_turn(
+    fn finish_step(
         &self,
-        context: AgentTurnContext,
+        context: StepContext,
         cancellation: CancellationToken,
-    ) -> BoxFuture<'_, Result<TurnDecision, HookError>> {
+    ) -> BoxFuture<'_, Result<StepDecision, HookError>> {
         Box::pin(async move {
-            let mut decision = TurnDecision::Default;
+            let mut decision = StepDecision::Default;
             for hook in &self.hooks {
                 match hook
-                    .finish_turn(context.clone(), cancellation.clone())
+                    .finish_step(context.clone(), cancellation.clone())
                     .await?
                 {
-                    TurnDecision::End => return Ok(TurnDecision::End),
-                    TurnDecision::Continue => decision = TurnDecision::Continue,
+                    StepDecision::End => return Ok(StepDecision::End),
+                    StepDecision::Continue => decision = StepDecision::Continue,
                     _ => {}
                 }
             }
@@ -223,16 +223,16 @@ impl AgentHooks for HookChain {
         })
     }
 
-    fn prepare_next_turn(
+    fn prepare_next_step(
         &self,
-        mut context: AgentTurnContext,
+        mut context: StepContext,
         cancellation: CancellationToken,
-    ) -> BoxFuture<'_, Result<NextTurnUpdate, HookError>> {
+    ) -> BoxFuture<'_, Result<NextStepUpdate, HookError>> {
         Box::pin(async move {
-            let mut result = NextTurnUpdate::default();
+            let mut result = NextStepUpdate::default();
             for hook in &self.hooks {
                 let update = hook
-                    .prepare_next_turn(context.clone(), cancellation.clone())
+                    .prepare_next_step(context.clone(), cancellation.clone())
                     .await?;
                 if let Some(value) = &update.request.context {
                     context.context = value.clone();

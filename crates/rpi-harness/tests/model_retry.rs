@@ -2,8 +2,8 @@
 mod common;
 use common::Fixture;
 use rpi_agent::{
-    AgentHooks, AgentTurnContext, BoxFuture, CancellationToken, HookError, RequestContext,
-    RequestUpdate, TurnDecision, TurnOutcome,
+    AgentHooks, BoxFuture, CancellationToken, HookError, RequestContext, RequestUpdate,
+    StepContext, StepDecision, StepOutcome,
 };
 use rpi_ai::{
     ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderOptions, StopReason,
@@ -13,7 +13,7 @@ use rpi_ai::{
     stream::AdapterEvent,
 };
 use rpi_harness::{Extension, WorkspaceOptions};
-use rpi_protocol::{DisplayEvent, PromptInput, RunOutcome};
+use rpi_protocol::{Input, RunStatus, ServerEventPayload};
 use std::sync::Arc;
 use tokio::sync::Notify;
 
@@ -90,10 +90,8 @@ async fn session(
     )
 }
 
-fn input() -> PromptInput {
-    PromptInput {
-        text: "complete the task".into(),
-    }
+fn input() -> Input {
+    Input::from("complete the task")
 }
 
 fn failure(kind: StreamErrorKind) -> Vec<ScriptStep> {
@@ -123,8 +121,8 @@ async fn retry_after_a_tool_batch_preserves_exactly_once_side_effects() {
         .prompt(input(), CancellationToken::new())
         .await
         .unwrap();
-    assert_eq!(result.outcome, RunOutcome::Completed);
-    assert_eq!(result.model_requests, 3);
+    assert_eq!(result.status, RunStatus::Completed);
+    assert_eq!(result.step_count, 2);
     assert_eq!(adapter.calls(), 3);
     assert_eq!(
         std::fs::read_to_string(root.path().join("executions")).unwrap(),
@@ -137,8 +135,14 @@ async fn retry_after_a_tool_batch_preserves_exactly_once_side_effects() {
     assert_eq!(session.history().len(), 4);
     let mut retries = 0;
     while let Ok(event) = events.try_recv() {
-        if let DisplayEvent::ModelRetry { retry, .. } = event {
-            assert_eq!(retry, 1);
+        if let ServerEventPayload::StepRetrying {
+            step_index,
+            attempt,
+            ..
+        } = event
+        {
+            assert_eq!(step_index, 2);
+            assert_eq!(attempt, 1);
             retries += 1;
         }
     }
@@ -164,8 +168,9 @@ async fn a_failed_draft_is_discarded_before_retry_without_executing_its_tools() 
         .prompt(input(), CancellationToken::new())
         .await
         .unwrap();
-    assert_eq!(result.text, "safe answer");
-    assert_eq!(result.model_requests, 2);
+    assert_eq!(result.output_text.as_deref(), Some("safe answer"));
+    assert_eq!(result.step_count, 1);
+    assert_eq!(adapter.calls(), 2);
     assert!(!root.path().join("must-not-exist").exists());
     assert_eq!(session.history().len(), 2);
     assert_eq!(
@@ -179,15 +184,15 @@ async fn a_failed_draft_is_discarded_before_retry_without_executing_its_tools() 
 }
 
 #[tokio::test]
-async fn retry_limit_and_total_request_budget_both_bound_attempts() {
-    for (retries, limit, expected) in [(2, 10, 3), (10, 2, 2), (0, 10, 1)] {
+async fn retry_limit_bounds_in_step_attempts_without_consuming_max_steps() {
+    for (retries, max_steps, expected_calls) in [(2, 1, 3), (0, 10, 1)] {
         let root = tempfile::tempdir().unwrap();
         let mut settings = unrestricted_workspace(root.path());
         settings.model_retries = retries;
-        settings.max_model_requests = limit;
+        settings.max_steps = max_steps;
         let (mut session, adapter) = session(
             settings,
-            (0..4).map(|_| failure(StreamErrorKind::Http)).collect(),
+            (0..5).map(|_| failure(StreamErrorKind::Http)).collect(),
         )
         .await;
         assert!(
@@ -198,11 +203,11 @@ async fn retry_limit_and_total_request_budget_both_bound_attempts() {
         );
         assert_eq!(
             adapter.calls(),
-            expected,
-            "retries={retries}, limit={limit}"
+            expected_calls,
+            "retries={retries}, max_steps={max_steps}"
         );
-        assert_eq!(session.last_run().unwrap().model_requests, expected);
-        assert_eq!(session.last_run().unwrap().outcome, RunOutcome::Failed);
+        assert_eq!(session.last_run().unwrap().step_count, 1);
+        assert_eq!(session.last_run().unwrap().status, RunStatus::Failed);
     }
 }
 
@@ -236,18 +241,18 @@ async fn authentication_and_invalid_generation_failures_are_never_retried() {
 }
 
 #[derive(Debug)]
-struct FailedTurn(Arc<Notify>);
-impl AgentHooks for FailedTurn {
-    fn finish_turn(
+struct FailedStep(Arc<Notify>);
+impl AgentHooks for FailedStep {
+    fn finish_step(
         &self,
-        context: AgentTurnContext,
+        context: StepContext,
         _: CancellationToken,
-    ) -> BoxFuture<'_, Result<TurnDecision, HookError>> {
+    ) -> BoxFuture<'_, Result<StepDecision, HookError>> {
         Box::pin(async move {
-            if matches!(context.outcome, TurnOutcome::Failed(_)) {
+            if matches!(context.outcome, StepOutcome::Failed(_)) {
                 self.0.notify_one();
             }
-            Ok(TurnDecision::Default)
+            Ok(StepDecision::Default)
         })
     }
 }
@@ -258,8 +263,8 @@ async fn cancellation_during_retry_backoff_ends_without_another_request() {
     let mut settings = unrestricted_workspace(root.path());
     settings.model_retries = 5;
     let failed = Arc::new(Notify::new());
-    let mut extension = Extension::new("notify failed turn");
-    extension.hooks = Some(Arc::new(FailedTurn(failed.clone())));
+    let mut extension = Extension::new("notify failed step");
+    extension.hooks = Some(Arc::new(FailedStep(failed.clone())));
     settings.extensions.push(extension);
     let (mut session, adapter) = session(
         settings,
@@ -273,7 +278,7 @@ async fn cancellation_during_retry_backoff_ends_without_another_request() {
         cancellation.cancel();
     };
     let (result, _) = tokio::join!(run, cancel);
-    assert_eq!(result.unwrap().outcome, RunOutcome::Cancelled);
+    assert_eq!(result.unwrap().status, RunStatus::Cancelled);
     assert_eq!(adapter.calls(), 1);
 }
 
@@ -310,7 +315,7 @@ async fn cooperative_cancellation_while_awaiting_a_request_hook_is_a_cancelled_r
         cancellation.cancel();
     };
     let (result, _) = tokio::join!(run, cancel);
-    assert_eq!(result.unwrap().outcome, RunOutcome::Cancelled);
+    assert_eq!(result.unwrap().status, RunStatus::Cancelled);
     assert_eq!(adapter.calls(), 0);
     assert_eq!(session.history().len(), 1);
 }

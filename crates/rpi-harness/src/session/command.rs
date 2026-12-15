@@ -1,29 +1,58 @@
-use crate::{
-    ContextProjection, PromptSnapshot, RuntimeError, SessionError, SessionTree, WorkspaceOptions,
-};
+use crate::{ContextProjection, ItemQuery, PromptSnapshot, SessionError};
 use rpi_ai::RequestOptions;
-use rpi_protocol::{EntryId, PromptInput, RunId, RunResult};
+use rpi_protocol::{
+    ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, Input, InputDelivery, Item,
+    ItemId, ListPage, Run, RunId, Sequence, Session, SessionCloseReason, SessionResources,
+    SessionTreeView, SortOrder, StepSummary, UpdateSessionRequest,
+};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum InputQueue {
-    Steering,
-    FollowUp,
-}
-pub(crate) type Reply<T> = oneshot::Sender<Result<T, RuntimeError>>;
+pub(crate) type Reply<T> = oneshot::Sender<Result<T, SessionError>>;
+
 pub(crate) enum Command {
     RespondApproval {
-        response: rpi_protocol::ApprovalResponse,
-        reply: Reply<()>,
+        approval_id: ApprovalId,
+        reply_body: ApprovalReply,
+        reply: Reply<ApprovalRequest>,
+    },
+    Approvals {
+        status: ApprovalStatusFilter,
+        reply: Reply<Vec<ApprovalRequest>>,
+    },
+    Approval {
+        approval_id: ApprovalId,
+        reply: Reply<ApprovalRequest>,
     },
     Submit {
-        input: PromptInput,
-        reply: Reply<RunId>,
+        input: Input,
+        max_steps: Option<usize>,
+        options: Option<RequestOptions>,
+        reply: Reply<Run>,
     },
     Wait {
         run_id: RunId,
-        reply: Reply<RunResult>,
+        reply: Reply<Run>,
+    },
+    Run {
+        run_id: RunId,
+        reply: Reply<Run>,
+    },
+    Runs {
+        order: SortOrder,
+        cursor: Option<String>,
+        limit: Option<usize>,
+        reply: Reply<ListPage<Run>>,
+    },
+    Steps {
+        run_id: RunId,
+        cursor: Option<String>,
+        limit: Option<usize>,
+        reply: Reply<ListPage<StepSummary>>,
+    },
+    Items {
+        query: ItemQuery,
+        reply: Reply<ListPage<Item>>,
     },
     Error {
         run_id: RunId,
@@ -31,9 +60,9 @@ pub(crate) enum Command {
     },
     Enqueue {
         run_id: RunId,
-        input: PromptInput,
-        queue: InputQueue,
-        reply: Reply<()>,
+        input: Input,
+        delivery: InputDelivery,
+        reply: Reply<Sequence>,
     },
     Clear {
         run_id: RunId,
@@ -41,35 +70,45 @@ pub(crate) enum Command {
     },
     Cancel {
         run_id: RunId,
-        reply: Reply<()>,
+        reply: Reply<Run>,
     },
     Tree {
-        reply: Reply<SessionTree>,
+        include_items: bool,
+        reply: Reply<SessionTreeView>,
     },
     Projection {
         reply: Reply<ContextProjection>,
     },
     Pending {
-        reply: Reply<Vec<PromptInput>>,
+        reply: Reply<Vec<Input>>,
     },
     Resources {
-        reply: Reply<(WorkspaceOptions, PromptSnapshot)>,
+        reply: Reply<SessionResources>,
+    },
+    PromptSnapshot {
+        reply: Reply<PromptSnapshot>,
     },
     Options {
         options: RequestOptions,
         reply: Reply<()>,
     },
-    Navigate {
-        entry: Option<EntryId>,
-        reply: Reply<()>,
+    UpdateMetadata {
+        patch: UpdateSessionRequest,
+        reply: Reply<Session>,
+    },
+    Checkout {
+        item_id: Option<ItemId>,
+        reply: Reply<(Option<ItemId>, Sequence)>,
     },
     Compact {
-        summary: String,
-        retained_from: EntryId,
-        reply: Reply<ContextProjection>,
+        summary: Option<String>,
+        retained_from_item_id: Option<ItemId>,
+        reply: Reply<(Item, Sequence)>,
     },
     Close {
-        reply: oneshot::Sender<()>,
+        force: bool,
+        reason: SessionCloseReason,
+        reply: Reply<()>,
     },
     #[cfg(test)]
     FailAt {

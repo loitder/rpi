@@ -49,3 +49,4 @@ pub use provider::{Auth, ProviderOptions, Secret};
 pub use request::{ReasoningLevel, RequestControl, RequestOptions, ResourceLimits, ToolChoice};
 pub use stream::{AssistantStream, BlockKind, ContentDelta, StreamEvent};
 pub use tokio_util::sync::CancellationToken;
+pub use usage::Usage;

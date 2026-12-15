@@ -43,8 +43,8 @@ pub use events::{AgentEvent, EventSink, MessageStart};
 pub use execution::{ExecutionFact, ExecutionSink, ToolResultStage};
 pub use futures::future::BoxFuture;
 pub use hooks::{
-    AgentHooks, AgentTurnContext, ModelRetryContext, ModelRetryDecision, NextTurnUpdate, NoHooks,
-    RequestContext, RequestUpdate, ToolCallContext, ToolCallDecision, TurnDecision,
+    AgentHooks, ModelRetryContext, ModelRetryDecision, NextStepUpdate, NoHooks, RequestContext,
+    RequestUpdate, StepContext, StepDecision, ToolCallContext, ToolCallDecision,
 };
 pub use input::AgentInput;
 pub use r#loop::AgentLoopRequest;
@@ -55,4 +55,4 @@ pub use tool::{
     AgentToolResult, DynamicTool, RegisteredTool, Tool, ToolContext, ToolExecutionMode,
     ToolUpdateSink,
 };
-pub use types::{AgentContext, AgentMessage, RunOutcome, RunResult, TurnOutcome};
+pub use types::{AgentContext, AgentMessage, LoopOutcome, RunResult, StepOutcome};

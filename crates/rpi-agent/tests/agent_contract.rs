@@ -3,7 +3,7 @@ mod common;
 use common::*;
 use rpi_agent::{
     Agent, AgentContext, AgentErrorKind, AgentEvent, AgentMessage, AgentOptions, AgentToolResult,
-    BoxFuture, CancellationToken, EventSink, MessageStart, RunOutcome, SubscriberError, ToolError,
+    BoxFuture, CancellationToken, EventSink, LoopOutcome, MessageStart, SubscriberError, ToolError,
     ToolExecutionMode, ToolScheduling,
 };
 use rpi_ai::{
@@ -46,16 +46,13 @@ async fn tool_loop_events_are_ordered_and_state_is_already_updated() {
     assert!(!agent.state().is_running());
     assert!(agent.state().pending_tool_calls().is_empty());
     let events = recorder.0.lock().unwrap();
-    assert!(matches!(events.first().unwrap().0, AgentEvent::AgentStart));
+    assert!(matches!(events.first().unwrap().0, AgentEvent::RunStart));
     assert!(matches!(
         events.last().unwrap().0,
-        AgentEvent::AgentEnd(Ok(_))
+        AgentEvent::RunEnd(Ok(_))
     ));
     for (event, state) in events.iter() {
-        assert_eq!(
-            state.is_running(),
-            !matches!(event, AgentEvent::AgentEnd(_))
-        );
+        assert_eq!(state.is_running(), !matches!(event, AgentEvent::RunEnd(_)));
         match event {
             AgentEvent::MessageEnd(message) => {
                 assert_eq!(state.context().messages().last(), Some(message));
@@ -335,7 +332,7 @@ async fn failed_stream_keeps_sdk_draft_without_committing_or_executing_it() {
     );
     assert!(matches!(
         events.last().unwrap().0,
-        AgentEvent::AgentEnd(Err(_))
+        AgentEvent::RunEnd(Err(_))
     ));
 }
 
@@ -376,7 +373,7 @@ async fn cancellation_during_stream_returns_draft_without_failed_history() {
         .events(&events)
         .await
         .unwrap();
-    assert_eq!(result.outcome, RunOutcome::Cancelled);
+    assert_eq!(result.outcome, LoopOutcome::Cancelled);
     assert_eq!(result.new_messages, [user("go")]);
     assert!(agent.state().error().is_none());
     assert!(
@@ -419,7 +416,7 @@ async fn sequential_cancellation_settles_unstarted_calls_and_awaits_active_tool(
         .cancellation(CancellationToken::new())
         .await
         .unwrap();
-    assert_eq!(result.outcome, RunOutcome::Cancelled);
+    assert_eq!(result.outcome, LoopOutcome::Cancelled);
     assert_eq!(executed.load(Ordering::SeqCst), 1);
     assert_eq!(adapter.calls(), 1);
     let results = tool_results(&result.new_messages);

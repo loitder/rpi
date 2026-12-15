@@ -1,9 +1,10 @@
 use crate::{args::nonblank, error::invalid, sessions::SessionSource};
 use clap::{CommandFactory, Parser, Subcommand};
-use rpi_harness::{
-    ContextProjection, PromptTemplate, Runtime, SessionHandle, SessionTree, SessionView, Skill,
+use rpi_harness::{PromptTemplate, Runtime, SessionHandle, SessionView, Skill};
+use rpi_protocol::{
+    ApprovalDecision, ApprovalId, ApprovalReply, ApprovalRequest, Input as ProtocolInput, Item,
+    ItemId, RunId, SessionId, SessionTreeView,
 };
-use rpi_protocol::{EntryId, PromptInput, RunId, SessionId};
 
 #[derive(Debug, Parser)]
 #[command(name = "/", disable_help_flag = true, disable_help_subcommand = true)]
@@ -16,9 +17,9 @@ struct Schema {
 enum Slash {
     /// Show pending tool approval requests
     Approvals,
-    /// Resolve a pending request: once, session, deny or cancel
+    /// Resolve a pending request: allow-once (once), allow-session (session), deny, or cancel-run (cancel)
     Approve {
-        id: String,
+        id: ApprovalId,
         decision: ApprovalChoice,
         #[arg(default_value = "", allow_hyphen_values = true)]
         reason: String,
@@ -29,11 +30,12 @@ enum Slash {
     Resume { session: SessionId },
     /// Show committed history and branches
     Tree,
-    /// Continue from ENTRY, or root
-    Branch { entry: String },
-    /// Commit SUMMARY and retain history starting at ENTRY
+    /// Check out ITEM (or root) as the active branch head
+    #[command(alias = "branch")]
+    Checkout { item: String },
+    /// Commit SUMMARY and retain history starting at ITEM
     Compact {
-        entry: EntryId,
+        item: ItemId,
         #[arg(value_parser = nonblank, allow_hyphen_values = true)]
         summary: String,
     },
@@ -138,8 +140,8 @@ fn field(text: &str) -> (&str, &str) {
 }
 
 pub(crate) enum Outcome {
-    Approvals(Vec<rpi_protocol::ApprovalRequest>),
-    ApprovalResponded(rpi_protocol::ApprovalId),
+    Approvals(Vec<ApprovalRequest>),
+    ApprovalResponded(ApprovalId),
     Started {
         session_id: SessionId,
         run_id: RunId,
@@ -148,13 +150,13 @@ pub(crate) enum Outcome {
     Queued(RunId),
     Cancelled(RunId),
     Switched(SessionHandle),
-    Snapshot(SessionView),
-    Branched(SessionView),
-    Tree(SessionTree),
+    Snapshot(Box<SessionView>),
+    CheckedOut(Box<SessionView>),
+    Tree(SessionTreeView),
     Compacted {
-        entry: EntryId,
-        projection: ContextProjection,
-        snapshot: SessionView,
+        item: ItemId,
+        compaction_item: Box<Item>,
+        snapshot: Box<SessionView>,
     },
     Skills(Vec<Skill>),
     Templates(Vec<PromptTemplate>),
@@ -179,49 +181,50 @@ pub(crate) async fn execute(
             decision,
             reason,
         } => {
-            let request_id = rpi_protocol::ApprovalId(id);
             handle
-                .respond_approval(rpi_protocol::ApprovalResponse {
-                    request_id: request_id.clone(),
-                    decision: decision.into(),
-                    reason: (!reason.is_empty()).then_some(reason),
-                })
+                .respond_approval(
+                    &id,
+                    ApprovalReply {
+                        decision: decision.into(),
+                        reason: (!reason.is_empty()).then_some(reason),
+                    },
+                )
                 .await?;
-            Outcome::ApprovalResponded(request_id)
+            Outcome::ApprovalResponded(id)
         }
         Slash::Exit => Outcome::ExitRequested,
         Slash::Help => Outcome::Help(Schema::command().render_long_help().to_string()),
-        Slash::Status => Outcome::Snapshot(handle.snapshot()),
+        Slash::Status => Outcome::Snapshot(Box::new(handle.snapshot())),
         Slash::Cancel => {
             let run = active(handle)?;
-            handle.cancel(run).await?;
+            handle.cancel(&run).await?;
             Outcome::Cancelled(run)
         }
         Slash::FollowUp { text } => {
             let run = active(handle)?;
-            handle.follow_up(run, PromptInput { text }).await?;
+            handle.follow_up(&run, ProtocolInput::text(text)).await?;
             Outcome::Queued(run)
         }
         Slash::New => Outcome::Switched(source.open(runtime, None).await?),
         Slash::Resume { session } => {
-            Outcome::Switched(source.open(runtime, Some(&session.0)).await?)
+            Outcome::Switched(source.open(runtime, Some(session.as_str())).await?)
         }
-        Slash::Tree => Outcome::Tree(handle.tree().await?),
-        Slash::Branch { entry } => {
-            let entry = if entry == "root" {
+        Slash::Tree => Outcome::Tree(handle.tree(false).await?),
+        Slash::Checkout { item } => {
+            let item = if item == "root" {
                 None
             } else {
-                Some(entry.parse()?)
+                Some(item.parse()?)
             };
-            handle.navigate(entry).await?;
-            Outcome::Branched(handle.snapshot())
+            handle.checkout(item).await?;
+            Outcome::CheckedOut(Box::new(handle.snapshot()))
         }
-        Slash::Compact { entry, summary } => {
-            let projection = handle.compact(summary, entry).await?;
+        Slash::Compact { item, summary } => {
+            let (compaction_item, _) = handle.compact(Some(summary), Some(item.clone())).await?;
             Outcome::Compacted {
-                entry,
-                projection,
-                snapshot: handle.snapshot(),
+                item,
+                compaction_item: Box::new(compaction_item),
+                snapshot: Box::new(handle.snapshot()),
             }
         }
         Slash::Skills => Outcome::Skills(source.resources.skills.clone()),
@@ -258,39 +261,45 @@ fn active(handle: &SessionHandle) -> anyhow::Result<RunId> {
     handle
         .watch()
         .borrow()
-        .active_run
+        .session
+        .active_run_id
+        .clone()
         .ok_or_else(|| invalid("no active run").into())
 }
 
 async fn submit(handle: &SessionHandle, text: String) -> anyhow::Result<Outcome> {
-    let input = PromptInput { text };
-    let active = handle.watch().borrow().active_run;
+    let input = ProtocolInput::text(text);
+    let active = handle.watch().borrow().session.active_run_id.clone();
     if let Some(run_id) = active {
-        handle.steer(run_id, input).await?;
+        handle.steer(&run_id, input).await?;
         Ok(Outcome::Steering(run_id))
     } else {
-        let run_id = handle.submit(input).await?;
+        let run = handle.submit(input).await?;
         Ok(Outcome::Started {
             session_id: handle.session_id().clone(),
-            run_id,
+            run_id: run.id,
         })
     }
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum ApprovalChoice {
-    Once,
-    Session,
+    #[value(alias = "once")]
+    AllowOnce,
+    #[value(alias = "session")]
+    AllowSession,
     Deny,
-    Cancel,
+    #[value(alias = "cancel")]
+    CancelRun,
 }
-impl From<ApprovalChoice> for rpi_protocol::ApprovalDecision {
+
+impl From<ApprovalChoice> for ApprovalDecision {
     fn from(value: ApprovalChoice) -> Self {
         match value {
-            ApprovalChoice::Once => Self::Once,
-            ApprovalChoice::Session => Self::Session,
+            ApprovalChoice::AllowOnce => Self::AllowOnce,
+            ApprovalChoice::AllowSession => Self::AllowSession,
             ApprovalChoice::Deny => Self::Deny,
-            ApprovalChoice::Cancel => Self::Cancel,
+            ApprovalChoice::CancelRun => Self::CancelRun,
         }
     }
 }
@@ -304,7 +313,7 @@ mod tests {
         let tail = "  \"code\"\n  $HOME `echo x`  ";
         for line in [
             format!("/follow-up {tail}"),
-            format!("/compact 12 {tail}"),
+            format!("/compact itm_000012 {tail}"),
             format!("/skill test {tail}"),
             format!("/template test {tail}"),
         ] {
@@ -326,7 +335,7 @@ mod tests {
         for input in [
             "/new extra",
             "/resume",
-            "/compact 1",
+            "/compact itm_000001",
             "/follow-up   ",
             "/status extra",
             "/unknown",

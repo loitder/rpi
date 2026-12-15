@@ -1,5 +1,6 @@
-use rpi_ai::{Client, Model, RequestOptions};
-use std::{path::PathBuf, time::Duration};
+use rpi_ai::{Client, Model, ReasoningLevel, RequestOptions};
+use rpi_protocol::{ModelOptionsPatch, ReasoningEffort, SessionId};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 /// Initial session configuration, validated together when the runtime creates or opens it.
 ///
@@ -13,7 +14,7 @@ use std::{path::PathBuf, time::Duration};
 ///     SessionOptions {
 ///         workspace: WorkspaceOptions {
 ///             cwd: "/path/to/project".into(),
-///             max_model_requests: 16,
+///             max_steps: 16,
 ///             ..Default::default()
 ///         },
 ///         ..SessionOptions::new(client, model)
@@ -34,6 +35,12 @@ pub struct SessionOptions {
     pub request_options: RequestOptions,
     /// Destination for new records; opening a session uses the supplied log path instead.
     pub persistence: SessionPersistence,
+    /// Optional human-readable session title.
+    pub title: Option<String>,
+    /// Initial client-supplied key-value metadata.
+    pub metadata: BTreeMap<String, String>,
+    /// Source session identity when creating a forked child session.
+    pub parent_session_id: Option<SessionId>,
 }
 
 impl SessionOptions {
@@ -50,8 +57,50 @@ impl SessionOptions {
             workspace: WorkspaceOptions::default(),
             request_options,
             persistence: SessionPersistence::default(),
+            title: None,
+            metadata: BTreeMap::new(),
+            parent_session_id: None,
         }
     }
+}
+
+/// Converts a protocol [`ReasoningEffort`] to an `rpi-ai` [`ReasoningLevel`].
+#[must_use]
+pub const fn reasoning_level_from_effort(effort: ReasoningEffort) -> ReasoningLevel {
+    match effort {
+        ReasoningEffort::Low => ReasoningLevel::Low,
+        ReasoningEffort::Medium => ReasoningLevel::Medium,
+        ReasoningEffort::High => ReasoningLevel::High,
+    }
+}
+
+/// Converts an `rpi-ai` [`ReasoningLevel`] to a protocol [`ReasoningEffort`].
+#[must_use]
+pub const fn reasoning_effort_from_level(level: ReasoningLevel) -> ReasoningEffort {
+    match level {
+        ReasoningLevel::Low => ReasoningEffort::Low,
+        ReasoningLevel::Medium => ReasoningEffort::Medium,
+        ReasoningLevel::High => ReasoningEffort::High,
+    }
+}
+
+/// Applies a protocol [`ModelOptionsPatch`] onto an existing `rpi-ai` [`RequestOptions`].
+#[must_use]
+pub fn apply_model_options_patch(
+    base: &RequestOptions,
+    patch: &ModelOptionsPatch,
+) -> RequestOptions {
+    let mut updated = base.clone();
+    if let Some(temperature) = patch.temperature {
+        updated.temperature = Some(temperature);
+    }
+    if let Some(max_tokens) = patch.max_tokens {
+        updated.max_tokens = Some(max_tokens);
+    }
+    if let Some(reasoning) = patch.reasoning {
+        updated.reasoning = Some(reasoning_level_from_effort(reasoning));
+    }
+    updated
 }
 
 /// Destination for a newly created conversation's records.
@@ -72,11 +121,12 @@ pub struct WorkspaceOptions {
     pub permissions: crate::PermissionOptions,
     /// Base directory for tools and ancestor AGENTS discovery.
     pub cwd: PathBuf,
-    /// Maximum model request preparations per run, including retries and summaries;
+    /// Maximum model-inference + tool-batch steps per run (excluding in-step transient retries);
     /// defaults to 32.
-    pub max_model_requests: usize,
-    /// Additional attempts per failed model generation, default zero.
-    /// Only transient stream failures are retried; tool execution is never replayed.
+    pub max_steps: usize,
+    /// Additional attempts per failed model generation within a step, default zero.
+    /// Only transient stream failures are retried; tool execution is never replayed and
+    /// retries do not consume `max_steps`.
     pub model_retries: usize,
     /// Default and maximum wall time for a bash call, default 120 seconds.
     pub bash_timeout: Duration,
@@ -106,7 +156,7 @@ impl WorkspaceOptions {
         Self {
             permissions: crate::PermissionOptions::default(),
             cwd: cwd.into(),
-            max_model_requests: 32,
+            max_steps: 32,
             model_retries: 0,
             bash_timeout: Duration::from_secs(120),
             max_output_bytes: 32 * 1024,

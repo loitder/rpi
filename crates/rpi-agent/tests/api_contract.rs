@@ -4,8 +4,8 @@ use common::*;
 use rpi_agent::{
     Agent, AgentContext, AgentErrorKind, AgentEvent, AgentHooks, AgentInput, AgentMessage,
     AgentOptions, AgentState, AgentToolResult, BoxFuture, CancellationToken, DynamicTool,
-    EventSink, ExecutionCommitError, ExecutionFact, ExecutionSink, HookError, RegisteredTool,
-    RequestContext, RequestUpdate, RunOutcome, SubscriberError, Tool, ToolContext, ToolError,
+    EventSink, ExecutionCommitError, ExecutionFact, ExecutionSink, HookError, LoopOutcome,
+    RegisteredTool, RequestContext, RequestUpdate, SubscriberError, Tool, ToolContext, ToolError,
 };
 use rpi_ai::StopReason;
 use schemars::JsonSchema;
@@ -137,7 +137,7 @@ async fn run_dependencies_expire_but_explicit_hook_updates_and_history_persist()
     cancellation.cancel();
 
     let result = agent.prompt("two").await.unwrap();
-    assert_eq!(result.outcome, RunOutcome::Completed);
+    assert_eq!(result.outcome, LoopOutcome::Completed);
     assert_eq!(defaults.calls.load(Ordering::SeqCst), 1);
     assert_eq!(override_hook.calls.load(Ordering::SeqCst), 1);
     assert_eq!(owner.facts.load(Ordering::SeqCst), facts);
@@ -168,7 +168,7 @@ async fn rejected_owner_does_not_poison_the_next_run_or_its_default_sink() {
     assert!(agent.state().error().is_some());
 
     let result = agent.prompt("accepted").await.unwrap();
-    assert_eq!(result.outcome, RunOutcome::Completed);
+    assert_eq!(result.outcome, LoopOutcome::Completed);
     assert_eq!(owner.facts.load(Ordering::SeqCst), 1);
     assert_eq!(adapter.calls(), 1);
     assert_eq!(

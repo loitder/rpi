@@ -3,32 +3,22 @@ use ratatui::{
     style::{Color, Style},
     text::Line,
 };
-use rpi_ai::{ToolCall, ToolResultMessage};
-use rpi_protocol::{EntryId, RunId};
-use serde_json::Value;
-
-/// A snapshot without source identities can still be displayed, but its local
-/// positions must never collide with durable entry identities.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Source {
-    Entry(EntryId),
-    Position(usize),
-}
+use rpi_protocol::{ContentPart, ItemId, ItemStatus, RunId};
+use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct ToolKey {
-    pub source: Source,
-    pub call_id: String,
-}
+pub(super) struct ToolKey(pub ItemId);
 
 #[derive(Clone, PartialEq)]
 pub(super) struct ToolBlock {
     pub key: ToolKey,
     pub run_id: Option<RunId>,
-    pub call: ToolCall,
-    pub result: Option<ToolResultMessage>,
-    pub details: Option<Value>,
-    pub started: bool,
+    pub status: ItemStatus,
+    pub tool_name: String,
+    pub arguments: Map<String, Value>,
+    pub output: Option<String>,
+    pub metadata: Option<Map<String, Value>>,
+    pub is_error: bool,
     pub active: bool,
 }
 
@@ -73,6 +63,17 @@ impl LiveOutput {
     }
 }
 
+pub(super) fn parts_text(parts: &[ContentPart]) -> String {
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 impl ToolBlock {
     pub fn render(
         &self,
@@ -80,19 +81,23 @@ impl ToolBlock {
         expanded: bool,
         live: Option<&LiveOutput>,
     ) -> Vec<Line<'static>> {
-        let details = self.details.as_ref();
-        let is_error = self.result.as_ref().is_some_and(|r| r.is_error);
-        let (symbol, label, color) = if details.is_some_and(|d| d["cancelled"] == true) {
+        let metadata = self.metadata.as_ref();
+        let (symbol, label, color) = if metadata
+            .is_some_and(|d| d.get("cancelled") == Some(&Value::Bool(true)))
+            || self.status == ItemStatus::Cancelled
+        {
             ("■", "Cancelled", Color::Yellow)
-        } else if details.is_some_and(|d| d["timed_out"] == true) {
+        } else if metadata.is_some_and(|d| d.get("timed_out") == Some(&Value::Bool(true))) {
             ("!", "Timed out", Color::Yellow)
-        } else if is_error && self.run_id.is_some() && !self.started {
-            ("✗", "Not run", Color::Red)
-        } else if is_error {
+        } else if self.status == ItemStatus::Denied {
+            ("✗", "Denied", Color::Red)
+        } else if self.status == ItemStatus::Failed || self.is_error {
             ("✗", "Error", Color::Red)
-        } else if self.result.is_some() {
+        } else if self.status == ItemStatus::Completed {
             ("✓", "Done", Color::Green)
-        } else if self.started || live.is_some() {
+        } else if self.status == ItemStatus::AwaitingApproval {
+            ("?", "Awaiting approval", Color::Yellow)
+        } else if live.is_some() {
             ("●", "Running", Color::Yellow)
         } else if self.active {
             ("○", "Preparing", Color::DarkGray)
@@ -102,7 +107,7 @@ impl ToolBlock {
         let arrow = if expanded { "▾" } else { "▸" };
         let title = format!(
             "  {arrow} {symbol} {label} · {} · {}",
-            self.call.name,
+            self.tool_name,
             self.summary()
         );
         let title = sanitize(&title.replace('\n', " "));
@@ -120,18 +125,17 @@ impl ToolBlock {
             return rows;
         }
         let inner_width = width.saturating_sub(4).max(1);
-        let arguments = serde_json::to_string_pretty(&self.call.arguments)
+        let arguments = serde_json::to_string_pretty(&self.arguments)
             .expect("tool arguments are serializable JSON");
         append(&mut rows, "Arguments:", inner_width, Color::DarkGray);
         append(&mut rows, &arguments, inner_width, Color::DarkGray);
         let output = self
-            .result
-            .as_ref()
-            .map(|r| r.content.clone())
+            .output
+            .clone()
             .or_else(|| live.map(LiveOutput::text))
             .unwrap_or_default();
         let output = sanitize(output.trim_end());
-        let color = if is_error {
+        let color = if self.is_error || self.status == ItemStatus::Denied {
             Color::Red
         } else {
             Color::DarkGray
@@ -139,7 +143,7 @@ impl ToolBlock {
         if !output.is_empty() {
             append(&mut rows, &output, inner_width, color);
         }
-        if live.is_some_and(|output| output.partial) && self.result.is_none() {
+        if live.is_some_and(|output| output.partial) && self.output.is_none() {
             append(
                 &mut rows,
                 "Live tail only; earlier output unavailable",
@@ -147,8 +151,8 @@ impl ToolBlock {
                 Color::Yellow,
             );
         }
-        if let Some(details) = details {
-            if let Some(exit) = details["exit_code"].as_i64() {
+        if let Some(details) = metadata {
+            if let Some(exit) = details.get("exit_code").and_then(Value::as_i64) {
                 append(&mut rows, &format!("Exit code: {exit}"), inner_width, color);
             }
             for (key, label) in [
@@ -156,7 +160,7 @@ impl ToolBlock {
                 ("stdout_artifact", "Full stdout"),
                 ("stderr_artifact", "Full stderr"),
             ] {
-                if let Some(path) = details[key].as_str() {
+                if let Some(path) = details.get(key).and_then(Value::as_str) {
                     append(
                         &mut rows,
                         &format!("{label}: {path}"),
@@ -165,7 +169,10 @@ impl ToolBlock {
                     );
                 }
             }
-            if details["truncation"]["truncated"] == true || details["linesTruncated"] == true {
+            if details.get("truncation").and_then(|t| t.get("truncated"))
+                == Some(&Value::Bool(true))
+                || details.get("linesTruncated") == Some(&Value::Bool(true))
+            {
                 append(
                     &mut rows,
                     "Tool output was truncated; expanding shows retained content",
@@ -178,7 +185,7 @@ impl ToolBlock {
                 "resultLimitReached",
                 "entryLimitReached",
             ] {
-                if let Some(limit) = details[key].as_u64() {
+                if let Some(limit) = details.get(key).and_then(Value::as_u64) {
                     append(
                         &mut rows,
                         &format!("Returned limit reached: {limit}; more results may exist"),
@@ -192,9 +199,9 @@ impl ToolBlock {
     }
 
     fn summary(&self) -> String {
-        let args = &self.call.arguments;
+        let args = &self.arguments;
         let string = |key: &str| args.get(key).and_then(Value::as_str);
-        match self.call.name.as_str() {
+        match self.tool_name.as_str() {
             "read" => {
                 let path = string("path").unwrap_or("?");
                 match (
@@ -250,23 +257,14 @@ mod tests {
 
     fn fixture() -> ToolBlock {
         ToolBlock {
-            key: ToolKey {
-                source: Source::Position(0),
-                call_id: "call".into(),
-            },
-            run_id: Some(RunId(1)),
-            call: ToolCall {
-                id: "call".into(),
-                name: "read".into(),
-                arguments: json!({"path":"file"}).as_object().unwrap().clone(),
-            },
-            result: Some(ToolResultMessage {
-                tool_call_id: "call".into(),
-                content: "ACTIONABLE_ERROR".into(),
-                is_error: true,
-            }),
-            details: None,
-            started: false,
+            key: ToolKey(ItemId::try_new("itm_000001").unwrap()),
+            run_id: Some(RunId::try_new("run_000001").unwrap()),
+            status: ItemStatus::Failed,
+            tool_name: "read".into(),
+            arguments: json!({"path":"file"}).as_object().unwrap().clone(),
+            output: Some("ACTIONABLE_ERROR".into()),
+            metadata: None,
+            is_error: true,
             active: false,
         }
     }
@@ -288,22 +286,34 @@ mod tests {
         for name in [
             "read", "bash", "grep", "find", "write", "edit", "ls", "custom",
         ] {
-            for (result, started, active, details, label) in [
-                (Some(true), false, false, json!({}), "Not run"),
-                (Some(true), true, false, json!({}), "Error"),
-                (Some(false), true, false, json!({}), "Done"),
-                (None, true, true, json!({}), "Running"),
-                (None, false, true, json!({}), "Preparing"),
-                (None, false, false, json!({}), "No result recorded"),
+            for (status, is_error, active, details, label) in [
+                (ItemStatus::Denied, true, false, json!({}), "Denied"),
+                (ItemStatus::Failed, true, false, json!({}), "Error"),
+                (ItemStatus::Completed, false, false, json!({}), "Done"),
+                (ItemStatus::InProgress, false, true, json!({}), "Preparing"),
                 (
-                    Some(true),
+                    ItemStatus::AwaitingApproval,
+                    false,
+                    true,
+                    json!({}),
+                    "Awaiting approval",
+                ),
+                (
+                    ItemStatus::InProgress,
+                    false,
+                    false,
+                    json!({}),
+                    "No result recorded",
+                ),
+                (
+                    ItemStatus::Failed,
                     true,
                     false,
                     json!({"timed_out":true}),
                     "Timed out",
                 ),
                 (
-                    Some(true),
+                    ItemStatus::Cancelled,
                     true,
                     false,
                     json!({"cancelled":true}),
@@ -311,25 +321,32 @@ mod tests {
                 ),
             ] {
                 let mut tool = fixture();
-                tool.call.name = name.into();
-                tool.result = result.map(|is_error| ToolResultMessage {
-                    tool_call_id: "call".into(),
-                    content: "OUTPUT_MUST_BE_HIDDEN\nmore output".into(),
-                    is_error,
-                });
-                tool.started = started;
+                tool.tool_name = name.into();
+                tool.status = status;
+                tool.is_error = is_error;
                 tool.active = active;
+                tool.output = if matches!(
+                    status,
+                    ItemStatus::Completed
+                        | ItemStatus::Failed
+                        | ItemStatus::Denied
+                        | ItemStatus::Cancelled
+                ) {
+                    Some("OUTPUT_MUST_BE_HIDDEN\nmore output".into())
+                } else {
+                    None
+                };
                 let mut metadata = json!({
                     "exit_code":7, "artifact":"/tmp/full-output",
                     "stdout_artifact":"/tmp/stdout", "stderr_artifact":"/tmp/stderr",
                     "truncation":{"truncated":true}, "linesTruncated":true,
                     "matchLimitReached":10, "resultLimitReached":20, "entryLimitReached":30
-                });
-                metadata
-                    .as_object_mut()
-                    .unwrap()
-                    .extend(details.as_object().unwrap().clone());
-                tool.details = Some(metadata);
+                })
+                .as_object()
+                .unwrap()
+                .clone();
+                metadata.extend(details.as_object().unwrap().clone());
+                tool.metadata = Some(metadata);
                 let rows = tool.render(80, false, None);
                 assert_eq!(rows.len(), 1, "{name}: {label}");
                 let title = text(&rows);
@@ -344,12 +361,11 @@ mod tests {
     #[test]
     fn narrow_titles_keep_status_before_long_unicode_and_multiline_arguments() {
         let mut tool = fixture();
-        tool.call.name = "bash".into();
-        tool.call.arguments = json!({"command":"你好 e\u{301} 👨‍👩‍👧‍👦 😀\n".repeat(100)})
+        tool.tool_name = "bash".into();
+        tool.arguments = json!({"command":"你好 e\u{301} 👨‍👩‍👧‍👦 😀\n".repeat(100)})
             .as_object()
             .unwrap()
             .clone();
-        tool.started = true;
         for width in [1, 2, 8, 20, 40, 80] {
             let rows = tool.render(width, false, None);
             assert_eq!(rows.len(), 1, "width {width}");
@@ -369,12 +385,17 @@ mod tests {
     #[test]
     fn expanding_reveals_retained_output_and_all_metadata() {
         let mut tool = fixture();
-        tool.details = Some(json!({
-            "exit_code":7, "artifact":"/tmp/full-output",
-            "stdout_artifact":"/tmp/stdout", "stderr_artifact":"/tmp/stderr",
-            "truncation":{"truncated":true},
-            "matchLimitReached":10, "resultLimitReached":20, "entryLimitReached":30
-        }));
+        tool.metadata = Some(
+            json!({
+                "exit_code":7, "artifact":"/tmp/full-output",
+                "stdout_artifact":"/tmp/stdout", "stderr_artifact":"/tmp/stderr",
+                "truncation":{"truncated":true},
+                "matchLimitReached":10, "resultLimitReached":20, "entryLimitReached":30
+            })
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
         let expanded = text(&tool.render(100, true, None));
         for expected in [
             "▾",
@@ -401,7 +422,9 @@ mod tests {
     #[test]
     fn live_output_is_only_visible_when_expanded_and_is_replaced_by_result() {
         let mut tool = fixture();
-        tool.result = None;
+        tool.status = ItemStatus::InProgress;
+        tool.is_error = false;
+        tool.output = None;
         let mut live = LiveOutput {
             partial: true,
             ..LiveOutput::default()
@@ -425,7 +448,9 @@ mod tests {
                 "missing {expected}: {expanded}"
             );
         }
-        tool.result = fixture().result;
+        tool.status = ItemStatus::Failed;
+        tool.is_error = true;
+        tool.output = fixture().output;
         let settled = text(&tool.render(100, true, Some(&live)));
         assert!(settled.contains("ACTIONABLE_ERROR"));
         assert!(!settled.contains("LIVE_"));

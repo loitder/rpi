@@ -1,11 +1,11 @@
 //! 工具、事件订阅与 hook 的单次任务示例；API 配置来自本地 agent.local.json。
 use rpi_agent::{
-    Agent, AgentHooks, AgentMessage, AgentOptions, AgentToolResult, AgentTurnContext, BoxFuture,
-    CancellationToken, DynamicTool, HookError, RegisteredTool, ToolCallContext, ToolCallDecision,
-    ToolContext, ToolError, TurnDecision,
+    Agent, AgentHooks, AgentOptions, AgentToolResult, BoxFuture, CancellationToken, DynamicTool,
+    HookError, RegisteredTool, StepContext, StepDecision, ToolCallContext, ToolCallDecision,
+    ToolContext, ToolError,
 };
 use rpi_ai::{
-    ApiKind, Auth, Client, Message, Model, ProviderOptions, RequestOptions, Secret, Tool, ToolCall,
+    ApiKind, Auth, Client, Model, ProviderOptions, RequestOptions, Secret, Tool, ToolCall,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -218,24 +218,20 @@ impl AgentHooks for Hooks {
         })
     }
 
-    // 每轮模型响应及其工具结果结算后，决定是否继续；其余 hook 使用默认实现。
-    fn finish_turn(
+    // 每步模型响应及其工具结果结算后，决定是否继续；其余 hook 使用默认实现。
+    fn finish_step(
         &self,
-        context: AgentTurnContext,
+        context: StepContext,
         _cancellation: CancellationToken,
-    ) -> BoxFuture<'_, Result<TurnDecision, HookError>> {
+    ) -> BoxFuture<'_, Result<StepDecision, HookError>> {
         Box::pin(async move {
-            let turns = context
-                .new_messages
-                .iter()
-                .filter(|message| matches!(message, AgentMessage::Model(Message::Assistant(_))))
-                .count();
+            let step = context.step_index;
             self.console
-                .hook("finish_turn", format_args!("settled turn {turns}/8"));
-            Ok(if turns >= 8 {
-                TurnDecision::End
+                .hook("finish_step", format_args!("settled step {step}/8"));
+            Ok(if step >= 8 {
+                StepDecision::End
             } else {
-                TurnDecision::Default
+                StepDecision::Default
             })
         })
     }

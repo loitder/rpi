@@ -3,9 +3,9 @@ mod common;
 use common::*;
 use rpi_agent::{
     Agent, AgentErrorKind, AgentEvent, AgentHooks, AgentMessage, AgentOptions, AgentToolResult,
-    AgentTurnContext, BoxFuture, CancellationToken, ExecutionCommitError, ExecutionFact,
-    ExecutionSink, HookError, SubscriberError, ToolCallContext, ToolCallDecision,
-    ToolExecutionMode, ToolResultStage, ToolScheduling, TurnDecision,
+    BoxFuture, CancellationToken, ExecutionCommitError, ExecutionFact, ExecutionSink, HookError,
+    StepContext, StepDecision, SubscriberError, ToolCallContext, ToolCallDecision,
+    ToolExecutionMode, ToolResultStage, ToolScheduling,
 };
 use rpi_ai::{Message, StopReason};
 use serde_json::json;
@@ -88,7 +88,7 @@ impl rpi_agent::EventSink for Observer {
                     event,
                     AgentEvent::MessageEnd(AgentMessage::Model(Message::Assistant(_)))
                 ))
-                || (self.fail_end && matches!(event, AgentEvent::AgentEnd(_)))
+                || (self.fail_end && matches!(event, AgentEvent::RunEnd(_)))
             {
                 return Err(SubscriberError::new("observer failed"));
             }
@@ -158,7 +158,7 @@ async fn owner_accepts_raw_then_transformed_results_before_notifications_and_his
     assert_eq!(user_texts(&adapter.requests()[0].context.messages), ["go"]);
     assert!(matches!(
         recorder.0.lock().unwrap().last().unwrap().0,
-        AgentEvent::AgentEnd(Ok(_))
+        AgentEvent::RunEnd(Ok(_))
     ));
 }
 
@@ -389,11 +389,11 @@ async fn parallel_commit_failure_awaits_every_started_tool_without_running_after
 #[derive(Debug)]
 struct FailingFinish(AtomicUsize);
 impl AgentHooks for FailingFinish {
-    fn finish_turn(
+    fn finish_step(
         &self,
-        _: AgentTurnContext,
+        _: StepContext,
         _: CancellationToken,
-    ) -> BoxFuture<'_, Result<TurnDecision, HookError>> {
+    ) -> BoxFuture<'_, Result<StepDecision, HookError>> {
         self.0.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Err(HookError::new("must not replace owner failure")) })
     }
@@ -427,7 +427,7 @@ async fn finish_policy_cannot_override_execution_failure() {
     assert!(
         !recorder.0.lock().unwrap().iter().any(|(event, _)| matches!(
             event,
-            AgentEvent::TurnEnd(_) | AgentEvent::ModelRetry { .. }
+            AgentEvent::StepEnd { .. } | AgentEvent::StepRetry { .. }
         ))
     );
 }
@@ -517,7 +517,7 @@ async fn cancellation_awaits_an_inflight_commit_before_returning() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(result.unwrap().outcome, rpi_agent::RunOutcome::Cancelled);
+    assert_eq!(result.unwrap().outcome, rpi_agent::LoopOutcome::Cancelled);
     assert_eq!(agent.state().context().messages(), [user("go")]);
     assert_eq!(adapter.calls(), 0);
 }

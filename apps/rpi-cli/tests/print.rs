@@ -114,40 +114,65 @@ import errno, fcntl, os, pty, select, struct, subprocess, sys, termios, time
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 100, 0, 0))
 before = termios.tcgetattr(slave)
-child = subprocess.Popen([sys.argv[1], '--cwd', sys.argv[2], '--tui'], stdin=slave, stdout=slave, stderr=slave)
+child = subprocess.Popen(
+    [sys.argv[1], '--cwd', sys.argv[2], '--tui'],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    start_new_session=True,
+)
 output = bytearray()
-deadline = time.monotonic() + 10
-sent = False
-while time.monotonic() < deadline:
-    ready, _, _ = select.select([master], [], [], 0.05)
-    if ready:
+def read_for(seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        ready, _, _ = select.select([master], [], [], min(0.02, max(0, end - time.monotonic())))
+        if ready:
+            try:
+                chunk = os.read(master, 65536)
+                if not chunk:
+                    break
+                output.extend(chunk)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                break
+def until(predicate, label):
+    end = time.monotonic() + 10
+    while not predicate() and time.monotonic() < end:
+        read_for(0.03)
+    assert predicate(), label + ': ' + repr(output[-1500:])
+try:
+    until(lambda: b'\x1b[?1049h' in output and b'Welcome to rpi' in output, 'initial welcome frame missing')
+    os.write(master, b'/help\r')
+    # Ratatui can move across unchanged spaces instead of writing them, so match single tokens.
+    until(lambda: b'checkout' in output and b'commands' in output, 'command help missing')
+    os.write(master, b'/new\r')
+    until(lambda: b'Sessions' in output and b'Tab' in output, 'session switcher missing')
+    os.write(master, b'/status\r')
+    until(lambda: b'recordSeq' in output, 'status output missing')
+    os.write(master, b'/exit\r')
+    until(lambda: child.poll() is not None, 'TUI did not exit before the deadline')
+    assert child.wait() == 0, repr(output)
+    while select.select([master], [], [], 0)[0]:
         try:
-            output.extend(os.read(master, 65536))
-        except OSError as error:
-            if error.errno != errno.EIO:
-                raise
-    if b'\x1b[?1049h' in output and not sent:
-        os.write(master, b'/help\r/new\r/status\r/exit\r')
-        sent = True
-    if child.poll() is not None:
-        break
-else:
-    child.kill()
-    raise AssertionError('TUI did not exit before the deadline: ' + repr(output[-1000:]))
-assert child.wait() == 0, repr(output)
-while select.select([master], [], [], 0)[0]:
-    try:
-        output.extend(os.read(master, 65536))
-    except OSError:
-        break
-assert termios.tcgetattr(slave) == before, 'TUI did not restore the terminal mode'
-assert b'\x1b[?1049h' in output, 'alternate screen was not opened'
-assert b'\x1b[?1049l' in output, 'alternate screen was not closed'
-# Ratatui can move across unchanged spaces instead of writing them.
-assert b'Sessions' in output and b'Tab' in output, 'session switcher missing'
-assert b'/help' in output, 'command help missing'
-os.close(master)
-os.close(slave)
+            chunk = os.read(master, 65536)
+            if not chunk:
+                break
+            output.extend(chunk)
+        except OSError:
+            break
+    assert termios.tcgetattr(slave) == before, 'TUI did not restore the terminal mode'
+    assert b'\x1b[?1049h' in output, 'alternate screen was not opened'
+    assert b'\x1b[?1049l' in output, 'alternate screen was not closed'
+    # Ratatui can move across unchanged spaces instead of writing them.
+    assert b'Sessions' in output and b'Tab' in output, 'session switcher missing'
+    assert b'/help' in output, 'command help missing'
+finally:
+    if child.poll() is None:
+        child.kill()
+        child.wait()
+    os.close(master)
+    os.close(slave)
 "#;
     let output = Command::new("python3")
         .args([
@@ -248,7 +273,7 @@ try:
     # The tool and model finish while the browser owns keyboard input.
     until(lambda: any(r['type'] == 'run_settled' for r in records()))
     assert os.path.exists(os.path.join(sys.argv[2], 'completed')), 'panel interrupted the running tool'
-    assert [r['result']['outcome'] for r in records() if r['type'] == 'run_settled'] == ['completed']
+    assert [r['run']['status'] for r in records() if r['type'] == 'run_settled'] == ['completed']
     os.write(master, b'\x03') # Close the panel, even though the session is now idle.
     read_for(0.15)
     assert child.poll() is None, 'Ctrl+C exited instead of closing the panel'
@@ -517,7 +542,7 @@ fn json_print_and_resume_preserve_history_and_session_identity() {
         .iter()
         .find(|record| record["type"] == "result")
         .unwrap();
-    assert_eq!(result["result"]["text"], "First answer.");
+    assert_eq!(result["result"]["outputText"], "First answer.");
     assert!(
         root.path()
             .join(".rpi/sessions")
@@ -551,7 +576,7 @@ fn json_print_and_resume_preserve_history_and_session_identity() {
         .find(|record| record["type"] == "result")
         .unwrap();
     assert_eq!(result["session_id"], id);
-    assert_eq!(result["result"]["run_id"], 2);
+    assert_eq!(result["result"]["id"], "run_000002");
     let requests = server.join().unwrap();
     let messages = requests[1]["messages"].to_string();
     assert!(messages.contains("remember the first task"));
@@ -614,7 +639,7 @@ fn repl_history_commands_and_new_sessions_need_no_model_request() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"/help\n/tree\n/branch root\n/status\n/new\n/status\n/exit\n")
+        .write_all(b"/help\n/tree\n/checkout root\n/status\n/new\n/status\n/exit\n")
         .unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(
@@ -637,8 +662,8 @@ fn repl_history_commands_and_new_sessions_need_no_model_request() {
         .collect();
     assert_eq!(sessions.len(), 2);
     assert_ne!(
-        sessions[0]["snapshot"]["session_id"],
-        sessions[1]["snapshot"]["session_id"]
+        sessions[0]["snapshot"]["session"]["id"],
+        sessions[1]["snapshot"]["session"]["id"]
     );
     assert!(records.iter().any(|record| record["type"] == "tree"));
     assert!(records.iter().any(|record| record["type"] == "snapshot"));
@@ -909,7 +934,7 @@ fn configuration_and_model_failures_have_nonzero_status() {
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Length"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("MaxTokens"));
     server.join().unwrap();
 }
 
@@ -1195,7 +1220,7 @@ finally:
         .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
         .collect();
     assert!(
-        logs.contains("\"outcome\":\"cancelled\""),
+        logs.contains("\"status\":\"cancelled\""),
         "background run did not settle: {logs}"
     );
 }
@@ -1241,7 +1266,7 @@ fn explicit_configuration_and_session_paths_are_relative_to_the_launch_directory
         .find(|record| record["type"] == "snapshot")
         .unwrap()["snapshot"];
     assert_eq!(
-        snapshot["cwd"],
+        snapshot["session"]["cwd"],
         workspace.canonicalize().unwrap().to_str().unwrap()
     );
     assert_eq!(
@@ -1311,7 +1336,7 @@ try:
             os.write(master, b'Please use a different path\r')
     else:
         if decision == 'feedback':
-            os.write(master, ('/approve ' + request['request_id'] + ' deny Please use a different path\r').encode())
+            os.write(master, ('/approve ' + request['id'] + ' deny Please use a different path\r').encode())
         else: os.write(master, {'once': b'1\r', 'session': b'2\r', 'deny': b'3\r'}[decision])
     until(lambda: any(r['type'] == 'run_settled' for r in records()))
     assert os.path.exists(os.path.join(root, 'approved-file')) == (decision in ['once', 'session'])
@@ -1384,10 +1409,13 @@ fn json_print_with_no_approval_channel_rejects_default_asks() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert!(events.iter().any(
-        |event| event["event"]["event"]["type"] == "permission_decided"
-            && event["event"]["event"]["outcome"] == "denied"
-    ));
+    assert!(events.iter().any(|event| {
+        event["type"] == "event"
+            && event["event"]["type"] == "item.completed"
+            && event["event"]["item"]["type"] == "tool_call"
+            && event["event"]["item"]["status"] == "denied"
+            && event["event"]["item"]["approvalOutcome"] == "denied"
+    }));
     assert!(
         server.join().unwrap()[1]["messages"]
             .to_string()

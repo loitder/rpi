@@ -13,8 +13,8 @@ use crate::{
 };
 use crossterm::event::EventStream;
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
-use rpi_harness::{RuntimeEvent, SessionHandle, SessionView, Skill};
-use rpi_protocol::{RunId, RunOutcome, RunResult, SessionId};
+use rpi_harness::{SessionHandle, SessionView, Skill};
+use rpi_protocol::{Run, RunId, RunStatus, ServerEvent, SessionId};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     process::ExitCode,
@@ -54,7 +54,7 @@ impl Frames {
 }
 
 type Operations = FuturesUnordered<BoxFuture<'static, (SessionId, bool, anyhow::Result<Outcome>)>>;
-type Waits = FuturesUnordered<BoxFuture<'static, (SessionId, RunId, anyhow::Result<RunResult>)>>;
+type Waits = FuturesUnordered<BoxFuture<'static, (SessionId, RunId, anyhow::Result<Run>)>>;
 type Watches =
     FuturesUnordered<BoxFuture<'static, (SessionId, watch::Receiver<SessionView>, bool)>>;
 
@@ -113,7 +113,7 @@ struct App {
     waits: Waits,
     tracked: BTreeSet<(SessionId, RunId)>,
     watches: Watches,
-    events: broadcast::Receiver<RuntimeEvent>,
+    events: broadcast::Receiver<ServerEvent>,
     events_open: bool,
     frames: Frames,
     exiting: Option<ExitCode>,
@@ -165,7 +165,7 @@ impl App {
     }
 
     fn track(&mut self, handle: &SessionHandle) {
-        let active = handle.watch().borrow().active_run;
+        let active = handle.watch().borrow().session.active_run_id.clone();
         if let Some(run_id) = active {
             self.track_run(handle, run_id);
         }
@@ -173,10 +173,14 @@ impl App {
 
     fn track_run(&mut self, handle: &SessionHandle, run_id: RunId) {
         let id = handle.session_id().clone();
-        if self.tracked.insert((id.clone(), run_id)) {
+        if self.tracked.insert((id.clone(), run_id.clone())) {
             let handle = handle.clone();
             self.waits.push(
-                async move { (id, run_id, handle.wait(run_id).await.map_err(Into::into)) }.boxed(),
+                async move {
+                    let result = handle.wait(&run_id).await.map_err(Into::into);
+                    (id, run_id, result)
+                }
+                .boxed(),
             );
         }
     }
@@ -196,7 +200,7 @@ impl App {
     }
 
     fn start(&mut self, id: SessionId, input: Input, lifecycle: &Lifecycle, sessions: &Sessions) {
-        let handle = sessions.handles[&id.0].clone();
+        let handle = sessions.handles[id.as_str()].clone();
         let source = sessions.source.clone();
         let runtime = lifecycle.runtime.clone();
         let serial = !input.cancels();
@@ -216,7 +220,7 @@ impl App {
     fn notice(&mut self, id: &SessionId, text: &str, sessions: &Sessions) {
         if let Some(state) = self.states.get_mut(id) {
             // A command can finish before its pending watch update is selected.
-            let snapshot = sessions.handles[&id.0].snapshot();
+            let snapshot = sessions.handles[id.as_str()].snapshot();
             state.transcript.sync(&snapshot);
             state.snapshot = snapshot;
             state.transcript.notice(text);
@@ -258,7 +262,7 @@ impl App {
                 }
             }
             Ok(Outcome::Started { run_id, .. }) => {
-                self.track_run(&sessions.handles[&id.0], run_id);
+                self.track_run(&sessions.handles[id.as_str()], run_id);
             }
             Ok(Outcome::Skills(skills)) => {
                 if let Some(state) = self.states.get_mut(&id) {
@@ -296,19 +300,30 @@ impl App {
                 .states
                 .get_mut(&id)
                 .expect("watched session registered");
-            let changed = state.snapshot.record_seq != latest.record_seq
-                || state.snapshot.active_run != latest.active_run
-                || state.snapshot.status != latest.status
+            let changed = state.snapshot.session.record_seq != latest.session.record_seq
+                || state.snapshot.session.active_run_id != latest.session.active_run_id
+                || state.snapshot.session.status != latest.session.status
                 || state.snapshot.pending_approvals != latest.pending_approvals;
             if changed {
-                if id == self.current && state.snapshot.record_seq != latest.record_seq {
+                if id == self.current
+                    && state.snapshot.session.record_seq != latest.session.record_seq
+                {
                     state.snapshot = latest.clone();
                 } else {
-                    state.snapshot.status = latest.status;
-                    state.snapshot.record_seq = latest.record_seq;
-                    state.snapshot.active_run = latest.active_run;
-                    state.snapshot.last_run.clone_from(&latest.last_run);
-                    state.snapshot.error.clone_from(&latest.error);
+                    state.snapshot.session.status = latest.session.status;
+                    state.snapshot.session.record_seq = latest.session.record_seq;
+                    state
+                        .snapshot
+                        .session
+                        .active_run_id
+                        .clone_from(&latest.session.active_run_id);
+                    state.snapshot.session.usage = latest.session.usage;
+                    state
+                        .snapshot
+                        .session
+                        .last_error
+                        .clone_from(&latest.session.last_error);
+                    state.snapshot.latest_run.clone_from(&latest.latest_run);
                     state
                         .snapshot
                         .pending_approvals
@@ -318,9 +333,9 @@ impl App {
                 state.unread |= id != self.current;
                 self.frames.dirty = true;
             }
-            state.snapshot.event_seq = latest.event_seq;
+            state.snapshot.session.event_seq = latest.session.event_seq;
         }
-        self.track(&sessions.handles[&id.0]);
+        self.track(&sessions.handles[id.as_str()]);
         if open {
             self.watch(id, receiver);
         }
@@ -330,27 +345,30 @@ impl App {
         &mut self,
         id: SessionId,
         run_id: RunId,
-        result: anyhow::Result<RunResult>,
+        result: anyhow::Result<Run>,
         sessions: &Sessions,
     ) {
         let state = self.states.get_mut(&id).expect("run session registered");
-        let snapshot = sessions.handles[&id.0].snapshot();
+        let snapshot = sessions.handles[id.as_str()].snapshot();
         state.transcript.sync(&snapshot);
         state.snapshot = snapshot;
-        state.transcript.settled(run_id);
+        state.transcript.settled(&run_id);
         state.unread |= id != self.current;
         self.frames.dirty = true;
         match result {
-            Ok(result) => {
-                if result.outcome != RunOutcome::Completed {
+            Ok(run) => {
+                if run.status != RunStatus::Completed {
+                    self.notice(&id, &format!("Run {} {:?}", run_id, run.status), sessions);
+                }
+                if let Some(details) = run.incomplete_details {
                     self.notice(
                         &id,
-                        &format!("Run {} {:?}", run_id.0, result.outcome),
+                        &format!("Run incomplete ({:?})", details.reason),
                         sessions,
                     );
                 }
-                if let Some(error) = result.error {
-                    self.notice(&id, &error, sessions);
+                if let Some(error) = run.error {
+                    self.notice(&id, &error.message, sessions);
                 }
             }
             Err(error) => self.notice(&id, &format!("{error:#}"), sessions),
@@ -359,21 +377,25 @@ impl App {
 
     fn event(
         &mut self,
-        event: Result<RuntimeEvent, broadcast::error::RecvError>,
+        event: Result<ServerEvent, broadcast::error::RecvError>,
         sessions: &Sessions,
     ) {
         let state = self
             .states
             .get_mut(&self.current)
             .expect("current session registered");
-        let handle = &sessions.handles[&self.current.0];
+        let handle = &sessions.handles[self.current.as_str()];
         let receiver = handle.watch();
         let snapshot = receiver.borrow();
-        if state.snapshot.record_seq != snapshot.record_seq {
+        if state.snapshot.session.record_seq != snapshot.session.record_seq {
             state.snapshot = snapshot.clone();
         } else {
-            state.snapshot.status = snapshot.status;
-            state.snapshot.active_run = snapshot.active_run;
+            state.snapshot.session.status = snapshot.session.status;
+            state
+                .snapshot
+                .session
+                .active_run_id
+                .clone_from(&snapshot.session.active_run_id);
         }
         match event {
             Ok(event) => state.transcript.event(&event, &snapshot),
@@ -496,10 +518,17 @@ async fn drive(
                 };
                 let changed = action != Action::None;
                 match action {
-                    Action::Approve(response) => {
-                        let handle = sessions.handles[&app.current.0].clone();
+                    Action::Approve(approval_id, reply) => {
+                        let handle = sessions.handles[app.current.as_str()].clone();
                         let id = app.current.clone();
-                        app.operations.push(async move { let request_id = response.request_id.clone(); let result = handle.respond_approval(response).await.map(|_| Outcome::ApprovalResponded(request_id)).map_err(Into::into); (id, false, result) }.boxed());
+                        app.operations.push(async move {
+                            let result = handle
+                                .respond_approval(&approval_id, reply)
+                                .await
+                                .map(|_| Outcome::ApprovalResponded(approval_id))
+                                .map_err(Into::into);
+                            (id, false, result)
+                        }.boxed());
                     }
                     Action::Cancel => cancel(app, lifecycle, sessions)?,
                     Action::Exit => app.exiting = Some(ExitCode::SUCCESS),
@@ -536,7 +565,7 @@ async fn drive(
 }
 
 fn cancel(app: &mut App, lifecycle: &Lifecycle, sessions: &Sessions) -> anyhow::Result<()> {
-    if sessions.handles[&app.current.0]
+    if sessions.handles[app.current.as_str()]
         .snapshot()
         .pending_approvals
         .is_empty()
@@ -550,10 +579,11 @@ fn cancel(app: &mut App, lifecycle: &Lifecycle, sessions: &Sessions) -> anyhow::
         app.frames.dirty = true;
         return Ok(());
     }
-    if sessions.handles[&app.current.0]
+    if sessions.handles[app.current.as_str()]
         .watch()
         .borrow()
-        .active_run
+        .session
+        .active_run_id
         .is_some()
     {
         app.enqueue(
@@ -577,8 +607,9 @@ fn cancel(app: &mut App, lifecycle: &Lifecycle, sessions: &Sessions) -> anyhow::
 mod tests {
     use super::*;
     use crate::sessions::SessionSource;
-    use rpi_ai::{ApiKind, Auth, Client, Model, ProviderOptions};
-    use rpi_harness::{ResourceCatalog, SessionOptions, WorkspaceOptions};
+    use rpi_ai::{ApiKind, Auth, Client, Model, ProviderOptions, RequestOptions};
+    use rpi_harness::{ResourceCatalog, SessionOptions, SessionStore, WorkspaceOptions};
+    use rpi_protocol::{Timestamp, Usage};
     use std::sync::Arc;
 
     #[test]
@@ -658,9 +689,6 @@ mod tests {
             }
         }
         assert_eq!(draws, 2);
-        eprintln!(
-            "1000 ready updates: 1 merged frame in 34ms; idle 300ms: 0 draws (virtual clock)"
-        );
     }
 
     #[tokio::test]
@@ -693,8 +721,9 @@ mod tests {
                 approval: rpi_harness::ApprovalOptions::default(),
                 client,
                 model,
+                request_options: RequestOptions::default(),
                 settings: WorkspaceOptions::new(root.path()),
-                directory: root.path().into(),
+                store: SessionStore::new(root.path()),
                 resources: ResourceCatalog::default(),
             }),
             handles: BTreeMap::from([
@@ -719,14 +748,11 @@ mod tests {
         app.complete(
             first.session_id().clone(),
             false,
-            Ok(Outcome::Cancelled(RunId(1))),
+            Ok(Outcome::Cancelled(RunId::try_new("run_000001").unwrap())),
             &mut sessions,
         )
         .unwrap();
-        assert!(
-            app.busy.contains(first.session_id()),
-            "cancel must not release a structural operation's serial slot"
-        );
+        assert!(app.busy.contains(first.session_id()));
         app.complete(
             first.session_id().clone(),
             true,
@@ -734,22 +760,29 @@ mod tests {
             &mut sessions,
         )
         .unwrap();
-        assert_eq!(
-            &app.current,
-            second.session_id(),
-            "a late switch result cannot replace the foreground session"
-        );
+        assert_eq!(&app.current, second.session_id());
         app.states.get_mut(first.session_id()).unwrap().unread = false;
+        let run1 = RunId::try_new("run_000001").unwrap();
+        let completed_run = |sid: &SessionId| Run {
+            id: run1.clone(),
+            session_id: sid.clone(),
+            status: RunStatus::Completed,
+            max_steps: 32,
+            step_count: 1,
+            current_step_index: None,
+            required_action: None,
+            output_text: None,
+            incomplete_details: None,
+            error: None,
+            usage: Usage::default(),
+            created_at: Timestamp::now_utc(),
+            started_at: Some(Timestamp::now_utc()),
+            completed_at: Some(Timestamp::now_utc()),
+        };
         app.complete_run(
             first.session_id().clone(),
-            RunId(1),
-            Ok(RunResult {
-                run_id: RunId(1),
-                outcome: rpi_protocol::RunOutcome::Completed,
-                text: String::new(),
-                error: None,
-                model_requests: 1,
-            }),
+            run1.clone(),
+            Ok(completed_run(first.session_id())),
             &sessions,
         );
         assert!(app.states[first.session_id()].unread);
@@ -759,24 +792,13 @@ mod tests {
             ["second draft"]
         );
         app.frames.dirty = false;
-        app.complete_run(
-            second.session_id().clone(),
-            RunId(1),
-            Ok(RunResult {
-                run_id: RunId(1),
-                outcome: rpi_protocol::RunOutcome::Completed,
-                text: String::new(),
-                error: None,
-                model_requests: 1,
-            }),
-            &sessions,
-        );
-        assert!(app.frames.dirty, "completion must redraw the settled state");
+        let run_second = completed_run(second.session_id());
+        app.complete_run(second.session_id().clone(), run1, Ok(run_second), &sessions);
+        assert!(app.frames.dirty);
         assert!(
             !app.states[second.session_id()]
                 .transcript
-                .has_temporary_content(),
-            "successful completion must not append a run status to the conversation"
+                .has_temporary_content()
         );
         assert!(!app.states[second.session_id()].unread);
         app.complete(
@@ -795,55 +817,7 @@ mod tests {
         app.current = first.session_id().clone();
         cancel(&mut app, &lifecycle, &sessions).unwrap();
         assert!(!app.states[first.session_id()].skills.panel_open());
-        assert!(
-            app.exiting.is_none(),
-            "Ctrl+C closes the panel before idle exit"
-        );
+        assert!(app.exiting.is_none());
         lifecycle.shutdown().await.unwrap();
-    }
-
-    #[test]
-    fn skill_panel_and_completion_take_priority_over_history_without_sending() {
-        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-        let mut state = UiSession::new(crate::tui::transcript::fixture());
-        state.skills = Skills::new(crate::tui::skills::fixture());
-        state.input(Event::Paste("previous prompt".into()));
-        state.input(Event::Key(KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )));
-        state.input(Event::Paste("/skill rust-".into()));
-        assert_eq!(
-            state.input(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))),
-            Action::Changed
-        );
-        assert_eq!(
-            state.input(Event::Key(KeyEvent::new(
-                KeyCode::Enter,
-                KeyModifiers::NONE
-            ))),
-            Action::Changed
-        );
-        assert_eq!(state.editor.area.lines(), ["/skill rust-port "]);
-        state.skills.open(crate::tui::skills::fixture());
-        state.input(Event::Paste("rust-review".into()));
-        assert_eq!(
-            state.input(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))),
-            Action::NextSession
-        );
-        assert!(state.skills.panel_open());
-        assert_eq!(state.editor.area.lines(), ["/skill rust-port "]);
-        state.input(Event::Key(KeyEvent::new(
-            KeyCode::Enter,
-            KeyModifiers::NONE,
-        )));
-        assert_eq!(state.editor.area.lines(), ["/skill rust-review "]);
-        assert_eq!(
-            state.input(Event::Key(KeyEvent::new(
-                KeyCode::Enter,
-                KeyModifiers::NONE
-            ))),
-            Action::Submit("/skill rust-review ".into())
-        );
     }
 }

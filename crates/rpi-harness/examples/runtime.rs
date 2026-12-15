@@ -1,7 +1,7 @@
 //! Native multi-session embedding with independent working directories and control.
 use rpi_ai::{ApiKind, Auth, Client, Model, ProviderOptions, Secret};
 use rpi_harness::{Runtime, SessionOptions, WorkspaceOptions};
-use rpi_protocol::PromptInput;
+use rpi_protocol::Input;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -37,28 +37,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .await?;
     let (left, right) = tokio::join!(
-        first.submit(PromptInput {
-            text: "Read README.md and describe this project.".into()
-        }),
-        second.submit(PromptInput {
-            text: "Read README.md and describe this project.".into()
-        }),
+        first.submit(Input::from("Read README.md and describe this project.")),
+        second.submit(Input::from("Read README.md and describe this project.")),
     );
     let (left, right) = (left?, right?);
     // Handles read immutable views while the session tasks drive execution.
     for snapshot in runtime.list().await {
         eprintln!(
             "{}: {:?} in {}",
-            snapshot.session_id,
-            snapshot.status,
-            snapshot.cwd.display()
+            snapshot.session.id, snapshot.session.status, snapshot.session.cwd
         );
     }
-    let (left, right) = tokio::join!(first.wait(left), second.wait(right));
+    let (left, right) = tokio::join!(first.wait(&left.id), second.wait(&right.id));
     // Always await host shutdown, including after an individual run failed.
     runtime.shutdown().await?;
-    println!("{}: {}", first.session_id(), left?.text);
-    println!("{}: {}", second.session_id(), right?.text);
+    println!(
+        "{}: {}",
+        first.session_id(),
+        left?.output_text.as_deref().unwrap_or("")
+    );
+    println!(
+        "{}: {}",
+        second.session_id(),
+        right?.output_text.as_deref().unwrap_or("")
+    );
     Ok(())
 }
 

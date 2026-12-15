@@ -1,0 +1,1329 @@
+//! Transport-independent `ServerCore` orchestrating sessions, runs, approvals, events, and lifecycle.
+//!
+//! This module is strictly transport-independent so future Route 2 adapters (JSON-RPC 2.0 /
+//! ACP over `stdio://` or `ws://`) can invoke every operation directly.
+
+pub mod approvals;
+pub mod events;
+pub mod idempotency;
+pub mod lifecycle;
+pub mod models;
+
+use crate::{
+    config::ServerConfig,
+    core::{
+        approvals::ApprovalIndex,
+        events::{EventHub, EventStream},
+        idempotency::{IdempotencyBegin, IdempotencyStore},
+        models::ModelRegistry,
+    },
+    error::{ServerError, StartupError},
+};
+use rpi_harness::{
+    ApprovalChannel, ApprovalOptions, ForkOptions, ItemQuery, ResourceCatalog, RunQuery, Runtime,
+    SessionHandle, SessionListFilter, SessionOptions, SessionPersistence, SessionStore,
+    WorkspaceOptions, apply_model_options_patch, tools::BuiltinTool,
+};
+use rpi_protocol::{
+    ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ArchivedFilter,
+    CheckoutRequest, CheckoutResponse, ClearInputsResponse, CloseSessionRequest,
+    CloseSessionResponse, CompactSessionRequest, CompactSessionResponse, CreateSessionRequest,
+    EnqueueInputRequest, EnqueueInputResponse, ForkSessionRequest, HealthResponse, InputDelivery,
+    Item, ListPage, ModelInfo, OpenSessionRequest, OpenSessionResponse, PersistenceMode,
+    PublicConfig, ReadyResponse, ResourceEntry, Run, RunId, ServerInfo, Session,
+    SessionCloseReason, SessionId, SessionResources, SessionScopeFilter, SessionStatus,
+    SessionTreeView, SortOrder, StartRunRequest, StepSummary, UpdateSessionRequest,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{sync::Notify, task::JoinHandle};
+
+const DEFAULT_PAGE_LIMIT: usize = 50;
+const MAX_PAGE_LIMIT: usize = 200;
+
+static SESSION_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn fresh_session_id() -> SessionId {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = SESSION_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    SessionId::from_suffix(format!("{millis:x}_{seq}")).expect("generated session id is valid")
+}
+
+/// Transport-independent control-plane service backing HTTP REST/SSE and future RPC/ACP adapters.
+pub struct ServerCore {
+    config: ServerConfig,
+    runtime: Runtime,
+    store: SessionStore,
+    models: ModelRegistry,
+    events: EventHub,
+    approvals: Arc<ApprovalIndex>,
+    idempotency: IdempotencyStore,
+    shutting_down: AtomicBool,
+    shutdown_notify: Notify,
+}
+
+impl std::fmt::Debug for ServerCore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerCore")
+            .field("listen", &self.config.listen)
+            .field("session_dir", &self.config.session_dir)
+            .field("shutting_down", &self.shutting_down.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServerCore {
+    /// Validates `config` and constructs a new [`ServerCore`].
+    ///
+    /// # Errors
+    /// Returns [`StartupError`] if `config` violates security or runtime invariants.
+    pub fn new(config: ServerConfig, models: ModelRegistry) -> Result<Self, StartupError> {
+        config.validate()?;
+        let store = SessionStore::new(config.session_dir.clone());
+        let events = EventHub::new(config.event_replay_capacity, config.event_channel_capacity);
+        Ok(Self {
+            config,
+            runtime: Runtime::new(),
+            store,
+            models,
+            events,
+            approvals: Arc::new(ApprovalIndex::new()),
+            idempotency: IdempotencyStore::new(),
+            shutting_down: AtomicBool::new(false),
+            shutdown_notify: Notify::new(),
+        })
+    }
+
+    /// Borrows the validated server configuration.
+    #[must_use]
+    pub fn config(&self) -> &ServerConfig {
+        &self.config
+    }
+
+    /// Borrows the underlying `rpi-harness` [`Runtime`].
+    #[must_use]
+    pub(crate) fn runtime(&self) -> &Runtime {
+        &self.runtime
+    }
+
+    /// Borrows the [`EventHub`].
+    #[must_use]
+    pub(crate) fn event_hub(&self) -> &EventHub {
+        &self.events
+    }
+
+    /// Returns `true` once graceful shutdown has been initiated.
+    #[must_use]
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Resolves once graceful shutdown begins.
+    pub(crate) async fn shutdown_notified(&self) {
+        if self.is_shutting_down() {
+            return;
+        }
+        self.shutdown_notify.notified().await;
+    }
+
+    /// Starts the background idle session auto-unloader task if configured.
+    #[must_use]
+    pub fn start_idle_unloader(self: &Arc<Self>) -> Option<JoinHandle<()>> {
+        lifecycle::spawn_idle_unloader(Arc::clone(self))
+    }
+
+    /// Triggers one immediate idle-unload sweep (useful for deterministic testing).
+    pub async fn sweep_idle_now(&self) {
+        if let Some(timeout) = self.config.idle_unload.idle_timeout {
+            lifecycle::sweep_idle_sessions(self, timeout).await;
+        }
+    }
+
+    /// Marks the server as shutting down (`GET /readyz` returns `503`), stops background tasks,
+    /// and cleanly closes all loaded session owners.
+    ///
+    /// # Errors
+    /// Returns [`ServerError`] if any loaded session task reports a shutdown fault.
+    pub async fn shutdown(&self) -> Result<(), ServerError> {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.shutdown_notify.notify_waiters();
+        self.runtime.shutdown().await.map_err(ServerError::from)
+    }
+
+    fn ensure_accepting(&self) -> Result<(), ServerError> {
+        if self.is_shutting_down() {
+            Err(ServerError::ServerShuttingDown)
+        } else {
+            Ok(())
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // System, Config & Model Discovery
+    // -------------------------------------------------------------------------
+
+    /// Process liveness probe (`GET /healthz`).
+    #[must_use]
+    pub fn health(&self) -> HealthResponse {
+        HealthResponse {
+            status: "ok".into(),
+        }
+    }
+
+    /// Readiness probe (`GET /readyz`), returning `503 server_shutting_down` once shutdown starts.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::ServerShuttingDown`] during graceful shutdown.
+    pub fn ready(&self) -> Result<ReadyResponse, ServerError> {
+        if self.is_shutting_down() {
+            return Err(ServerError::ServerShuttingDown);
+        }
+        Ok(ReadyResponse {
+            ready: true,
+            status: "ready".into(),
+        })
+    }
+
+    /// Returns service version, protocol version, capabilities, and active loaded session count.
+    pub async fn info(&self) -> ServerInfo {
+        let loaded_sessions = self.runtime.loaded_handles().await.len();
+        ServerInfo {
+            name: "rpi-server".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            protocol_version: "v1".into(),
+            features: vec![
+                "sse".into(),
+                "openapi-3.1".into(),
+                "idempotency".into(),
+                "approvals".into(),
+                "unix-socket".into(),
+                "idle-unload".into(),
+            ],
+            loaded_sessions,
+        }
+    }
+
+    /// Returns sanitized default server configuration (`GET /v1/config`, never contains secrets).
+    #[must_use]
+    pub fn public_config(&self) -> PublicConfig {
+        let default_cwd = std::fs::canonicalize(&self.config.default_cwd)
+            .unwrap_or_else(|_| self.config.default_cwd.clone())
+            .display()
+            .to_string();
+        let allowed_roots = self
+            .config
+            .allowed_roots
+            .iter()
+            .map(|p| {
+                std::fs::canonicalize(p)
+                    .unwrap_or_else(|_| p.clone())
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        let builtin_tools = self
+            .config
+            .default_builtin_tools
+            .iter()
+            .map(|tool| tool.as_str().to_owned())
+            .collect();
+        PublicConfig {
+            default_cwd,
+            allowed_roots,
+            default_model_id: self.models.default_model_id().map(str::to_owned),
+            permissions_ceiling: self.config.policy_ceiling.to_dto(),
+            allow_auto_approve: self.config.policy_ceiling.allow_auto_approve,
+            builtin_tools,
+            default_max_steps: self.config.default_max_steps,
+            default_approval_timeout_ms: self
+                .config
+                .default_approval_timeout
+                .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64),
+            idle_unload_seconds: self.config.idle_unload.idle_timeout.map(|d| d.as_secs()),
+        }
+    }
+
+    /// Lists available sanitized model profiles (`GET /v1/models`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::InvalidParameter`] for zero `limit` or [`ServerError::InvalidCursor`]
+    /// for an unknown cursor.
+    pub fn list_models(
+        &self,
+        cursor: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<ListPage<ModelInfo>, ServerError> {
+        let limit = resolve_limit(limit)?;
+        let models = self.models.list_info();
+        let start = if let Some(cursor) = cursor {
+            let pos = models.iter().position(|m| m.id == cursor).ok_or_else(|| {
+                ServerError::InvalidCursor(format!("model cursor not found: {cursor}"))
+            })?;
+            pos + 1
+        } else {
+            0
+        };
+        let slice: Vec<ModelInfo> = models.into_iter().skip(start).take(limit + 1).collect();
+        let has_more = slice.len() > limit;
+        let data: Vec<ModelInfo> = slice.into_iter().take(limit).collect();
+        let next_cursor = if has_more {
+            data.last().map(|m| m.id.clone())
+        } else {
+            None
+        };
+        Ok(ListPage {
+            data,
+            has_more,
+            next_cursor,
+            meta: None,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Sessions
+    // -------------------------------------------------------------------------
+
+    /// Lists loaded and/or persisted sessions without acquiring write locks on unloaded sessions.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::InvalidParameter`] or [`ServerError::InvalidCursor`] on bad query
+    /// parameters, or [`ServerError::SessionCorrupt`] if a persisted log fails validation.
+    pub async fn list_sessions(
+        &self,
+        scope: SessionScopeFilter,
+        cwd: Option<String>,
+        archived: ArchivedFilter,
+        cursor: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<ListPage<Session>, ServerError> {
+        let limit = resolve_limit(limit)?;
+        let loaded_map: BTreeMap<SessionId, Session> = self
+            .runtime
+            .loaded_handles()
+            .await
+            .into_iter()
+            .map(|h| {
+                let s = h.session_snapshot();
+                (s.id.clone(), s)
+            })
+            .collect();
+
+        let canonical_filter_cwd = cwd.as_deref().map(|c| {
+            std::fs::canonicalize(c).map_or_else(|_| c.to_owned(), |p| p.display().to_string())
+        });
+        let matches_filters = |session: &Session| -> bool {
+            if let Some(expected_cwd) = &canonical_filter_cwd
+                && &session.cwd != expected_cwd
+                && cwd.as_deref() != Some(session.cwd.as_str())
+            {
+                return false;
+            }
+            match archived {
+                ArchivedFilter::False => session.archived_at.is_none(),
+                ArchivedFilter::True => session.archived_at.is_some(),
+                ArchivedFilter::All => true,
+            }
+        };
+
+        let mut merged: BTreeMap<SessionId, Session> = BTreeMap::new();
+
+        if matches!(
+            scope,
+            SessionScopeFilter::Persisted | SessionScopeFilter::All
+        ) {
+            let persisted = self.load_all_persisted_sessions(SessionListFilter {
+                cwd: cwd.clone(),
+                archived,
+            })?;
+            for session in persisted {
+                merged.insert(session.id.clone(), session);
+            }
+        }
+
+        match scope {
+            SessionScopeFilter::Loaded => {
+                for (id, session) in loaded_map {
+                    if matches_filters(&session) {
+                        merged.insert(id, session);
+                    }
+                }
+            }
+            SessionScopeFilter::Persisted => {
+                // Keep only persisted sessions, overlaying live snapshots for those currently loaded.
+                for (id, session) in loaded_map {
+                    if merged.contains_key(&id) && matches_filters(&session) {
+                        merged.insert(id, session);
+                    }
+                }
+            }
+            SessionScopeFilter::All => {
+                for (id, session) in loaded_map {
+                    if matches_filters(&session) {
+                        merged.insert(id, session);
+                    } else {
+                        // Live metadata (e.g. archive state) supersedes stale disk view.
+                        merged.remove(&id);
+                    }
+                }
+            }
+        }
+
+        let mut sessions: Vec<Session> = merged.into_values().collect();
+        sessions.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+
+        let start = if let Some(cursor) = cursor {
+            let cursor_id: SessionId = cursor.parse().map_err(|_| {
+                ServerError::InvalidCursor(format!("invalid session cursor: {cursor}"))
+            })?;
+            let pos = sessions
+                .iter()
+                .position(|s| s.id == cursor_id)
+                .ok_or_else(|| {
+                    ServerError::InvalidCursor(format!("session cursor not found: {cursor}"))
+                })?;
+            pos + 1
+        } else {
+            0
+        };
+        let slice: Vec<Session> = sessions.into_iter().skip(start).take(limit + 1).collect();
+        let has_more = slice.len() > limit;
+        let data: Vec<Session> = slice.into_iter().take(limit).collect();
+        let next_cursor = if has_more {
+            data.last().map(|s| s.id.to_string())
+        } else {
+            None
+        };
+        Ok(ListPage {
+            data,
+            has_more,
+            next_cursor,
+            meta: None,
+        })
+    }
+
+    fn load_all_persisted_sessions(
+        &self,
+        filter: SessionListFilter,
+    ) -> Result<Vec<Session>, ServerError> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = self.store.list_persisted(
+                filter.clone(),
+                cursor.as_deref(),
+                Some(MAX_PAGE_LIMIT),
+            )?;
+            all.extend(page.data);
+            if !page.has_more {
+                break;
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    /// Creates and loads a new session (`POST /v1/sessions`).
+    ///
+    /// # Errors
+    /// Validates workspace roots, policy ceiling, model profile, built-in tool names, and options.
+    pub async fn create_session(&self, req: CreateSessionRequest) -> Result<Session, ServerError> {
+        self.ensure_accepting()?;
+        let requested_cwd = req
+            .cwd
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.config.default_cwd.clone());
+        let cwd = self.config.validate_workspace_cwd(&requested_cwd)?;
+        let permissions = self
+            .config
+            .policy_ceiling
+            .resolve(req.permissions.as_ref())?;
+        let profile = self.models.resolve(req.model_id.as_deref())?;
+
+        let builtin_tools = if let Some(names) = req.builtin_tools {
+            let mut parsed = Vec::with_capacity(names.len());
+            for name in names {
+                let tool = BuiltinTool::from_name(&name).ok_or_else(|| {
+                    ServerError::invalid_param(
+                        Some("builtinTools"),
+                        format!("unknown builtin tool `{name}`"),
+                    )
+                })?;
+                if parsed.contains(&tool) {
+                    return Err(ServerError::invalid_param(
+                        Some("builtinTools"),
+                        format!("duplicate builtin tool `{name}`"),
+                    ));
+                }
+                parsed.push(tool);
+            }
+            parsed
+        } else {
+            self.config.default_builtin_tools.clone()
+        };
+
+        let max_steps = req.max_steps.unwrap_or(self.config.default_max_steps);
+        if max_steps == 0 {
+            return Err(ServerError::invalid_param(
+                Some("maxSteps"),
+                "maxSteps must be positive",
+            ));
+        }
+
+        let approval_timeout = match req.approval_timeout_ms {
+            Some(0) => {
+                return Err(ServerError::invalid_param(
+                    Some("approvalTimeoutMs"),
+                    "approvalTimeoutMs must be positive",
+                ));
+            }
+            Some(ms) => Some(Duration::from_millis(ms)),
+            None => self.config.default_approval_timeout,
+        };
+
+        let context_budget = req.context_budget.or(self.config.default_context_budget);
+        let auto_compact = req.auto_compact.unwrap_or(self.config.default_auto_compact);
+
+        let persistence_mode = req.persistence.unwrap_or_default();
+        let persistence = match persistence_mode {
+            PersistenceMode::Memory => SessionPersistence::Memory,
+            PersistenceMode::Jsonl => {
+                tokio::fs::create_dir_all(self.store.root())
+                    .await
+                    .map_err(|err| {
+                        ServerError::Internal(format!(
+                            "failed to create session directory {}: {err}",
+                            self.store.root().display()
+                        ))
+                    })?;
+                let id = fresh_session_id();
+                SessionPersistence::Jsonl(self.store.session_path(&id))
+            }
+        };
+
+        let mut workspace = WorkspaceOptions::new(cwd);
+        workspace.permissions = permissions;
+        workspace.max_steps = max_steps;
+        workspace.model_retries = self.config.default_model_retries;
+        workspace.bash_timeout = self.config.default_bash_timeout;
+        workspace.builtin_tools = builtin_tools;
+        workspace.context_budget = context_budget;
+        workspace.auto_compact = auto_compact;
+        workspace.skill_directories = self.config.skill_directories.clone();
+        workspace.template_directories = self.config.template_directories.clone();
+        workspace.extensions = self.config.extensions.clone();
+
+        let request_options = match req.options.as_ref() {
+            Some(patch) => apply_model_options_patch(&profile.default_options, patch),
+            None => profile.default_options.clone(),
+        };
+
+        let mut options = SessionOptions::new(profile.client.clone(), profile.model.clone());
+        options.approval = ApprovalOptions {
+            channel: ApprovalChannel::Handle,
+            timeout: approval_timeout,
+        };
+        options.workspace = workspace;
+        options.request_options = request_options;
+        options.persistence = persistence;
+        options.title = req.title;
+        options.metadata = req.metadata.unwrap_or_default();
+
+        let handle = self.runtime.create_session(options).await?;
+        self.events
+            .attach_session(&handle, Arc::clone(&self.approvals));
+        Ok(handle.session_snapshot())
+    }
+
+    /// Reads a session's authoritative snapshot without loading unloaded sessions (`GET /v1/sessions/{id}`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`] if the session exists neither in memory nor on disk.
+    pub async fn get_session(&self, session_id: &SessionId) -> Result<Session, ServerError> {
+        if let Ok(handle) = self.loaded_handle(session_id).await {
+            return Ok(handle.session_snapshot());
+        }
+        self.store
+            .read_session(session_id)
+            .map_err(ServerError::from)
+    }
+
+    /// Applies partial metadata, archive, or idle-only model option updates (`PATCH /v1/sessions/{id}`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionBusy`] if `options` is patched while busy,
+    /// [`ServerError::SessionNotFound`] if unknown, or [`ServerError::InvalidParameter`] if unloaded.
+    pub async fn update_session(
+        &self,
+        session_id: &SessionId,
+        req: UpdateSessionRequest,
+    ) -> Result<Session, ServerError> {
+        self.ensure_accepting()?;
+        let handle = self.require_loaded_handle(session_id).await?;
+        self.events.touch_activity(session_id);
+        handle.update_metadata(req).await.map_err(ServerError::from)
+    }
+
+    /// Loads or recovers a persisted session into memory, idempotently returning an already loaded session.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`], [`ServerError::SessionLocked`],
+    /// [`ServerError::SessionCorrupt`], [`ServerError::WorkspaceNotAllowed`], or [`ServerError::ModelNotFound`].
+    pub async fn open_session(
+        &self,
+        session_id: &SessionId,
+        req: OpenSessionRequest,
+    ) -> Result<OpenSessionResponse, ServerError> {
+        self.ensure_accepting()?;
+        if let Ok(handle) = self.loaded_handle(session_id).await {
+            self.events.touch_activity(session_id);
+            return Ok(OpenSessionResponse {
+                session: handle.session_snapshot(),
+                recovered: None,
+            });
+        }
+
+        let persisted = self.store.read_session(session_id)?;
+        let cwd = self
+            .config
+            .validate_workspace_cwd(&PathBuf::from(&persisted.cwd))?;
+        let profile = match self.models.resolve(Some(&persisted.model.id)) {
+            Ok(profile) => profile,
+            Err(_) => self.models.resolve(None)?,
+        };
+
+        let approval_timeout = match req.approval_timeout_ms {
+            Some(0) => {
+                return Err(ServerError::invalid_param(
+                    Some("approvalTimeoutMs"),
+                    "approvalTimeoutMs must be positive",
+                ));
+            }
+            Some(ms) => Some(Duration::from_millis(ms)),
+            None => self.config.default_approval_timeout,
+        };
+
+        let permissions = self.config.policy_ceiling.resolve(None)?;
+        let mut workspace = WorkspaceOptions::new(cwd);
+        workspace.permissions = permissions;
+        workspace.max_steps = self.config.default_max_steps;
+        workspace.model_retries = self.config.default_model_retries;
+        workspace.bash_timeout = self.config.default_bash_timeout;
+        workspace.builtin_tools = self.config.default_builtin_tools.clone();
+        workspace.context_budget = self.config.default_context_budget;
+        workspace.auto_compact = self.config.default_auto_compact;
+        workspace.skill_directories = self.config.skill_directories.clone();
+        workspace.template_directories = self.config.template_directories.clone();
+        workspace.extensions = self.config.extensions.clone();
+
+        let request_options = match req.options.as_ref() {
+            Some(patch) => apply_model_options_patch(&profile.default_options, patch),
+            None => profile.default_options.clone(),
+        };
+
+        let mut options = SessionOptions::new(profile.client.clone(), profile.model.clone());
+        options.approval = ApprovalOptions {
+            channel: ApprovalChannel::Handle,
+            timeout: approval_timeout,
+        };
+        options.workspace = workspace;
+        options.request_options = request_options;
+
+        let path = self.store.session_path(session_id);
+        let handle = self.runtime.open_session(options, path).await?;
+        self.events
+            .attach_session(&handle, Arc::clone(&self.approvals));
+        let view = handle.snapshot();
+        Ok(OpenSessionResponse {
+            session: view.session,
+            recovered: view.recovered,
+        })
+    }
+
+    /// Closes and unloads a session, releasing its exclusive JSONL write lock (`POST /v1/sessions/{id}/close`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionBusy`] when `req.force == false` and a run is active, or
+    /// [`ServerError::SessionNotFound`] if the session does not exist.
+    pub async fn close_session(
+        &self,
+        session_id: &SessionId,
+        req: CloseSessionRequest,
+    ) -> Result<CloseSessionResponse, ServerError> {
+        if self.loaded_handle(session_id).await.is_err() {
+            // Idempotent close for an already-unloaded persisted session; 404 if nonexistent.
+            let _ = self.store.read_session(session_id)?;
+            return Ok(CloseSessionResponse {
+                id: session_id.clone(),
+                closed: true,
+            });
+        }
+        self.close_session_with_reason(session_id, req.force, SessionCloseReason::ClientClosed)
+            .await?;
+        Ok(CloseSessionResponse {
+            id: session_id.clone(),
+            closed: true,
+        })
+    }
+
+    pub(crate) async fn close_session_with_reason(
+        &self,
+        session_id: &SessionId,
+        force: bool,
+        reason: SessionCloseReason,
+    ) -> Result<(), ServerError> {
+        self.runtime
+            .close_session_with_reason(session_id, force, reason)
+            .await?;
+        self.approvals.remove_session(session_id);
+        self.events.detach_session(session_id);
+        Ok(())
+    }
+
+    /// Forks a persisted session from an optional item boundary into a new independent child session.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`], [`ServerError::ItemNotFound`], or
+    /// [`ServerError::InvalidParameter`] if the session is memory-only or the boundary is invalid.
+    pub async fn fork_session(
+        &self,
+        session_id: &SessionId,
+        req: ForkSessionRequest,
+    ) -> Result<Session, ServerError> {
+        self.ensure_accepting()?;
+        let path = self.store.session_path(session_id);
+        if !path.exists() {
+            if self.loaded_handle(session_id).await.is_ok() {
+                return Err(ServerError::invalid_param(
+                    Some("sessionId"),
+                    "cannot fork an in-memory session without JSONL persistence",
+                ));
+            }
+            return Err(ServerError::SessionNotFound(session_id.clone()));
+        }
+        self.store
+            .fork_session(
+                session_id,
+                req.from_item_id,
+                ForkOptions {
+                    title: req.title,
+                    metadata: req.metadata,
+                },
+            )
+            .map_err(ServerError::from)
+    }
+
+    /// Queries workspace instructions, skills, prompt templates, and registered tool declarations.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`] if the session does not exist.
+    pub async fn session_resources(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<SessionResources, ServerError> {
+        if let Ok(handle) = self.loaded_handle(session_id).await {
+            return handle.resources().await.map_err(ServerError::from);
+        }
+        let persisted = self.store.read_session(session_id)?;
+        let mut workspace = WorkspaceOptions::new(&persisted.cwd);
+        workspace.skill_directories = self.config.skill_directories.clone();
+        workspace.template_directories = self.config.template_directories.clone();
+        let catalog = ResourceCatalog::discover(&workspace).await?;
+        Ok(SessionResources {
+            instructions: Vec::new(),
+            skills: catalog
+                .skills
+                .iter()
+                .map(|s| ResourceEntry {
+                    name: s.name.clone(),
+                    path: s.path.display().to_string(),
+                    description: Some(s.description.clone()),
+                })
+                .collect(),
+            prompt_templates: catalog
+                .templates
+                .iter()
+                .map(|t| ResourceEntry {
+                    name: t.name.clone(),
+                    path: t.path.display().to_string(),
+                    description: None,
+                })
+                .collect(),
+            tools: Vec::new(),
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Items, Compaction & Tree
+    // -------------------------------------------------------------------------
+
+    /// Lists paginated active-path items (lock-free read-only for unloaded sessions).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`], [`ServerError::InvalidCursor`], or
+    /// [`ServerError::InvalidParameter`].
+    pub async fn list_items(
+        &self,
+        session_id: &SessionId,
+        query: ItemQuery,
+    ) -> Result<ListPage<Item>, ServerError> {
+        if let Ok(handle) = self.loaded_handle(session_id).await {
+            return handle.items(query).await.map_err(ServerError::from);
+        }
+        self.store
+            .read_items(session_id, query)
+            .map_err(ServerError::from)
+    }
+
+    /// Compacts active context while idle (`POST /v1/sessions/{id}/compact`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionBusy`], [`ServerError::InvalidCompactionBoundary`],
+    /// [`ServerError::SessionNotFound`], or [`ServerError::InvalidParameter`].
+    pub async fn compact_session(
+        &self,
+        session_id: &SessionId,
+        req: CompactSessionRequest,
+    ) -> Result<CompactSessionResponse, ServerError> {
+        self.ensure_accepting()?;
+        let handle = self.require_loaded_handle(session_id).await?;
+        self.events.touch_activity(session_id);
+        let (compaction_item, record_seq) = handle
+            .compact(req.summary, req.retained_from_item_id)
+            .await?;
+        Ok(CompactSessionResponse {
+            compaction_item,
+            record_seq,
+        })
+    }
+
+    /// Reads the immutable conversation tree and active branch head (lock-free for unloaded sessions).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`] or [`ServerError::SessionCorrupt`].
+    pub async fn session_tree(
+        &self,
+        session_id: &SessionId,
+        include_items: bool,
+    ) -> Result<SessionTreeView, ServerError> {
+        if let Ok(handle) = self.loaded_handle(session_id).await {
+            return handle.tree(include_items).await.map_err(ServerError::from);
+        }
+        self.store
+            .read_tree(session_id, include_items)
+            .map_err(ServerError::from)
+    }
+
+    /// Moves the active branch pointer in place while idle (`POST /v1/sessions/{id}/checkout`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionBusy`], [`ServerError::ItemNotFound`], or
+    /// [`ServerError::InvalidParameter`].
+    pub async fn checkout_session(
+        &self,
+        session_id: &SessionId,
+        req: CheckoutRequest,
+    ) -> Result<CheckoutResponse, ServerError> {
+        self.ensure_accepting()?;
+        let handle = self.require_loaded_handle(session_id).await?;
+        self.events.touch_activity(session_id);
+        let (head_item_id, record_seq) = handle.checkout(req.item_id).await?;
+        Ok(CheckoutResponse {
+            head_item_id,
+            record_seq,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Runs & Multi-Step Control
+    // -------------------------------------------------------------------------
+
+    /// Lists paginated runs for a session (lock-free read-only for unloaded sessions).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`], [`ServerError::InvalidCursor`], or
+    /// [`ServerError::InvalidParameter`].
+    pub async fn list_runs(
+        &self,
+        session_id: &SessionId,
+        query: RunQuery,
+    ) -> Result<ListPage<Run>, ServerError> {
+        if let Ok(handle) = self.loaded_handle(session_id).await {
+            return handle
+                .runs(query.order, query.cursor.as_deref(), query.limit)
+                .await
+                .map_err(ServerError::from);
+        }
+        self.store
+            .read_runs(session_id, query)
+            .map_err(ServerError::from)
+    }
+
+    /// Starts a new run while the session is idle (`POST /v1/sessions/{id}/runs`).
+    ///
+    /// Enforces `Idempotency-Key` deduplication and conflict detection (`409 idempotency_conflict`)
+    /// as well as strict busy rejection (`409 session_busy` with `activeRunId`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionBusy`], [`ServerError::IdempotencyConflict`],
+    /// [`ServerError::BlankInput`], [`ServerError::InvalidParameter`], or [`ServerError::SessionNotFound`].
+    pub async fn start_run(
+        &self,
+        session_id: &SessionId,
+        req: StartRunRequest,
+        idempotency_key: Option<&str>,
+    ) -> Result<Run, ServerError> {
+        self.ensure_accepting()?;
+        if let Some(0) = req.max_steps {
+            return Err(ServerError::invalid_param(
+                Some("maxSteps"),
+                "maxSteps must be positive",
+            ));
+        }
+
+        let reservation = if let Some(key) = idempotency_key {
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::invalid_param(
+                    Some("Idempotency-Key"),
+                    "Idempotency-Key header must not be empty",
+                ));
+            }
+            let fp = IdempotencyStore::fingerprint(&req)?;
+            match self.idempotency.begin(session_id, trimmed, fp).await? {
+                IdempotencyBegin::Replay(existing_run_id) => {
+                    return self.get_run(session_id, &existing_run_id).await;
+                }
+                IdempotencyBegin::Proceed(res) => Some(res),
+            }
+        } else {
+            None
+        };
+
+        let handle = self.require_loaded_handle(session_id).await?;
+        self.events.touch_activity(session_id);
+
+        let override_options = if let Some(patch) = req.options.as_ref() {
+            let snap = handle.session_snapshot();
+            let base = self
+                .models
+                .resolve(Some(&snap.model.id))
+                .map(|p| p.default_options.clone())
+                .unwrap_or_default();
+            Some(apply_model_options_patch(&base, patch))
+        } else {
+            None
+        };
+
+        let run = handle
+            .submit_with_options(req.input, req.max_steps, override_options)
+            .await?;
+        if let Some(res) = reservation {
+            res.commit(run.id.clone());
+        }
+        Ok(run)
+    }
+
+    /// Queries the authoritative snapshot of a single run (`GET /v1/sessions/{id}/runs/{runId}`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`] or [`ServerError::RunNotFound`].
+    pub async fn get_run(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+    ) -> Result<Run, ServerError> {
+        if let Ok(handle) = self.loaded_handle(session_id).await {
+            return handle.run(run_id).await.map_err(ServerError::from);
+        }
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = self.store.read_runs(
+                session_id,
+                RunQuery {
+                    order: SortOrder::Desc,
+                    cursor,
+                    limit: Some(MAX_PAGE_LIMIT),
+                },
+            )?;
+            if let Some(found) = page.data.into_iter().find(|r| &r.id == run_id) {
+                return Ok(found);
+            }
+            if !page.has_more {
+                return Err(ServerError::RunNotFound(run_id.clone()));
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                return Err(ServerError::RunNotFound(run_id.clone()));
+            }
+        }
+    }
+
+    /// Waits for `run_id` to reach a terminal state up to `timeout_ms` (`GET /runs/{runId}/wait`).
+    ///
+    /// Timing out returns [`ServerError::WaitTimeout`] (`408`) without cancelling the run.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::WaitTimeout`], [`ServerError::RunNotFound`],
+    /// [`ServerError::SessionNotFound`], or [`ServerError::InvalidParameter`].
+    pub async fn wait_run(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+        timeout_ms: u64,
+    ) -> Result<Run, ServerError> {
+        if timeout_ms == 0 {
+            return Err(ServerError::invalid_param(
+                Some("timeoutMs"),
+                "timeoutMs must be positive",
+            ));
+        }
+        if let Ok(handle) = self.loaded_handle(session_id).await {
+            self.events.touch_activity(session_id);
+            match tokio::time::timeout(Duration::from_millis(timeout_ms), handle.wait(run_id)).await
+            {
+                Ok(result) => return result.map_err(ServerError::from),
+                Err(_) => return Err(ServerError::WaitTimeout { timeout_ms }),
+            }
+        }
+        let run = self.get_run(session_id, run_id).await?;
+        if run.status.is_terminal() {
+            Ok(run)
+        } else {
+            Err(ServerError::WaitTimeout { timeout_ms })
+        }
+    }
+
+    /// Lists paginated [`StepSummary`] entries for a run (`GET /runs/{runId}/steps`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`], [`ServerError::RunNotFound`],
+    /// [`ServerError::InvalidCursor`], or [`ServerError::InvalidParameter`].
+    pub async fn list_steps(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+        cursor: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<ListPage<StepSummary>, ServerError> {
+        if let Ok(handle) = self.loaded_handle(session_id).await {
+            return handle
+                .steps(run_id, cursor, limit)
+                .await
+                .map_err(ServerError::from);
+        }
+        self.store
+            .read_steps(session_id, run_id, cursor, limit)
+            .map_err(ServerError::from)
+    }
+
+    /// Enqueues steering or follow-up input for an active run (`POST /runs/{runId}/inputs`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::StaleRun`], [`ServerError::BlankInput`],
+    /// [`ServerError::InvalidParameter`], or [`ServerError::SessionNotFound`].
+    pub async fn enqueue_input(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+        req: EnqueueInputRequest,
+    ) -> Result<EnqueueInputResponse, ServerError> {
+        self.ensure_accepting()?;
+        let handle = match self.loaded_handle(session_id).await {
+            Ok(handle) => handle,
+            Err(_) => {
+                // Verify whether session/run exists on disk so we return 409 stale_run or 404 accurately.
+                let _ = self.get_run(session_id, run_id).await?;
+                return Err(ServerError::StaleRun {
+                    expected: None,
+                    actual: run_id.clone(),
+                });
+            }
+        };
+        self.events.touch_activity(session_id);
+        let record_seq = match req.delivery {
+            InputDelivery::Steer => handle.steer(run_id, req.input).await?,
+            InputDelivery::FollowUp => handle.follow_up(run_id, req.input).await?,
+            InputDelivery::Prompt => {
+                return Err(ServerError::invalid_param(
+                    Some("delivery"),
+                    "delivery must be `steer` or `follow_up`",
+                ));
+            }
+        };
+        Ok(EnqueueInputResponse {
+            accepted: true,
+            record_seq,
+        })
+    }
+
+    /// Clears unconsumed queued inputs for an active run (`DELETE /runs/{runId}/inputs`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::StaleRun`], [`ServerError::RunNotFound`], or [`ServerError::SessionNotFound`].
+    pub async fn clear_inputs(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+    ) -> Result<ClearInputsResponse, ServerError> {
+        let handle = match self.loaded_handle(session_id).await {
+            Ok(handle) => handle,
+            Err(_) => {
+                let _ = self.get_run(session_id, run_id).await?;
+                return Err(ServerError::StaleRun {
+                    expected: None,
+                    actual: run_id.clone(),
+                });
+            }
+        };
+        self.events.touch_activity(session_id);
+        handle.clear_inputs(run_id).await?;
+        Ok(ClearInputsResponse { cleared: true })
+    }
+
+    /// Requests cooperative cancellation of an active run (`POST /runs/{runId}/cancel`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::StaleRun`], [`ServerError::RunNotFound`], or [`ServerError::SessionNotFound`].
+    pub async fn cancel_run(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+    ) -> Result<Run, ServerError> {
+        let handle = match self.loaded_handle(session_id).await {
+            Ok(handle) => handle,
+            Err(_) => {
+                let _ = self.get_run(session_id, run_id).await?;
+                return Err(ServerError::StaleRun {
+                    expected: None,
+                    actual: run_id.clone(),
+                });
+            }
+        };
+        self.events.touch_activity(session_id);
+        handle.cancel(run_id).await.map_err(ServerError::from)
+    }
+
+    // -------------------------------------------------------------------------
+    // Approvals (Flat Routes)
+    // -------------------------------------------------------------------------
+
+    /// Lists pending or all approval requests across loaded sessions (`GET /v1/approvals`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`], [`ServerError::InvalidCursor`], or
+    /// [`ServerError::InvalidParameter`].
+    pub async fn list_approvals(
+        &self,
+        session_id: Option<&SessionId>,
+        status: ApprovalStatusFilter,
+        cursor: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<ListPage<ApprovalRequest>, ServerError> {
+        let limit = resolve_limit(limit)?;
+        let mut approvals = Vec::new();
+        if let Some(sid) = session_id {
+            if let Ok(handle) = self.loaded_handle(sid).await {
+                approvals = handle.approvals(status).await?;
+            } else {
+                // Ensure session exists on disk; unloaded sessions have no live pending approvals.
+                let _ = self.store.read_session(sid)?;
+            }
+        } else {
+            for handle in self.runtime.loaded_handles().await {
+                if let Ok(list) = handle.approvals(status).await {
+                    for item in list {
+                        self.approvals
+                            .insert(item.id.clone(), item.session_id.clone());
+                        approvals.push(item);
+                    }
+                }
+            }
+        }
+
+        approvals.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let start = if let Some(cursor) = cursor {
+            let cursor_id: ApprovalId = cursor.parse().map_err(|_| {
+                ServerError::InvalidCursor(format!("invalid approval cursor: {cursor}"))
+            })?;
+            let pos = approvals
+                .iter()
+                .position(|a| a.id == cursor_id)
+                .ok_or_else(|| {
+                    ServerError::InvalidCursor(format!("approval cursor not found: {cursor}"))
+                })?;
+            pos + 1
+        } else {
+            0
+        };
+
+        let slice: Vec<ApprovalRequest> =
+            approvals.into_iter().skip(start).take(limit + 1).collect();
+        let has_more = slice.len() > limit;
+        let data: Vec<ApprovalRequest> = slice.into_iter().take(limit).collect();
+        let next_cursor = if has_more {
+            data.last().map(|a| a.id.to_string())
+        } else {
+            None
+        };
+        Ok(ListPage {
+            data,
+            has_more,
+            next_cursor,
+            meta: None,
+        })
+    }
+
+    /// Queries a single approval request by ID (`GET /v1/approvals/{approvalId}`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::ApprovalNotFound`] if the approval does not exist in any loaded session.
+    pub async fn get_approval(
+        &self,
+        approval_id: &ApprovalId,
+    ) -> Result<ApprovalRequest, ServerError> {
+        let handle = self.resolve_approval_handle(approval_id).await?;
+        handle
+            .approval(approval_id)
+            .await
+            .map_err(ServerError::from)
+    }
+
+    /// Submits a client decision for an approval request (`POST /v1/approvals/{approvalId}/reply`).
+    ///
+    /// Identical repeated decisions succeed idempotently (`200`); conflicting decisions return
+    /// [`ServerError::ApprovalConflict`] (`409`); disallowed decisions return
+    /// [`ServerError::InvalidApprovalDecision`] (`422`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::ApprovalNotFound`], [`ServerError::ApprovalConflict`], or
+    /// [`ServerError::InvalidApprovalDecision`].
+    pub async fn reply_approval(
+        &self,
+        approval_id: &ApprovalId,
+        reply: ApprovalReply,
+    ) -> Result<ApprovalRequest, ServerError> {
+        let handle = self.resolve_approval_handle(approval_id).await?;
+        self.events.touch_activity(handle.session_id());
+        handle
+            .respond_approval(approval_id, reply)
+            .await
+            .map_err(ServerError::from)
+    }
+
+    async fn resolve_approval_handle(
+        &self,
+        approval_id: &ApprovalId,
+    ) -> Result<SessionHandle, ServerError> {
+        if let Some(sid) = self.approvals.get(approval_id)
+            && let Ok(handle) = self.loaded_handle(&sid).await
+        {
+            return Ok(handle);
+        }
+        // Fallback scan eliminates any race between owner emitting approval.requested
+        // and the EventHub bridge task updating ApprovalIndex.
+        for handle in self.runtime.loaded_handles().await {
+            if handle.approval(approval_id).await.is_ok() {
+                self.approvals
+                    .insert(approval_id.clone(), handle.session_id().clone());
+                return Ok(handle);
+            }
+        }
+        Err(ServerError::ApprovalNotFound(approval_id.clone()))
+    }
+
+    // -------------------------------------------------------------------------
+    // Real-time Event Subscriptions
+    // -------------------------------------------------------------------------
+
+    /// Subscribes to real-time [`rpi_protocol::ServerEvent`] frames for one loaded session.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`] if the session does not exist, or
+    /// [`ServerError::InvalidParameter`] if the session is persisted on disk but not loaded.
+    pub async fn subscribe_session(
+        &self,
+        session_id: &SessionId,
+        last_event_id: Option<&str>,
+    ) -> Result<EventStream, ServerError> {
+        let handle = self.require_loaded_handle(session_id).await?;
+        Ok(self.events.subscribe_session(&handle, last_event_id))
+    }
+
+    /// Subscribes to real-time [`rpi_protocol::ServerEvent`] frames across all (or filtered) sessions.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::ServerShuttingDown`] if the server is shutting down.
+    pub async fn subscribe_global(
+        &self,
+        session_ids: &[SessionId],
+        last_event_id: Option<&str>,
+    ) -> Result<EventStream, ServerError> {
+        self.ensure_accepting()?;
+        let filter: BTreeSet<SessionId> = session_ids.iter().cloned().collect();
+        let handles = self.runtime.loaded_handles().await;
+        Ok(self.events.subscribe_global(handles, filter, last_event_id))
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal Helpers
+    // -------------------------------------------------------------------------
+
+    async fn loaded_handle(&self, session_id: &SessionId) -> Result<SessionHandle, ServerError> {
+        let handle = self.runtime.session(session_id).await?;
+        if handle.snapshot().session.status == SessionStatus::Closed {
+            return Err(ServerError::SessionNotFound(session_id.clone()));
+        }
+        Ok(handle)
+    }
+
+    async fn require_loaded_handle(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<SessionHandle, ServerError> {
+        if let Ok(handle) = self.loaded_handle(session_id).await {
+            return Ok(handle);
+        }
+        // Distinguish nonexistent session (404) from unloaded persisted session (400).
+        let _ = self.store.read_session(session_id)?;
+        Err(ServerError::invalid_param(
+            Some("sessionId"),
+            format!(
+                "session `{session_id}` is not loaded; open it via POST /v1/sessions/{session_id}/open first"
+            ),
+        ))
+    }
+}
+
+fn resolve_limit(limit: Option<usize>) -> Result<usize, ServerError> {
+    match limit {
+        Some(0) => Err(ServerError::invalid_param(
+            Some("limit"),
+            "limit must be positive",
+        )),
+        Some(n) => Ok(n.min(MAX_PAGE_LIMIT)),
+        None => Ok(DEFAULT_PAGE_LIMIT),
+    }
+}

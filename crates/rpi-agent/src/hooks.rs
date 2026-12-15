@@ -1,6 +1,6 @@
 use crate::{
     AgentContext, AgentMessage, AgentToolResult, BoxFuture, CancellationToken, HookError,
-    TurnOutcome,
+    StepOutcome,
 };
 use rpi_ai::{AssistantMessage, Message, Model, RequestOptions, StreamError, ToolCall};
 
@@ -35,12 +35,12 @@ pub struct RequestUpdate {
     /// Replace all request options.
     pub options: Option<RequestOptions>,
 }
-/// Updates applied only after another turn has been scheduled.
+/// Updates applied only after another step has been scheduled.
 #[derive(Debug, Clone, Default)]
-pub struct NextTurnUpdate {
+pub struct NextStepUpdate {
     /// Persistent context, model or option replacements.
     pub request: RequestUpdate,
-    /// Additional inputs to append with message events in the next turn.
+    /// Additional inputs to append with message events in the next step.
     pub messages: Vec<AgentMessage>,
 }
 /// Tool policy context after successful schema validation.
@@ -68,10 +68,10 @@ pub enum ToolCallDecision {
         terminate: bool,
     },
 }
-/// Explicit scheduling override after a turn settles.
+/// Explicit scheduling override after a step settles.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum TurnDecision {
+pub enum StepDecision {
     /// Use tools and queues to decide whether to continue.
     #[default]
     Default,
@@ -80,14 +80,16 @@ pub enum TurnDecision {
     /// End without consuming queued messages.
     End,
 }
-/// Settled turn plus application history for scheduling and preparation hooks.
+/// Settled step plus application history for scheduling and preparation hooks.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub struct AgentTurnContext {
+pub struct StepContext {
+    /// One-based index of the settled step within the current run.
+    pub step_index: usize,
     /// Current persistent context.
     pub context: AgentContext,
     /// The settled model/tool result or failure.
-    pub outcome: TurnOutcome,
+    pub outcome: StepOutcome,
     /// All messages committed during this run so far.
     pub new_messages: Vec<AgentMessage>,
 }
@@ -96,9 +98,14 @@ pub struct AgentTurnContext {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ModelRetryContext {
+    /// One-based index of the step whose model generation failed.
+    pub step_index: usize,
     /// Generation failure and its diagnostic draft, never committed as an assistant.
     pub error: StreamError,
-    /// Number of retries already performed for this model turn; initially zero.
+    /// Number of retries already performed within this step; initially zero.
+    ///
+    /// When a retry is approved, [`crate::AgentEvent::StepRetry`] emits
+    /// `attempt = retries + 1`.
     pub retries: usize,
 }
 
@@ -121,7 +128,7 @@ pub enum ModelRetryDecision {
 /// Hook failures end the run after committed tool calls are settled. Hooks should
 /// observe cancellation themselves when awaiting external work.
 pub trait AgentHooks: Send + Sync + std::fmt::Debug {
-    /// Decides whether to retry an uncommitted model stream after failed-turn events.
+    /// Decides whether to retry an uncommitted model stream after failed-step events.
     ///
     /// Request, subscriber, hook and tool errors never reach this hook. Policies
     /// should bound attempts and honor cancellation while waiting for backoff.
@@ -182,21 +189,21 @@ pub trait AgentHooks: Send + Sync + std::fmt::Debug {
     ) -> BoxFuture<'_, Result<RequestUpdate, HookError>> {
         Box::pin(async { Ok(RequestUpdate::default()) })
     }
-    /// Runs after turn settlement, including model errors and cancellation.
-    fn finish_turn(
+    /// Runs after step settlement, including model errors and cancellation.
+    fn finish_step(
         &self,
-        _context: AgentTurnContext,
+        _context: StepContext,
         _cancellation: CancellationToken,
-    ) -> BoxFuture<'_, Result<TurnDecision, HookError>> {
-        Box::pin(async { Ok(TurnDecision::Default) })
+    ) -> BoxFuture<'_, Result<StepDecision, HookError>> {
+        Box::pin(async { Ok(StepDecision::Default) })
     }
-    /// Prepares a scheduled noninitial turn before its TurnStart event.
-    fn prepare_next_turn(
+    /// Prepares a scheduled noninitial step before its StepStart event.
+    fn prepare_next_step(
         &self,
-        _context: AgentTurnContext,
+        _context: StepContext,
         _cancellation: CancellationToken,
-    ) -> BoxFuture<'_, Result<NextTurnUpdate, HookError>> {
-        Box::pin(async { Ok(NextTurnUpdate::default()) })
+    ) -> BoxFuture<'_, Result<NextStepUpdate, HookError>> {
+        Box::pin(async { Ok(NextStepUpdate::default()) })
     }
 }
 /// Default hooks with no application policy.

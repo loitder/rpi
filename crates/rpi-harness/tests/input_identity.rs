@@ -2,8 +2,8 @@
 mod common;
 use common::Fixture;
 use rpi_agent::{
-    AgentHooks, AgentMessage, AgentTurnContext, BoxFuture, CancellationToken, HookError,
-    NextTurnUpdate, RequestContext, RequestUpdate, TurnDecision,
+    AgentHooks, AgentMessage, BoxFuture, CancellationToken, HookError, NextStepUpdate,
+    RequestContext, RequestUpdate, StepContext, StepDecision,
 };
 use rpi_ai::{
     ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderOptions, StopReason,
@@ -12,7 +12,7 @@ use rpi_ai::{
     stream::AdapterEvent,
 };
 use rpi_harness::Extension;
-use rpi_protocol::{PromptInput, RunOutcome};
+use rpi_protocol::{Input, RunStatus};
 use serde_json::Value;
 use std::{
     path::Path,
@@ -24,15 +24,17 @@ use std::{
 };
 use tokio::sync::Notify;
 
-fn input(text: &str) -> PromptInput {
-    PromptInput { text: text.into() }
+fn input(text: &str) -> Input {
+    Input::from(text)
 }
+
 fn user(text: &str) -> AgentMessage {
     Message::User(UserMessage {
         content: vec![UserContent::Text(text.into())],
     })
     .into()
 }
+
 fn text() -> Vec<ScriptStep> {
     vec![
         AdapterEvent::BlockStart {
@@ -55,6 +57,7 @@ fn text() -> Vec<ScriptStep> {
     .map(ScriptStep::Event)
     .collect()
 }
+
 fn blocked() -> Vec<ScriptStep> {
     vec![ScriptStep::Barrier(Arc::new(Notify::new()))]
 }
@@ -62,7 +65,7 @@ fn blocked() -> Vec<ScriptStep> {
 fn assert_plain(messages: &[AgentMessage]) {
     assert!(
         messages.iter().all(
-            |message| !matches!(message, AgentMessage::Custom {kind,..} if kind == "rpi.input")
+            |message| !matches!(message, AgentMessage::Custom { kind, .. } if kind == "rpi.input")
         ),
         "internal input transport leaked: {messages:?}"
     );
@@ -75,6 +78,7 @@ struct Boundary {
     pause_once: AtomicBool,
     inject: bool,
 }
+
 impl AgentHooks for Boundary {
     fn prepare_request(
         &self,
@@ -84,28 +88,30 @@ impl AgentHooks for Boundary {
         assert_plain(context.context.messages());
         Box::pin(async { Ok(RequestUpdate::default()) })
     }
-    fn finish_turn(
+
+    fn finish_step(
         &self,
-        context: AgentTurnContext,
+        context: StepContext,
         _: CancellationToken,
-    ) -> BoxFuture<'_, Result<TurnDecision, HookError>> {
+    ) -> BoxFuture<'_, Result<StepDecision, HookError>> {
         assert_plain(context.context.messages());
         assert_plain(&context.new_messages);
-        if let rpi_agent::TurnOutcome::Failed(error) = &context.outcome {
+        if let rpi_agent::StepOutcome::Failed(error) = &context.outcome {
             assert_plain(error.new_messages());
         }
         let decision = if self.inject {
-            TurnDecision::Continue
+            StepDecision::Continue
         } else {
-            TurnDecision::Default
+            StepDecision::Default
         };
         Box::pin(async move { Ok(decision) })
     }
-    fn prepare_next_turn(
+
+    fn prepare_next_step(
         &self,
-        context: AgentTurnContext,
+        context: StepContext,
         _: CancellationToken,
-    ) -> BoxFuture<'_, Result<NextTurnUpdate, HookError>> {
+    ) -> BoxFuture<'_, Result<NextStepUpdate, HookError>> {
         assert_plain(context.context.messages());
         assert_plain(&context.new_messages);
         Box::pin(async move {
@@ -113,7 +119,7 @@ impl AgentHooks for Boundary {
                 self.entered.notify_one();
                 self.release.notified().await;
             }
-            Ok(NextTurnUpdate {
+            Ok(NextStepUpdate {
                 messages: if self.inject {
                     vec![user("same")]
                 } else {
@@ -150,19 +156,29 @@ async fn session(
         settings.extensions.push(extension);
     }
     (
-        Fixture::create(client, model, settings, root.join("identity.jsonl"))
+        Fixture::create(client, model, settings, root.join("ses_identity.jsonl"))
             .await
             .unwrap(),
         adapter,
     )
 }
+
 fn records(root: &Path) -> Vec<Value> {
-    std::fs::read_to_string(root.join("identity.jsonl"))
+    std::fs::read_to_string(root.join("ses_identity.jsonl"))
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
 }
+
+fn record_seq(record: &Value) -> u64 {
+    record["record_seq"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap()
+}
+
 fn materialized(records: &[Value]) -> Vec<Option<u64>> {
     records
         .iter()
@@ -172,13 +188,16 @@ fn materialized(records: &[Value]) -> Vec<Option<u64>> {
         .map(|record| record["entry"]["input_id"].as_u64())
         .collect()
 }
+
 fn queued(records: &[Value], steering: bool) -> Vec<u64> {
+    let delivery = if steering { "steer" } else { "follow_up" };
     records
         .iter()
-        .filter(|record| record["type"] == "input_queued" && record["steering"] == steering)
-        .map(|record| record["record_seq"].as_u64().unwrap())
+        .filter(|record| record["type"] == "input_queued" && record["delivery"] == delivery)
+        .map(record_seq)
         .collect()
 }
+
 async fn wait_calls(adapter: &ScriptedAdapter, count: usize) {
     while adapter.calls() < count {
         tokio::task::yield_now().await;
@@ -199,8 +218,8 @@ async fn same_text_steering_keeps_its_identity_ahead_of_earlier_followup() {
     let run_id = session.accept(input("same")).await.unwrap();
     let control = session.control_handle();
     wait_calls(&adapter, 1).await;
-    control.follow_up(run_id, input("same")).await.unwrap();
-    control.steer(run_id, input("same")).await.unwrap();
+    control.follow_up(&run_id, input("same")).await.unwrap();
+    control.steer(&run_id, input("same")).await.unwrap();
     initial.notify_one();
     let token = CancellationToken::new();
     let cancel = async {
@@ -212,14 +231,13 @@ async fn same_text_steering_keeps_its_identity_ahead_of_earlier_followup() {
     })
     .await
     .unwrap();
-    assert_eq!(result.unwrap().outcome, RunOutcome::Cancelled);
+    assert_eq!(result.unwrap().status, RunStatus::Cancelled);
     let log = records(root.path());
-    let accepted = log
-        .iter()
-        .find(|record| record["type"] == "run_accepted")
-        .unwrap()["record_seq"]
-        .as_u64()
-        .unwrap();
+    let accepted = record_seq(
+        log.iter()
+            .find(|record| record["type"] == "run_accepted")
+            .unwrap(),
+    );
     assert_eq!(
         materialized(&log),
         [Some(accepted), Some(queued(&log, true)[0])]
@@ -242,22 +260,22 @@ async fn followup_already_taken_before_late_steering_keeps_fifo_identity() {
     let run_id = session.accept(input("initial")).await.unwrap();
     let control = session.control_handle();
     wait_calls(&adapter, 1).await;
-    control.follow_up(run_id, input("same")).await.unwrap();
+    control.follow_up(&run_id, input("same")).await.unwrap();
     initial.notify_one();
     let token = CancellationToken::new();
     let steer = async {
         hook.entered.notified().await;
-        control.steer(run_id, input("same")).await.unwrap();
+        control.steer(&run_id, input("same")).await.unwrap();
         hook.release.notify_one();
         wait_calls(&adapter, 2).await;
         token.cancel();
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(session.run_accepted(run_id, token.clone()), steer)
+        tokio::join!(session.run_accepted(run_id.clone(), token.clone()), steer)
     })
     .await
     .unwrap();
-    assert_eq!(result.unwrap().outcome, RunOutcome::Cancelled);
+    assert_eq!(result.unwrap().status, RunStatus::Cancelled);
     let log = records(root.path());
     let ids = materialized(&log);
     assert_eq!(
@@ -278,9 +296,9 @@ async fn clearing_queued_same_text_does_not_steal_its_replacement_identity() {
     let run_id = session.accept(input("initial")).await.unwrap();
     let control = session.control_handle();
     wait_calls(&adapter, 1).await;
-    control.follow_up(run_id, input("same")).await.unwrap();
-    control.clear_inputs(run_id).await.unwrap();
-    control.follow_up(run_id, input("same")).await.unwrap();
+    control.follow_up(&run_id, input("same")).await.unwrap();
+    control.clear_inputs(&run_id).await.unwrap();
+    control.follow_up(&run_id, input("same")).await.unwrap();
     initial.notify_one();
     let token = CancellationToken::new();
     let cancel = async {
@@ -292,7 +310,7 @@ async fn clearing_queued_same_text_does_not_steal_its_replacement_identity() {
     })
     .await
     .unwrap();
-    assert_eq!(result.unwrap().outcome, RunOutcome::Cancelled);
+    assert_eq!(result.unwrap().status, RunStatus::Cancelled);
     let log = records(root.path());
     assert_eq!(materialized(&log)[1], Some(queued(&log, false)[1]));
     assert!(!materialized(&log).contains(&Some(queued(&log, false)[0])));
@@ -314,17 +332,17 @@ async fn hook_user_with_identical_text_never_materializes_a_queued_input() {
     let token = CancellationToken::new();
     let enqueue = async {
         hook.entered.notified().await;
-        control.follow_up(run_id, input("same")).await.unwrap();
+        control.follow_up(&run_id, input("same")).await.unwrap();
         hook.release.notify_one();
         wait_calls(&adapter, 2).await;
         token.cancel();
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(session.run_accepted(run_id, token.clone()), enqueue)
+        tokio::join!(session.run_accepted(run_id.clone(), token.clone()), enqueue)
     })
     .await
     .unwrap();
-    assert_eq!(result.unwrap().outcome, RunOutcome::Cancelled);
+    assert_eq!(result.unwrap().status, RunStatus::Cancelled);
     let log = records(root.path());
     assert_eq!(materialized(&log)[1], None);
     assert_eq!(session.pending_inputs(), [input("same")]);

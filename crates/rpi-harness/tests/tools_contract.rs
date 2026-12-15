@@ -13,7 +13,7 @@ use rpi_harness::{
     Extension, RuntimeError, SessionError,
     tools::{BuiltinTool, CapturedOutput, OutputCapture},
 };
-use rpi_protocol::{DisplayEvent, PromptInput};
+use rpi_protocol::{Input, Item, ServerEventPayload};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -180,7 +180,7 @@ async fn typed_extension_validates_nested_schema_and_decodes_defaults() {
     let mut session = Fixture::new(client, model, settings).await.unwrap();
     let mut display = session.subscribe();
     session
-        .prompt(PromptInput { text: "run".into() }, CancellationToken::new())
+        .prompt(Input::from("run"), CancellationToken::new())
         .await
         .unwrap();
     assert_eq!(
@@ -204,11 +204,12 @@ async fn typed_extension_validates_nested_schema_and_decodes_defaults() {
     assert_eq!(adapter.requests()[0].context.tools.len(), 1);
     let mut artifacts = 0;
     while let Ok(event) = display.try_recv() {
-        if let DisplayEvent::ToolSettled {
-            details: Some(details),
-            ..
-        } = event
-            && let Some(path) = details["artifact"].as_str()
+        if let ServerEventPayload::ItemCompleted { item, .. } = event
+            && let Item::ToolCall {
+                metadata: Some(details),
+                ..
+            } = *item
+            && let Some(path) = details.get("artifact").and_then(|value| value.as_str())
         {
             assert_eq!(std::fs::read_to_string(path).unwrap(), "abcdefghijk");
             std::fs::remove_file(path).unwrap();
@@ -261,7 +262,7 @@ async fn builtin_selection_matches_projection_requests_and_generic_prompt() {
             expected
         );
         session
-            .prompt(PromptInput { text: "go".into() }, CancellationToken::new())
+            .prompt(Input::from("go"), CancellationToken::new())
             .await
             .unwrap();
         let requests = adapter.requests();
@@ -311,7 +312,7 @@ async fn replacement_requires_deselecting_the_builtin_and_duplicates_fail_regist
     ]);
     let mut session = Fixture::new(client, model, settings).await.unwrap();
     session
-        .prompt(PromptInput { text: "go".into() }, CancellationToken::new())
+        .prompt(Input::from("go"), CancellationToken::new())
         .await
         .unwrap();
     assert_eq!(executed.load(Ordering::SeqCst), 1);
@@ -356,7 +357,7 @@ async fn builtin_schemas_reject_unknown_empty_and_nonpositive_arguments_without_
         .await
         .unwrap();
     session
-        .prompt(PromptInput { text: "go".into() }, CancellationToken::new())
+        .prompt(Input::from("go"), CancellationToken::new())
         .await
         .unwrap();
     let results: Vec<_> = session
@@ -450,7 +451,7 @@ async fn oversized_files_are_rejected_and_exact_edits_preserve_line_endings() {
         .await
         .unwrap();
     session
-        .prompt(PromptInput { text: "go".into() }, CancellationToken::new())
+        .prompt(Input::from("go"), CancellationToken::new())
         .await
         .unwrap();
     let results: Vec<_> = session

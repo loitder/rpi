@@ -1,5 +1,6 @@
 //! Human-readable approval content shared by the terminal clients.
 use rpi_protocol::{ApprovalDecision, ApprovalRequest, ApprovalScope, ToolOrigin};
+use std::path::Path;
 
 pub(crate) fn clean(text: &str) -> String {
     text.chars()
@@ -13,28 +14,32 @@ pub(crate) fn clean(text: &str) -> String {
 }
 
 pub(crate) fn title(request: &ApprovalRequest) -> String {
-    let action = match (&request.origin, request.name.as_str()) {
+    let action = match (&request.origin, request.tool_name.as_str()) {
         (ToolOrigin::Builtin, "bash") => "Run shell command".into(),
         (ToolOrigin::Builtin, "write") => "Write file".into(),
         (ToolOrigin::Builtin, "edit") => "Edit file".into(),
         (ToolOrigin::Builtin, "read") => "Read file".into(),
-        (ToolOrigin::Builtin, "ls" | "find" | "grep") => format!("Search with {}", request.name),
+        (ToolOrigin::Builtin, "ls" | "find" | "grep") => {
+            format!("Search with {}", request.tool_name)
+        }
         (ToolOrigin::Mcp { server, tool, .. }, _) => format!("Call {server} / {tool}"),
-        (ToolOrigin::Extension { name }, _) => format!("Call {} · extension {name}", request.name),
-        _ => format!("Call {}", request.name),
+        (ToolOrigin::Extension { name }, _) => {
+            format!("Call {} · extension {name}", request.tool_name)
+        }
+        _ => format!("Call {}", request.tool_name),
     };
     clean(&action)
 }
 
 pub(crate) fn location(request: &ApprovalRequest) -> String {
-    clean(&if let Some(path) = &request.target {
+    clean(&if let Some(path) = &request.target_path {
         // Outside-workspace targets remain absolute and conspicuous.
-        match path.strip_prefix(&request.cwd) {
+        match Path::new(path).strip_prefix(Path::new(&request.cwd)) {
             Ok(relative) if !relative.as_os_str().is_empty() => relative.display().to_string(),
-            _ => path.display().to_string(),
+            _ => path.clone(),
         }
     } else {
-        format!("in {}", request.cwd.display())
+        format!("in {}", request.cwd)
     })
 }
 
@@ -53,7 +58,7 @@ pub(crate) fn preview(request: &ApprovalRequest) -> Vec<(char, String)> {
         }
     };
     if request.origin == ToolOrigin::Builtin {
-        match request.name.as_str() {
+        match request.tool_name.as_str() {
             "bash" => append("command", ' '),
             "write" => {
                 rows.push((' ', "File contents (replaces existing contents):".into()));
@@ -72,7 +77,7 @@ pub(crate) fn preview(request: &ApprovalRequest) -> Vec<(char, String)> {
             }
             _ => {}
         }
-        if request.target.is_some() {
+        if request.target_path.is_some() {
             consumed.push("path");
         }
     }
@@ -93,8 +98,12 @@ pub(crate) fn preview(request: &ApprovalRequest) -> Vec<(char, String)> {
 }
 
 pub(crate) fn choices(request: &ApprovalRequest) -> Vec<(ApprovalDecision, &'static str)> {
-    let mut choices = vec![(ApprovalDecision::Once, "Yes, allow once")];
-    if let Some(scope) = &request.session_scope {
+    let mut choices = vec![(ApprovalDecision::AllowOnce, "Yes, allow once")];
+    if request
+        .allowed_decisions
+        .contains(&ApprovalDecision::AllowSession)
+        && let Some(scope) = &request.session_scope
+    {
         let label = match scope {
             ApprovalScope::Path { .. } => {
                 "Yes, allow this tool on this exact path for this session"
@@ -103,8 +112,9 @@ pub(crate) fn choices(request: &ApprovalRequest) -> Vec<(ApprovalDecision, &'sta
             ApprovalScope::Arguments { .. } => {
                 "Yes, allow this tool with these exact arguments for this session"
             }
+            _ => "Yes, allow for this session",
         };
-        choices.push((ApprovalDecision::Session, label));
+        choices.push((ApprovalDecision::AllowSession, label));
     }
     choices.push((
         ApprovalDecision::Deny,
@@ -121,11 +131,25 @@ pub(crate) fn details(request: &ApprovalRequest) -> String {
 #[cfg(test)]
 pub(crate) fn fixture() -> ApprovalRequest {
     serde_json::from_value(serde_json::json!({
-        "request_id":"approval-1", "session_id":"s", "run_id":1, "entry_id":2,
-        "call_id":"c", "name":"bash", "origin":{"kind":"builtin"},
-        "arguments":{"command":"cargo test"}, "cwd":"/workspace", "target":null,
-        "reason":"shell execution requires approval", "rule_id":null,
-        "session_scope":{"kind":"command", "command":"cargo test"}, "expires_at_ms":null
+        "id": "apr_01",
+        "sessionId": "ses_01",
+        "runId": "run_000001",
+        "stepIndex": 1,
+        "itemId": "itm_000002",
+        "callId": "c",
+        "kind": "command_execution",
+        "toolName": "bash",
+        "origin": {"kind": "builtin"},
+        "arguments": {"command": "cargo test"},
+        "cwd": "/workspace",
+        "targetPath": null,
+        "reason": "shell execution requires approval",
+        "ruleId": null,
+        "sessionScope": {"kind": "command", "command": "cargo test"},
+        "allowedDecisions": ["allow_once", "allow_session", "deny", "cancel_run"],
+        "status": "pending",
+        "createdAt": "2026-12-15T10:00:00.000Z",
+        "expiresAt": null
     }))
     .unwrap()
 }
@@ -137,8 +161,8 @@ mod tests {
     #[test]
     fn previews_are_literal_and_only_builtin_tools_get_special_presentation() {
         let mut request = fixture();
-        request.name = "edit".into();
-        request.target = Some("/outside/file.rs".into());
+        request.tool_name = "edit".into();
+        request.target_path = Some("/outside/file.rs".into());
         request.arguments = serde_json::from_value(serde_json::json!({
             "path":"/outside/file.rs", "old_text":"before\n", "new_text":"after\u{1b}[2J"
         }))

@@ -106,7 +106,7 @@ TUI 的 `/skills` 打开居中的搜索面板，不将技能目录写入对话�
 
 将这些可选字段合并进现有模型配置。服务工具名以 `<name>_` 为前缀，注册为 harness 扩展，仍经过相同的持久化执行屏障。MCP 服务在会话运行期间存活，CLI 退出时停止并等待进程退出。
 
-`--json` 将 stdout 切换为 NDJSON，每行都是一个完整 JSON 对象。输入仍为普通文本或 REPL 命令。记录 `type` 包括 `session`、`accepted`、`event`、`result`、`snapshot`、`tree`、`error`、`help`、`cancel_requested`、`queued`、`steering_accepted`、`compacted`、`skills`、`templates`、`lagged`；`result` 含最终 RunResult 和快照。`event` 内有独立 `event_seq` 与可靠日志位置 `record_seq`；流式 text/progress 是临时展示。观察者落后会收到 `lagged`，可用 `/status` 获取权威快照。`result` 为可靠结论，展示事件允许丢失。
+`--json` 将 stdout 切换为 NDJSON，每行都是一个完整 JSON 对象。输入仍为普通文本或 REPL 命令。记录 `type` 包括 `session`、`accepted`、`event`、`result`、`snapshot`、`tree`、`error`、`help`、`cancel_requested`、`queued`、`steering_accepted`、`compacted`、`skills`、`templates`、`lagged`；`result` 含最终 `Run` 和快照。`event` 为标准 `ServerEvent` 信封，含独立 `eventSeq` 与可靠日志位置 `recordSeq`；流式 `item.delta` 是临时展示。观察者落后会收到 `lagged`，可用 `/status` 获取权威快照。`result` 为可靠结论，展示事件允许丢失。
 
 `--max-requests N` 设置每任务模型请求上限（默认 32）；`--bash-timeout N` 设置每条 shell 命令的秒数上限（默认 120）。`-v / --verbose` 将工具进度与结果输出到 stderr；默认 stdout 只输出最终回答。Ctrl+C 在运行中请求协作取消并等待工具收尾；REPL 空闲时 Ctrl+C 退出。
 

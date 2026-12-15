@@ -1,14 +1,53 @@
 use super::{ApiAdapter, ApiRequest, EventStream, Parser, drive, protocol};
 use crate::{
-    error::{GenerationError, StreamErrorKind as K},
+    error::{GenerationError, RequestError, StreamErrorKind as K},
     message::*,
     model::ApiKind,
-    request::ToolChoice,
+    request::{ReasoningLevel, RequestOptions, ToolChoice},
     stream::{AdapterEvent as E, BlockKind, ContentDelta},
     usage::Usage,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+/// Anthropic extended thinking budget for [`ReasoningLevel::Low`] (Anthropic API minimum).
+const THINKING_BUDGET_LOW: u32 = 1_024;
+/// Anthropic extended thinking budget for [`ReasoningLevel::Medium`].
+const THINKING_BUDGET_MEDIUM: u32 = 4_096;
+/// Anthropic extended thinking budget for [`ReasoningLevel::High`].
+const THINKING_BUDGET_HIGH: u32 = 16_384;
+
+pub(crate) fn thinking_budget_tokens(level: ReasoningLevel) -> u32 {
+    match level {
+        ReasoningLevel::Low => THINKING_BUDGET_LOW,
+        ReasoningLevel::Medium => THINKING_BUDGET_MEDIUM,
+        ReasoningLevel::High => THINKING_BUDGET_HIGH,
+    }
+}
+
+pub(crate) fn validate_reasoning(
+    max_tokens: u32,
+    options: &RequestOptions,
+) -> Result<(), RequestError> {
+    let Some(level) = options.reasoning else {
+        return Ok(());
+    };
+    let budget = thinking_budget_tokens(level);
+    if max_tokens <= budget {
+        return Err(RequestError::Invalid(format!(
+            "Anthropic thinking requires max_tokens ({max_tokens}) > budget_tokens ({budget})"
+        )));
+    }
+    if options
+        .temperature
+        .is_some_and(|temperature| (temperature - 1.0).abs() > f32::EPSILON)
+    {
+        return Err(RequestError::Invalid(
+            "Anthropic thinking requires temperature to be omitted or 1.0".into(),
+        ));
+    }
+    Ok(())
+}
 pub(crate) struct Anthropic(pub reqwest::Client);
 impl ApiAdapter for Anthropic {
     fn kind(&self) -> ApiKind {
@@ -54,6 +93,12 @@ fn encode(request: &ApiRequest) -> Value {
     }
     if let Some(temperature) = request.options.temperature {
         body["temperature"] = json!(temperature);
+    }
+    if let Some(reasoning) = request.options.reasoning {
+        body["thinking"] = json!({
+            "type": "enabled",
+            "budget_tokens": thinking_budget_tokens(reasoning),
+        });
     }
     if !request.context.tools.is_empty() {
         body["tools"] = json!(request.context.tools.iter().map(|t| json!({"name":t.name,"description":t.description,"input_schema":t.parameters})).collect::<Vec<_>>());
@@ -458,5 +503,45 @@ mod tests {
         assert_eq!(body["messages"][0]["content"][1]["data"], "opaque");
         assert_eq!(body["messages"][1]["content"].as_array().unwrap().len(), 2);
         assert_eq!(body["messages"][1]["content"][0]["is_error"], true);
+    }
+    #[test]
+    fn reasoning_maps_to_thinking_budget_and_validates_anthropic_constraints() {
+        for (level, budget) in [
+            (ReasoningLevel::Low, THINKING_BUDGET_LOW),
+            (ReasoningLevel::Medium, THINKING_BUDGET_MEDIUM),
+            (ReasoningLevel::High, THINKING_BUDGET_HIGH),
+        ] {
+            let mut request = super::super::test_request(ApiKind::AnthropicMessages);
+            request.model.capabilities.reasoning = true;
+            request.model.max_output_tokens = Some(budget + 1024);
+            request.options.reasoning = Some(level);
+            let body = encode(&request);
+            assert_eq!(
+                body["thinking"],
+                json!({"type": "enabled", "budget_tokens": budget})
+            );
+            assert!(validate_reasoning(budget + 1, &request.options).is_ok());
+            assert!(matches!(
+                validate_reasoning(budget, &request.options),
+                Err(RequestError::Invalid(_))
+            ));
+        }
+
+        let valid_temp = RequestOptions {
+            reasoning: Some(ReasoningLevel::Low),
+            temperature: Some(1.0),
+            ..Default::default()
+        };
+        assert!(validate_reasoning(2_048, &valid_temp).is_ok());
+
+        let invalid_temp = RequestOptions {
+            reasoning: Some(ReasoningLevel::Low),
+            temperature: Some(0.7),
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_reasoning(2_048, &invalid_temp),
+            Err(RequestError::Invalid(_))
+        ));
     }
 }

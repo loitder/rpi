@@ -32,8 +32,8 @@ let mut agent = Agent::new(options)?;
 - **Hook**：实现 `AgentHooks`，通过 `AgentOptions::hooks` 设置默认策略，或通过 `AgentLoopRequest::hooks` 替换本次策略；只需实现需要的方法。安装运行 hook 不影响下一次调用，但 hook 明确返回的上下文和设置更新仍然持久生效。
 - **执行提交**：通过 `AgentLoopRequest::execution_sink` 为本次运行绑定唯一 `ExecutionSink`，在完整消息、工具真正开始以及 raw/final 结果处建立可失败屏障。默认无操作，提交失败独立分类为 `AgentErrorKind::Commit`，停止新工作并等待已启动工具收尾。
 - **事件**：实现 `EventSink`，通过 `AgentLoopRequest::events` 为本次运行借用观察者，观察模型流、消息和工具生命周期；回调中可读取最新状态。多个观察者通过显式组合的 sink 依序调用。
-- **历史与输入**：`state()` 读取状态，`prompt` 接受字符串、单条消息或消息批次；`replace_context` 同步完整工作上下文。`handle().steer()` 在工具批次结束后优先注入，`handle().follow_up()` 在没有 steering 和工具自动续轮时消费，均触发同一 Run 的后续 Turn。空闲入队不会自动启动执行。
-- **取消与结果**：通过 `AgentLoopRequest::cancellation` 传入令牌，取消后继续 await 以等待工具收尾。成功返回 `RunResult`，失败返回 `AgentError`，均保留本次已提交的消息。
+- **历史与输入**：`state()` 读取状态，`prompt` 接受字符串、单条消息或消息批次；`replace_context` 同步完整工作上下文。`handle().steer()` 在工具批次结束后优先注入，`handle().follow_up()` 在没有 steering 和工具自动续步时消费，均触发同一 Run 的后续 Step。空闲入队不会自动启动执行。
+- **取消与结果**：通过 `AgentLoopRequest::cancellation` 传入令牌，取消后继续 await 以等待工具收尾。成功返回 `RunResult`（含新增消息、调度结果 `LoopOutcome`、`step_count` 与累计 `usage`），失败返回 `AgentError`，均保留本次已提交的消息。
 
 `prompt` 返回可配置、可 await 的 `AgentLoopRequest`，请求在被轮询前不发事件、不消费队列、不修改历史。Agent 由调用方 await 驱动，不启动后台任务，同一 Agent 的可变借用保证同时只有一次执行。单次任务和多轮对话都通过 Agent 入口。
 
@@ -91,7 +91,7 @@ cargo run -p rpi-agent --example agent -- '查看 README.md，并介绍这个项
 cargo run -p rpi-agent --example agent -- --verbose '查看 README.md，并介绍这个项目'
 ```
 
-最终回答写入 stdout；`--verbose`（或 `-v`）开启的诊断日志写入 stderr。使用 `--help` 查看参数说明。如果最后一轮没有可见正文，示例会报告结束原因；遇到输出上限时可调大配置中的 `max_tokens`。
+最终回答写入 stdout；`--verbose`（或 `-v`）开启的诊断日志写入 stderr。使用 `--help` 查看参数说明。如果最后一步没有可见正文，示例会报告结束原因；遇到输出上限时可调大配置中的 `max_tokens`。
 
 真实 API 示例从仓库根目录的 `agent.local.json` 读取配置，该文件已被 Git 忽略：
 

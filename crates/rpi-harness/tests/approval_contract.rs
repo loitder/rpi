@@ -6,10 +6,12 @@ use rpi_ai::{
 };
 use rpi_harness::{
     ApprovalChannel, ApprovalMode, ApprovalOptions, PermissionEffect, PermissionRule, Runtime,
-    RuntimeError, SessionHandle, SessionOptions, SessionPersistence, SessionStatus, ToolSelector,
+    SessionError, SessionHandle, SessionOptions, SessionPersistence, SessionStatus, ToolSelector,
     WorkspaceOptions,
 };
-use rpi_protocol::{ApprovalDecision, ApprovalRequest, ApprovalResponse, PromptInput, RunOutcome};
+use rpi_protocol::{
+    ApprovalDecision, ApprovalReply, ApprovalRequest, Input, Item, ItemStatus, RunStatus,
+};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 
@@ -39,6 +41,7 @@ fn call(name: &str, arguments: Value) -> Vec<ScriptStep> {
     .map(ScriptStep::Event)
     .collect()
 }
+
 fn done() -> Vec<ScriptStep> {
     vec![
         AdapterEvent::BlockStart {
@@ -61,6 +64,7 @@ fn done() -> Vec<ScriptStep> {
     .map(ScriptStep::Event)
     .collect()
 }
+
 fn options(root: &Path, scripts: Vec<Vec<ScriptStep>>) -> SessionOptions {
     let adapter = ScriptedAdapter::new(ApiKind::OpenAiChat, scripts);
     let mut model = Model::new("offline", "test", ApiKind::OpenAiChat);
@@ -84,6 +88,7 @@ fn options(root: &Path, scripts: Vec<Vec<ScriptStep>>) -> SessionOptions {
         ..SessionOptions::new(client, model)
     }
 }
+
 async fn pending(handle: &SessionHandle) -> ApprovalRequest {
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut watch = handle.watch();
@@ -97,26 +102,37 @@ async fn pending(handle: &SessionHandle) -> ApprovalRequest {
     .await
     .expect("approval should appear without polling display events")
 }
+
 async fn respond(handle: &SessionHandle, request: &ApprovalRequest, decision: ApprovalDecision) {
     handle
-        .respond_approval(ApprovalResponse {
-            request_id: request.request_id.clone(),
-            decision,
-            reason: None,
-        })
+        .respond_approval(
+            &request.id,
+            ApprovalReply {
+                decision,
+                reason: None,
+            },
+        )
         .await
         .unwrap();
 }
-fn input() -> PromptInput {
-    PromptInput {
-        text: "work".into(),
-    }
+
+fn input() -> Input {
+    Input::from("work")
+}
+
+fn tool_items(handle: &SessionHandle) -> Vec<Item> {
+    handle
+        .snapshot()
+        .items
+        .into_iter()
+        .filter(|item| matches!(item, Item::ToolCall { .. }))
+        .collect()
 }
 
 #[tokio::test]
 async fn approval_is_durable_before_display_and_wait_does_not_block_controls() {
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("session.jsonl");
+    let path = root.path().join("ses_approval.jsonl");
     let runtime = Runtime::new();
     let mut config = options(
         root.path(),
@@ -129,9 +145,12 @@ async fn approval_is_durable_before_display_and_wait_does_not_block_controls() {
     let session = runtime.create_session(config).await.unwrap();
     let run = session.submit(input()).await.unwrap();
     let request = pending(&session).await;
-    assert_eq!(session.snapshot().status, SessionStatus::AwaitingApproval);
+    assert_eq!(
+        session.snapshot().session.status,
+        SessionStatus::RequiresAction
+    );
     assert!(!root.path().join("result").exists());
-    assert!(session.tree().await.is_ok());
+    assert!(session.tree(false).await.is_ok());
     let journal = std::fs::read_to_string(&path).unwrap();
     let records: Vec<Value> = journal
         .lines()
@@ -145,27 +164,34 @@ async fn approval_is_durable_before_display_and_wait_does_not_block_controls() {
         audit["request"].get("arguments").is_none(),
         "audit references committed arguments"
     );
-    assert!(records.iter().all(|record| record["schema_version"] == 2));
-    let response = ApprovalResponse {
-        request_id: request.request_id.clone(),
-        decision: ApprovalDecision::Once,
+    assert!(records.iter().all(|record| record["schema_version"] == 3));
+    let response = ApprovalReply {
+        decision: ApprovalDecision::AllowOnce,
         reason: None,
     };
-    session.respond_approval(response.clone()).await.unwrap();
-    session.respond_approval(response).await.unwrap();
+    session
+        .respond_approval(&request.id, response.clone())
+        .await
+        .unwrap();
+    session
+        .respond_approval(&request.id, response)
+        .await
+        .unwrap();
     assert!(matches!(
         session
-            .respond_approval(ApprovalResponse {
-                request_id: request.request_id,
-                decision: ApprovalDecision::Deny,
-                reason: None
-            })
+            .respond_approval(
+                &request.id,
+                ApprovalReply {
+                    decision: ApprovalDecision::Deny,
+                    reason: None,
+                },
+            )
             .await,
-        Err(RuntimeError::ApprovalConflict(_))
+        Err(SessionError::ApprovalConflict(_))
     ));
     assert_eq!(
-        session.wait(run).await.unwrap().outcome,
-        RunOutcome::Completed
+        session.wait(&run.id).await.unwrap().status,
+        RunStatus::Completed
     );
     assert_eq!(
         std::fs::read_to_string(root.path().join("result")).unwrap(),
@@ -181,7 +207,12 @@ async fn approval_is_durable_before_display_and_wait_does_not_block_controls() {
         .iter()
         .find(|record| record["type"] == "tool_started")
         .unwrap();
-    let authorization = &records[started["authorization_seq"].as_u64().unwrap() as usize - 1];
+    let auth_seq = started["authorization_seq"]
+        .as_str()
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let authorization = &records[auth_seq - 1];
     assert_eq!(authorization["type"], "permission_decided");
     assert_eq!(authorization["outcome"], "allowed");
 }
@@ -203,20 +234,20 @@ async fn deny_cancel_close_and_timeout_never_execute_the_tool() {
         let request = pending(&session).await;
         match action {
             "deny" => respond(&session, &request, ApprovalDecision::Deny).await,
-            "cancel" => respond(&session, &request, ApprovalDecision::Cancel).await,
+            "cancel" => respond(&session, &request, ApprovalDecision::CancelRun).await,
             "close" => session.close().await.unwrap(),
             _ => {}
         }
-        let result = tokio::time::timeout(Duration::from_secs(5), session.wait(run))
+        let result = tokio::time::timeout(Duration::from_secs(5), session.wait(&run.id))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(
-            result.outcome,
+            result.status,
             if matches!(action, "cancel" | "close") {
-                RunOutcome::Cancelled
+                RunStatus::Cancelled
             } else {
-                RunOutcome::Completed
+                RunStatus::Completed
             },
             "{action}"
         );
@@ -225,11 +256,13 @@ async fn deny_cancel_close_and_timeout_never_execute_the_tool() {
         if action == "timeout" {
             assert!(
                 session
-                    .respond_approval(ApprovalResponse {
-                        request_id: request.request_id,
-                        decision: ApprovalDecision::Once,
-                        reason: None
-                    })
+                    .respond_approval(
+                        &request.id,
+                        ApprovalReply {
+                            decision: ApprovalDecision::AllowOnce,
+                            reason: None,
+                        },
+                    )
                     .await
                     .is_err()
             );
@@ -242,7 +275,7 @@ async fn deny_cancel_close_and_timeout_never_execute_the_tool() {
 async fn file_session_grant_reuses_target_without_covering_sibling_or_new_process() {
     let root = tempfile::tempdir().unwrap();
     let runtime = Runtime::new();
-    let path = root.path().join("session.jsonl");
+    let path = root.path().join("ses_grant.jsonl");
     let mut config = options(
         root.path(),
         vec![
@@ -256,12 +289,12 @@ async fn file_session_grant_reuses_target_without_covering_sibling_or_new_proces
     let session = runtime.create_session(config).await.unwrap();
     let run = session.submit(input()).await.unwrap();
     let first = pending(&session).await;
-    respond(&session, &first, ApprovalDecision::Session).await;
+    respond(&session, &first, ApprovalDecision::AllowSession).await;
     let next = tokio::time::timeout(Duration::from_secs(5), async {
         let mut watch = session.watch();
         loop {
             if let Some(request) = watch.borrow().pending_approvals.first()
-                && request.request_id != first.request_id
+                && request.id != first.id
             {
                 break request.clone();
             }
@@ -274,13 +307,13 @@ async fn file_session_grant_reuses_target_without_covering_sibling_or_new_proces
         std::fs::read_to_string(root.path().join("one")).unwrap(),
         "second"
     );
-    assert!(next.entry_id > first.entry_id);
+    assert_ne!(next.item_id, first.item_id);
     assert_eq!(next.call_id, first.call_id);
     assert_eq!(next.arguments["path"], "two");
     respond(&session, &next, ApprovalDecision::Deny).await;
     assert_eq!(
-        session.wait(run).await.unwrap().outcome,
-        RunOutcome::Completed
+        session.wait(&run.id).await.unwrap().status,
+        RunStatus::Completed
     );
     session.close().await.unwrap();
     let reopened = runtime
@@ -299,7 +332,7 @@ async fn file_session_grant_reuses_target_without_covering_sibling_or_new_proces
     let run = reopened.submit(input()).await.unwrap();
     let request = pending(&reopened).await;
     respond(&reopened, &request, ApprovalDecision::Deny).await;
-    reopened.wait(run).await.unwrap();
+    reopened.wait(&run.id).await.unwrap();
     assert_eq!(
         std::fs::read_to_string(root.path().join("one")).unwrap(),
         "second"
@@ -342,18 +375,25 @@ async fn explicit_rules_outrank_defaults_grants_and_auto_approval() {
             let request = pending(&session).await;
             assert!(request.session_scope.is_none());
             assert!(
-                session
-                    .respond_approval(ApprovalResponse {
-                        request_id: request.request_id.clone(),
-                        decision: ApprovalDecision::Session,
-                        reason: None
-                    })
-                    .await
-                    .is_err()
+                !request
+                    .allowed_decisions
+                    .contains(&ApprovalDecision::AllowSession)
             );
+            assert!(matches!(
+                session
+                    .respond_approval(
+                        &request.id,
+                        ApprovalReply {
+                            decision: ApprovalDecision::AllowSession,
+                            reason: None,
+                        },
+                    )
+                    .await,
+                Err(SessionError::InvalidApprovalDecision(_))
+            ));
             respond(&session, &request, ApprovalDecision::Deny).await;
         }
-        session.wait(run).await.unwrap();
+        session.wait(&run.id).await.unwrap();
         assert!(!root.path().join("result").exists());
         runtime.shutdown().await.unwrap();
     }
@@ -377,14 +417,26 @@ async fn default_reads_are_allowed_but_never_and_disabled_channels_reject_writes
         config.approval.channel = ApprovalChannel::Disabled;
         let session = runtime.create_session(config).await.unwrap();
         let run = session.submit(input()).await.unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(5), session.wait(run))
+        let result = tokio::time::timeout(Duration::from_secs(5), session.wait(&run.id))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(result.outcome, RunOutcome::Completed, "{result:?}");
-        let snapshot = session.snapshot();
-        assert!(snapshot.tool_executions[0].started);
-        assert!(!snapshot.tool_executions[1].started);
+        assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+        let tools = tool_items(&session);
+        assert!(matches!(
+            tools[0],
+            Item::ToolCall {
+                status: ItemStatus::Completed,
+                ..
+            }
+        ));
+        assert!(matches!(
+            tools[1],
+            Item::ToolCall {
+                status: ItemStatus::Denied,
+                ..
+            }
+        ));
         assert!(!root.path().join("result").exists());
         runtime.shutdown().await.unwrap();
     }
@@ -412,10 +464,10 @@ async fn retargeting_a_symlink_after_display_prevents_execution() {
     let request = pending(&session).await;
     std::fs::remove_file(root.path().join("link")).unwrap();
     std::os::unix::fs::symlink("second", root.path().join("link")).unwrap();
-    respond(&session, &request, ApprovalDecision::Once).await;
-    let result = session.wait(run).await.unwrap();
-    assert_eq!(result.outcome, RunOutcome::Failed);
-    assert_ne!(session.snapshot().status, SessionStatus::Faulted);
+    respond(&session, &request, ApprovalDecision::AllowOnce).await;
+    let result = session.wait(&run.id).await.unwrap();
+    assert_eq!(result.status, RunStatus::Failed);
+    assert_ne!(session.snapshot().session.status, SessionStatus::Faulted);
     assert_eq!(
         std::fs::read_to_string(root.path().join("first")).unwrap(),
         "original"
@@ -449,12 +501,12 @@ async fn shell_grants_match_complete_source_without_prefix_expansion() {
         .unwrap();
     let run = session.submit(input()).await.unwrap();
     let first = pending(&session).await;
-    respond(&session, &first, ApprovalDecision::Session).await;
+    respond(&session, &first, ApprovalDecision::AllowSession).await;
     let next = tokio::time::timeout(Duration::from_secs(5), async {
         let mut watch = session.watch();
         loop {
             if let Some(request) = watch.borrow().pending_approvals.first()
-                && request.request_id != first.request_id
+                && request.id != first.id
             {
                 break request.clone();
             }
@@ -466,8 +518,8 @@ async fn shell_grants_match_complete_source_without_prefix_expansion() {
     assert_ne!(next.arguments, first.arguments);
     respond(&session, &next, ApprovalDecision::Deny).await;
     assert_eq!(
-        session.wait(run).await.unwrap().outcome,
-        RunOutcome::Completed
+        session.wait(&run.id).await.unwrap().status,
+        RunStatus::Completed
     );
     assert!(root.path().join("allowed").exists());
     assert!(!root.path().join("forbidden").exists());
@@ -509,6 +561,7 @@ impl rpi_agent::AgentHooks for ReplaceEachRequest {
         })
     }
 }
+
 #[tokio::test]
 async fn hook_replacements_cannot_inherit_builtin_identity_or_old_grants() {
     let root = tempfile::tempdir().unwrap();
@@ -529,12 +582,12 @@ async fn hook_replacements_cannot_inherit_builtin_identity_or_old_grants() {
     let run = session.submit(input()).await.unwrap();
     let first = pending(&session).await;
     assert_eq!(first.origin, rpi_protocol::ToolOrigin::Dynamic);
-    respond(&session, &first, ApprovalDecision::Session).await;
+    respond(&session, &first, ApprovalDecision::AllowSession).await;
     let next = tokio::time::timeout(Duration::from_secs(5), async {
         let mut watch = session.watch();
         loop {
             if let Some(request) = watch.borrow().pending_approvals.first()
-                && request.request_id != first.request_id
+                && request.id != first.id
             {
                 break request.clone();
             }
@@ -546,8 +599,8 @@ async fn hook_replacements_cannot_inherit_builtin_identity_or_old_grants() {
     assert_eq!(next.arguments, first.arguments);
     respond(&session, &next, ApprovalDecision::Deny).await;
     assert_eq!(
-        session.wait(run).await.unwrap().outcome,
-        RunOutcome::Completed
+        session.wait(&run.id).await.unwrap().status,
+        RunStatus::Completed
     );
     assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
     runtime.shutdown().await.unwrap();
@@ -577,19 +630,24 @@ async fn pending_requests_and_responses_are_isolated_between_sessions() {
     let a_request = pending(&a).await;
     let b_request = pending(&b).await;
     assert!(matches!(
-        b.respond_approval(ApprovalResponse {
-            request_id: a_request.request_id.clone(),
-            decision: ApprovalDecision::Once,
-            reason: None
-        })
+        b.respond_approval(
+            &a_request.id,
+            ApprovalReply {
+                decision: ApprovalDecision::AllowOnce,
+                reason: None,
+            },
+        )
         .await,
-        Err(RuntimeError::UnknownApproval(_))
+        Err(SessionError::UnknownApproval(_))
     ));
-    respond(&a, &a_request, ApprovalDecision::Once).await;
-    a.wait(a_run).await.unwrap();
-    assert_eq!(b.snapshot().status, SessionStatus::AwaitingApproval);
-    respond(&b, &b_request, ApprovalDecision::Cancel).await;
-    assert_eq!(b.wait(b_run).await.unwrap().outcome, RunOutcome::Cancelled);
+    respond(&a, &a_request, ApprovalDecision::AllowOnce).await;
+    a.wait(&a_run.id).await.unwrap();
+    assert_eq!(b.snapshot().session.status, SessionStatus::RequiresAction);
+    respond(&b, &b_request, ApprovalDecision::CancelRun).await;
+    assert_eq!(
+        b.wait(&b_run.id).await.unwrap().status,
+        RunStatus::Cancelled
+    );
     assert!(left.path().join("result").exists());
     assert!(!right.path().join("result").exists());
     runtime.shutdown().await.unwrap();
@@ -623,13 +681,28 @@ async fn external_symlinks_require_approval_and_exact_path_rules_override_reads(
         if !deny_exact {
             let request = pending(&session).await;
             assert_eq!(
-                request.target.as_ref().unwrap().to_owned(),
-                external.path().canonicalize().unwrap().join("secret")
+                request.target_path.as_deref(),
+                Some(
+                    external
+                        .path()
+                        .canonicalize()
+                        .unwrap()
+                        .join("secret")
+                        .to_str()
+                        .unwrap()
+                )
             );
             respond(&session, &request, ApprovalDecision::Deny).await;
         }
-        session.wait(run).await.unwrap();
-        assert!(!session.snapshot().tool_executions[0].started);
+        session.wait(&run.id).await.unwrap();
+        let tools = tool_items(&session);
+        assert!(matches!(
+            tools[0],
+            Item::ToolCall {
+                status: ItemStatus::Denied,
+                ..
+            }
+        ));
         runtime.shutdown().await.unwrap();
     }
 }

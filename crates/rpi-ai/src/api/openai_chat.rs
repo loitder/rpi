@@ -45,6 +45,8 @@ fn encode(request: &ApiRequest) -> Value {
                 messages.push(json!({"role":"user", "content":content}));
             }
             Message::Assistant(assistant) => {
+                // OpenAI Chat / DeepSeek multi-turn requests omit prior reasoning_content;
+                // `transform_messages` strips Thinking/RedactedThinking before encoding.
                 let calls: Vec<_> = assistant.content.iter().filter_map(|c| match c { AssistantContent::ToolCall(call) => Some(json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":Value::Object(call.arguments.clone()).to_string()}})), _ => None }).collect();
                 let text = assistant.text();
                 let mut message = json!({"role":"assistant", "content": if text.is_empty() { Value::Null } else { json!(text) }});
@@ -90,6 +92,7 @@ fn encode(request: &ApiRequest) -> Value {
 #[derive(Default)]
 struct ChatParser {
     count: usize,
+    thinking: Option<usize>,
     text: Option<usize>,
     tools: HashMap<u64, usize>,
     tool_ids: HashMap<u64, String>,
@@ -104,6 +107,15 @@ impl ChatParser {
         self.open.insert(index, kind);
         events.push(E::BlockStart { index, kind });
         index
+    }
+    fn close_thinking(&mut self, events: &mut Vec<E>) {
+        if let Some(index) = self.thinking.take() {
+            self.open.remove(&index);
+            events.push(E::BlockEnd {
+                index,
+                replay: None,
+            });
+        }
     }
     fn close_text(&mut self, events: &mut Vec<E>) {
         if let Some(index) = self.text.take() {
@@ -161,29 +173,59 @@ impl Parser for ChatParser {
         if !delta.is_object() {
             return Err(protocol());
         }
-        if delta.get("reasoning_content").is_some_and(|v| !v.is_null())
-            || delta.get("reasoning").is_some_and(|v| !v.is_null())
+        let reasoning_content = delta
+            .get("reasoning_content")
+            .filter(|v| !v.is_null())
+            .map(|v| v.as_str().ok_or_else(protocol))
+            .transpose()?;
+        let reasoning = delta
+            .get("reasoning")
+            .filter(|v| !v.is_null())
+            .map(|v| v.as_str().ok_or_else(protocol))
+            .transpose()?;
+        // Prefer `reasoning_content` over `reasoning` when a gateway mirrors both in one chunk.
+        if let Some(thinking) = reasoning_content
+            .filter(|s| !s.is_empty())
+            .or_else(|| reasoning.filter(|s| !s.is_empty()))
         {
-            return Err(GenerationError::new(K::Protocol));
-        }
-        if let Some(text) = delta.get("content").filter(|v| !v.is_null()) {
-            let text = text.as_str().ok_or_else(protocol)?;
-            let index = match self.text {
+            self.close_text(&mut events);
+            let index = match self.thinking {
                 Some(index) => index,
                 None => {
-                    let index = self.start(BlockKind::Text, &mut events);
-                    self.text = Some(index);
+                    let index = self.start(BlockKind::Thinking, &mut events);
+                    self.thinking = Some(index);
                     index
                 }
             };
             events.push(E::BlockDelta {
                 index,
-                delta: ContentDelta::Text(text.into()),
+                delta: ContentDelta::Thinking(thinking.into()),
             });
+        }
+        if let Some(text) = delta.get("content").filter(|v| !v.is_null()) {
+            let text = text.as_str().ok_or_else(protocol)?;
+            // Ignore empty placeholder strings so an active thinking block stays open
+            // and thinking-only / tool-only turns do not emit spurious empty text blocks.
+            if !text.is_empty() {
+                self.close_thinking(&mut events);
+                let index = match self.text {
+                    Some(index) => index,
+                    None => {
+                        let index = self.start(BlockKind::Text, &mut events);
+                        self.text = Some(index);
+                        index
+                    }
+                };
+                events.push(E::BlockDelta {
+                    index,
+                    delta: ContentDelta::Text(text.into()),
+                });
+            }
         }
         if let Some(calls) = delta.get("tool_calls").filter(|v| !v.is_null()) {
             let calls = calls.as_array().ok_or_else(protocol)?;
             if !calls.is_empty() {
+                self.close_thinking(&mut events);
                 self.close_text(&mut events);
             }
             for call in calls {
@@ -244,6 +286,7 @@ impl Parser for ChatParser {
                     replay: None,
                 });
             }
+            self.thinking = None;
             self.text = None;
         }
         Ok(events)
@@ -303,7 +346,8 @@ mod tests {
         for data in [
             json!({"choices":[{"index":1,"delta":{},"finish_reason":"stop"}]}),
             json!({"choices":[{"index":0,"delta":{"content":4},"finish_reason":null}]}),
-            json!({"choices":[{"index":0,"delta":{"reasoning_content":"not-supported"},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"reasoning_content":42},"finish_reason":null}]}),
+            json!({"choices":[{"index":0,"delta":{"reasoning":{}},"finish_reason":null}]}),
             json!({"error":{"message":"failure"}}),
         ] {
             assert!(
@@ -371,5 +415,51 @@ mod tests {
             body["messages"][1]["content"][0]["image_url"]["url"],
             "data:image/png;base64,YQ=="
         );
+    }
+    #[tokio::test]
+    async fn reasoning_content_and_reasoning_produce_thinking_blocks_before_text_or_tools() {
+        let request = super::super::test_request(ApiKind::OpenAiChat);
+        let fixture = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"step 1 \"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"step 2\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"\",\"content\":\"answer\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8,\"completion_tokens_details\":{\"reasoning_tokens\":5}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let message = super::super::parse_fixture(ChatParser::default(), &request, fixture)
+            .await
+            .unwrap();
+        assert_eq!(message.content.len(), 2);
+        assert_eq!(
+            message.content[0],
+            AssistantContent::Thinking(ThinkingContent {
+                text: "step 1 step 2".into(),
+                replay: None,
+            })
+        );
+        assert_eq!(message.content[1], AssistantContent::Text("answer".into()));
+        assert_eq!(message.usage.reasoning_tokens, Some(5));
+        assert_eq!(message.usage.total_tokens(), Some(18));
+
+        let tool_fixture = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"plan\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let tool_message =
+            super::super::parse_fixture(ChatParser::default(), &request, tool_fixture)
+                .await
+                .unwrap();
+        assert_eq!(tool_message.content.len(), 2);
+        assert!(matches!(
+            &tool_message.content[0],
+            AssistantContent::Thinking(t) if t.text == "plan" && t.replay.is_none()
+        ));
+        assert!(matches!(
+            &tool_message.content[1],
+            AssistantContent::ToolCall(call) if call.id == "call_1" && call.name == "echo"
+        ));
     }
 }

@@ -1,7 +1,7 @@
 //! 最终回答写入 stdout；可选的 event / hook 诊断写入 stderr。
 use rpi_agent::{
-    AgentEvent, AgentMessage, AgentState, BoxFuture, EventSink, MessageStart, RunOutcome,
-    RunResult, SubscriberError, TurnOutcome,
+    AgentEvent, AgentMessage, AgentState, BoxFuture, EventSink, LoopOutcome, MessageStart,
+    RunResult, StepOutcome, SubscriberError,
 };
 use rpi_ai::{AssistantMessage, ContentDelta, Message, StopReason, StreamEvent};
 use std::{
@@ -50,9 +50,9 @@ impl Console {
         if assistant.stop_reason == StopReason::Length {
             eprintln!("回答达到输出上限，可能不完整；可调大 agent.local.json 中的 max_tokens。");
         }
-        if result.outcome != RunOutcome::Completed {
+        if result.outcome != LoopOutcome::Completed {
             eprintln!(
-                "Agent 提前结束：{:?}，以上为最后一轮返回的正文。",
+                "Agent 提前结束：{:?}，以上为最后一步返回的正文。",
                 result.outcome
             );
         }
@@ -103,34 +103,47 @@ impl EventSink for Console {
                 return Ok(());
             }
             match event {
-                AgentEvent::AgentStart => eprintln!(
+                AgentEvent::RunStart => eprintln!(
                     "{} model={}",
-                    label("[event:agent:start]", 35),
+                    label("[event:run:start]", 35),
                     state.model().key.id
                 ),
-                AgentEvent::TurnStart => eprintln!("{}", label("[event:turn:start]", 34)),
-                AgentEvent::TurnEnd(outcome) => {
+                AgentEvent::StepStart { step_index } => {
+                    eprintln!("{} step={step_index}", label("[event:step:start]", 34))
+                }
+                AgentEvent::StepRetry {
+                    step_index,
+                    attempt,
+                    error,
+                } => eprintln!(
+                    "{} step={step_index} attempt={attempt} error={error}",
+                    label("[event:step:retry]", 33)
+                ),
+                AgentEvent::StepEnd {
+                    step_index,
+                    outcome,
+                } => {
                     let summary = match outcome {
-                        TurnOutcome::Completed {
+                        StepOutcome::Completed {
                             assistant,
                             tool_results,
                         } => format!(
-                            "reason={:?} tools={}",
+                            "step={step_index} reason={:?} tools={}",
                             assistant.stop_reason,
                             tool_results.len()
                         ),
-                        TurnOutcome::Failed(error) => format!("failed: {error}"),
-                        TurnOutcome::Cancelled { partial } => {
-                            format!("cancelled: draft={}", partial.is_some())
+                        StepOutcome::Failed(error) => format!("step={step_index} failed: {error}"),
+                        StepOutcome::Cancelled { partial } => {
+                            format!("step={step_index} cancelled: draft={}", partial.is_some())
                         }
-                        _ => "unknown".into(),
+                        _ => format!("step={step_index} unknown"),
                     };
-                    let color = if matches!(outcome, TurnOutcome::Failed(_)) {
+                    let color = if matches!(outcome, StepOutcome::Failed(_)) {
                         31
                     } else {
                         34
                     };
-                    eprintln!("{} {summary}", label("[event:turn:end]", color));
+                    eprintln!("{} {summary}", label("[event:step:end]", color));
                 }
                 AgentEvent::MessageStart(start) => {
                     let kind = match start {
@@ -202,18 +215,19 @@ impl EventSink for Console {
                     };
                     eprintln!("{label} {}: details={:?}", call.name, result.details);
                 }
-                AgentEvent::AgentEnd(result) => {
+                AgentEvent::RunEnd(result) => {
                     let summary = match result {
                         Ok(result) => format!(
-                            "outcome={:?} new_messages={}",
+                            "outcome={:?} steps={} new_messages={}",
                             result.outcome,
+                            result.step_count,
                             result.new_messages.len()
                         ),
                         Err(error) => format!("failed: {error}"),
                     };
                     eprintln!(
                         "{} {summary} history={}",
-                        label("[event:agent:end]", if result.is_err() { 31 } else { 35 }),
+                        label("[event:run:end]", if result.is_err() { 31 } else { 35 }),
                         state.context().messages().len()
                     );
                 }

@@ -7,6 +7,7 @@ mod error;
 mod output;
 mod print;
 mod repl;
+mod serve;
 mod sessions;
 mod settings;
 mod tui;

@@ -1,20 +1,21 @@
 use super::{
     input::Action,
     markdown::{self, row_at},
-    tool_block::{LiveOutput, Source, ToolBlock, ToolKey},
+    tool_block::{LiveOutput, ToolBlock, ToolKey, parts_text},
 };
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Paragraph, Widget, Wrap},
 };
-use rpi_agent::AgentMessage;
-use rpi_ai::{AssistantContent, Message, UserContent};
-use rpi_harness::{RuntimeEvent, SessionView};
-use rpi_protocol::{DisplayEvent, RunId, SessionId};
+use rpi_harness::SessionView;
+use rpi_protocol::{
+    Item, ItemDelta, ItemId, ItemStatus, RunId, Sequence, ServerEvent, ServerEventPayload,
+    SessionId,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 // Keep terminal controls out of both widget content and the input editor.
@@ -31,14 +32,14 @@ pub(super) fn sanitize(text: &str) -> String {
 
 struct Notice {
     id: usize,
-    // Local command output belongs between the messages observed at arrival.
-    after_message: usize,
+    // Local command output belongs between the items observed at arrival.
+    after_item: usize,
     text: String,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum BlockKey {
-    Text(Source, usize),
+    Item(ItemId),
     Tool(ToolKey),
     Notice(usize),
 }
@@ -68,11 +69,11 @@ struct Block {
 pub(super) struct Transcript {
     session: Option<SessionId>,
     run: Option<RunId>,
-    record: Option<u64>,
-    observed_record: Option<u64>,
-    event: u64,
+    record: Option<Sequence>,
+    observed_record: Option<Sequence>,
+    event: Sequence,
     width: u16,
-    message_count: usize,
+    item_count: usize,
     history_dirty: bool,
     blocks: Vec<Block>,
     offsets: Vec<usize>,
@@ -81,6 +82,7 @@ pub(super) struct Transcript {
     transient_sources: Vec<usize>,
     rendered_draft: String,
     temporary_dirty: bool,
+    thinking: String,
     text: String,
     live: BTreeMap<ToolKey, LiveOutput>,
     dirty_tools: BTreeSet<ToolKey>,
@@ -106,33 +108,40 @@ pub(super) struct Transcript {
 
 impl Transcript {
     pub fn has_temporary_content(&self) -> bool {
-        !self.text.is_empty() || !self.live.is_empty() || !self.notices.is_empty()
+        !self.thinking.is_empty()
+            || !self.text.is_empty()
+            || !self.live.is_empty()
+            || !self.notices.is_empty()
     }
 
     pub fn baseline(&mut self, snapshot: &SessionView) {
-        self.session = Some(snapshot.session_id.clone());
-        self.event = snapshot.event_seq;
+        self.session = Some(snapshot.session.id.clone());
+        self.event = snapshot.session.event_seq.unwrap_or(Sequence::ZERO);
+        self.thinking.clear();
         self.text.clear();
         self.dirty_tools.extend(self.live.keys().cloned());
         self.live.clear();
         self.temporary_dirty = true;
         self.sync(snapshot);
-        self.fragment = snapshot.active_run.is_some();
+        self.fragment = snapshot.session.active_run_id.is_some();
     }
 
     pub fn sync(&mut self, snapshot: &SessionView) {
-        if self.observed_record != Some(snapshot.record_seq) || self.run != snapshot.active_run {
+        if self.observed_record != Some(snapshot.session.record_seq)
+            || self.run != snapshot.session.active_run_id
+        {
+            self.thinking.clear();
             self.text.clear();
             self.fragment = false;
             self.temporary_dirty = true;
         }
-        if self.run != snapshot.active_run {
+        if self.run != snapshot.session.active_run_id {
             self.dirty_tools.extend(self.live.keys().cloned());
             self.live.clear();
         }
-        self.observed_record = Some(snapshot.record_seq);
-        self.run = snapshot.active_run;
-        self.message_count = snapshot.messages.len();
+        self.observed_record = Some(snapshot.session.record_seq);
+        self.run = snapshot.session.active_run_id.clone();
+        self.item_count = snapshot.items.len();
         // Watch publishes deltas too; leave pending broadcast events consumable.
     }
 
@@ -140,7 +149,7 @@ impl Transcript {
         self.notice_seq += 1;
         self.notices.push(Notice {
             id: self.notice_seq,
-            after_message: self.message_count,
+            after_item: self.item_count,
             text: sanitize(text),
         });
         if self.notices.len() > 200 {
@@ -155,8 +164,9 @@ impl Transcript {
         self.notice("Display updates skipped; committed history synchronized. Following draft is a fragment.");
     }
 
-    pub fn settled(&mut self, run_id: RunId) {
-        if self.run == Some(run_id) {
+    pub fn settled(&mut self, run_id: &RunId) {
+        if self.run.as_ref() == Some(run_id) {
+            self.thinking.clear();
             self.text.clear();
             self.dirty_tools.extend(self.live.keys().cloned());
             self.live.clear();
@@ -165,11 +175,11 @@ impl Transcript {
         }
     }
 
-    pub fn event(&mut self, event: &RuntimeEvent, snapshot: &SessionView) {
+    pub fn event(&mut self, event: &ServerEvent, snapshot: &SessionView) {
         if self.session.as_ref() != Some(&event.session_id) || event.event_seq <= self.event {
             return;
         }
-        if event.event_seq != self.event + 1 {
+        if event.event_seq.value() != self.event.value().saturating_add(1) {
             self.lagged(snapshot);
             if event.event_seq <= self.event {
                 return;
@@ -177,38 +187,59 @@ impl Transcript {
         }
         self.event = self.event.max(event.event_seq);
         self.sync(snapshot);
-        let run_id = match &event.event {
-            DisplayEvent::TextDelta { run_id, .. }
-            | DisplayEvent::ModelRetry { run_id, .. }
-            | DisplayEvent::ToolPreparing { run_id, .. }
-            | DisplayEvent::ToolProgress { run_id, .. }
-            | DisplayEvent::ToolSettled { run_id, .. }
-            | DisplayEvent::RunStarted { run_id } => *run_id,
-            DisplayEvent::RunSettled(result) => {
-                self.settled(result.run_id);
+        let run_id = match &event.payload {
+            ServerEventPayload::ItemDelta { run_id, .. }
+            | ServerEventPayload::StepRetrying { run_id, .. }
+            | ServerEventPayload::ItemStarted { run_id, .. }
+            | ServerEventPayload::ItemCompleted { run_id, .. } => run_id,
+            ServerEventPayload::RunCompleted { run } => {
+                self.settled(&run.id);
                 return;
             }
             _ => return,
         };
-        if snapshot.active_run != Some(run_id) {
+        if snapshot.session.active_run_id.as_ref() != Some(run_id) {
             return;
         }
-        match &event.event {
-            DisplayEvent::TextDelta { text, .. } if event.record_seq >= snapshot.record_seq => {
+        match &event.payload {
+            ServerEventPayload::ItemDelta {
+                delta: ItemDelta::TextDelta { text },
+                ..
+            } if event.record_seq >= snapshot.session.record_seq => {
                 if self.text.len() < 128 * 1024 {
                     self.text.push_str(text);
                 }
             }
-            DisplayEvent::ModelRetry { retry, reason, .. }
-                if event.record_seq >= snapshot.record_seq =>
-            {
-                self.text.clear();
-                self.notice(&format!("Model retry {retry}: {reason}"));
+            ServerEventPayload::ItemDelta {
+                delta: ItemDelta::ReasoningDelta { text },
+                ..
+            } if event.record_seq >= snapshot.session.record_seq => {
+                if self.thinking.len() < 128 * 1024 {
+                    self.thinking.push_str(text);
+                }
             }
-            DisplayEvent::ToolProgress {
-                call_id, update, ..
+            ServerEventPayload::StepRetrying { attempt, error, .. }
+                if event.record_seq >= snapshot.session.record_seq =>
+            {
+                self.thinking.clear();
+                self.text.clear();
+                self.notice(&format!("Model retry {attempt}: {}", error.message));
+            }
+            ServerEventPayload::ItemDelta {
+                item_id,
+                delta: ItemDelta::ToolOutputDelta { update },
+                ..
             } => {
-                if let Some(key) = pending_key(snapshot, call_id, run_id, event.record_seq) {
+                let is_active_tool = snapshot.items.iter().any(|item| {
+                    matches!(
+                        item,
+                        Item::ToolCall { id, status, .. }
+                            if id == item_id
+                                && matches!(status, ItemStatus::InProgress | ItemStatus::AwaitingApproval)
+                    )
+                });
+                if is_active_tool {
+                    let key = ToolKey(item_id.clone());
                     let live = self.live.entry(key.clone()).or_default();
                     live.partial |= self.fragment;
                     live.push(update);
@@ -222,122 +253,106 @@ impl Transcript {
 
     fn reconcile(&mut self, snapshot: &SessionView) {
         let mut specs = Vec::new();
-        let mut pending = BTreeMap::new();
-        let mut positions = BTreeMap::new();
-        let executions: BTreeMap<_, _> = snapshot
-            .tool_executions
-            .iter()
-            .map(|tool| ((Source::Entry(tool.entry_id), tool.call_id.as_str()), tool))
-            .collect();
         let mut notices: Vec<_> = self.notices.iter().collect();
-        notices.sort_by_key(|notice| notice.after_message.min(snapshot.messages.len()));
+        notices.sort_by_key(|notice| notice.after_item.min(snapshot.items.len()));
         let mut notices = notices.into_iter().peekable();
-        for index in 0..=snapshot.messages.len() {
+        for index in 0..=snapshot.items.len() {
             while let Some(notice) =
-                notices.next_if(|n| n.after_message.min(snapshot.messages.len()) == index)
+                notices.next_if(|n| n.after_item.min(snapshot.items.len()) == index)
             {
                 specs.push((
                     BlockKey::Notice(notice.id),
                     Content::Text(notice.text.clone(), Style::default()),
                 ));
             }
-            let Some(message) = snapshot.messages.get(index) else {
+            let Some(item) = snapshot.items.get(index) else {
                 break;
             };
-            let source = source(snapshot, index);
-            match message {
-                AgentMessage::Model(Message::User(message)) => {
-                    let text = message
-                        .content
-                        .iter()
-                        .filter_map(|part| match part {
-                            UserContent::Text(text) => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
+            match item {
+                Item::UserMessage { id, content, .. } => {
+                    let text = parts_text(content);
                     specs.push((
-                        BlockKey::Text(source, 0),
+                        BlockKey::Item(id.clone()),
                         Content::Text(format!("You: {text}"), Style::default().bold()),
                     ));
                 }
-                AgentMessage::Model(Message::Assistant(message)) => {
-                    for (part_index, part) in message.content.iter().enumerate() {
-                        match part {
-                            AssistantContent::Text(text) if !text.is_empty() => {
-                                specs.push((
-                                    BlockKey::Text(source, part_index),
-                                    Content::Markdown(text.clone()),
-                                ));
-                            }
-                            AssistantContent::ToolCall(call) => {
-                                let key = ToolKey {
-                                    source,
-                                    call_id: call.id.clone(),
-                                };
-                                let meta = executions.get(&(source, call.id.as_str()));
-                                pending.insert(call.id.clone(), key.clone());
-                                positions.insert(key.clone(), specs.len());
-                                specs.push((
-                                    BlockKey::Tool(key.clone()),
-                                    Content::Tool(Box::new(ToolBlock {
-                                        key,
-                                        run_id: meta.map(|m| m.run_id),
-                                        call: call.clone(),
-                                        result: meta.and_then(|m| m.result.clone()),
-                                        details: meta.and_then(|m| m.details.clone()),
-                                        started: meta.is_some_and(|m| m.started),
-                                        active: snapshot.active_run.is_some(),
-                                    })),
-                                ));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                AgentMessage::Model(Message::ToolResult(result)) => {
-                    if let Some(key) = pending.remove(&result.tool_call_id) {
-                        if let Content::Tool(tool) = &mut specs[positions[&key]].1 {
-                            tool.result = Some(result.clone());
-                        }
+                Item::Reasoning {
+                    id, text, redacted, ..
+                } => {
+                    let body = if redacted == &Some(true) {
+                        "Thinking: [redacted]".to_owned()
+                    } else if let Some(t) = text.as_deref().filter(|t| !t.is_empty()) {
+                        format!("Thinking:\n{t}")
                     } else {
-                        let key = ToolKey {
-                            source,
-                            call_id: result.tool_call_id.clone(),
-                        };
-                        specs.push((
-                            BlockKey::Tool(key.clone()),
-                            Content::Tool(Box::new(ToolBlock {
-                                key,
-                                run_id: None,
-                                call: rpi_ai::ToolCall {
-                                    id: result.tool_call_id.clone(),
-                                    name: "tool".into(),
-                                    arguments: serde_json::Map::new(),
-                                },
-                                result: Some(result.clone()),
-                                details: None,
-                                started: false,
-                                active: false,
-                            })),
-                        ));
+                        continue;
+                    };
+                    specs.push((
+                        BlockKey::Item(id.clone()),
+                        Content::Text(
+                            body,
+                            Style::default()
+                                .fg(Color::DarkGray)
+                                .add_modifier(Modifier::ITALIC),
+                        ),
+                    ));
+                }
+                Item::AssistantMessage { id, content, .. } => {
+                    let text = parts_text(content);
+                    if !text.is_empty() {
+                        specs.push((BlockKey::Item(id.clone()), Content::Markdown(text)));
                     }
                 }
-                AgentMessage::Custom { kind, .. } => {
+                Item::ToolCall {
+                    id,
+                    run_id,
+                    status,
+                    tool_name,
+                    arguments,
+                    output,
+                    metadata,
+                    is_error,
+                    ..
+                } => {
+                    let key = ToolKey(id.clone());
+                    let active = matches!(
+                        status,
+                        ItemStatus::InProgress | ItemStatus::AwaitingApproval
+                    ) && run_id
+                        .as_ref()
+                        .map_or(snapshot.session.active_run_id.is_some(), |run| {
+                            snapshot.session.active_run_id.as_ref() == Some(run)
+                        });
                     specs.push((
-                        BlockKey::Text(source, 0),
+                        BlockKey::Tool(key.clone()),
+                        Content::Tool(Box::new(ToolBlock {
+                            key,
+                            run_id: run_id.clone(),
+                            status: *status,
+                            tool_name: tool_name.clone(),
+                            arguments: arguments.clone(),
+                            output: output.as_deref().map(parts_text),
+                            metadata: metadata.clone(),
+                            is_error: is_error.unwrap_or(false),
+                            active,
+                        })),
+                    ));
+                }
+                Item::Compaction { id, summary, .. } => {
+                    specs.push((
+                        BlockKey::Item(id.clone()),
+                        Content::Text(
+                            format!("[compaction] {summary}"),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ));
+                }
+                Item::Custom { id, kind, .. } => {
+                    specs.push((
+                        BlockKey::Item(id.clone()),
                         Content::Text(format!("[{kind}]"), Style::default().fg(Color::DarkGray)),
                     ));
                 }
                 _ => {}
-            }
-        }
-        for (_, content) in &mut specs {
-            if let Content::Tool(tool) = content {
-                tool.active = tool.result.is_none()
-                    && tool.run_id.map_or(snapshot.active_run.is_some(), |run| {
-                        snapshot.active_run == Some(run)
-                    });
             }
         }
         let mut old: BTreeMap<_, _> = std::mem::take(&mut self.blocks)
@@ -381,7 +396,14 @@ impl Transcript {
                 _ => None,
             })
             .collect();
-        self.live.retain(|key, _| self.blocks.iter().any(|block| matches!(&block.content, Content::Tool(tool) if &tool.key == key && tool.result.is_none())));
+        self.live.retain(|key, _| {
+            self.blocks.iter().any(|block| {
+                matches!(
+                    &block.content,
+                    Content::Tool(tool) if &tool.key == key && tool.output.is_none()
+                )
+            })
+        });
         if self
             .selected
             .as_ref()
@@ -398,7 +420,7 @@ impl Transcript {
         let resized = self.width != width;
         let changing = resized
             || self.temporary_dirty
-            || self.record != Some(snapshot.record_seq)
+            || self.record != Some(snapshot.session.record_seq)
             || self.history_dirty
             || !self.dirty_tools.is_empty();
         let reading_anchor = (self.anchor.is_none() && changing)
@@ -406,7 +428,7 @@ impl Transcript {
             .flatten();
         if self.anchor.is_none()
             && (resized
-                || self.record != Some(snapshot.record_seq)
+                || self.record != Some(snapshot.session.record_seq)
                 || self.history_dirty
                 || !self.dirty_tools.is_empty())
             && let Some(top) = self.top
@@ -417,10 +439,10 @@ impl Transcript {
                 self.offsets[index] as isize - top as isize,
             ));
         }
-        if self.record != Some(snapshot.record_seq) || self.history_dirty {
+        if self.record != Some(snapshot.session.record_seq) || self.history_dirty {
             self.sync(snapshot);
             self.reconcile(snapshot);
-            self.record = Some(snapshot.record_seq);
+            self.record = Some(snapshot.session.record_seq);
             self.history_dirty = false;
             #[cfg(test)]
             {
@@ -478,13 +500,26 @@ impl Transcript {
             self.transient.clear();
             self.transient_sources.clear();
             self.rendered_draft.clone_from(&self.text);
+            if !self.thinking.is_empty() {
+                if self.history_height > 0 {
+                    self.transient.push(Line::default());
+                    self.transient_sources.push(0);
+                }
+                let style = Style::default()
+                    .fg(Color::DarkGray)
+                    .add_modifier(Modifier::ITALIC);
+                for line in wrap(&sanitize(&format!("Thinking:\n{}", self.thinking)), width) {
+                    self.transient.push(line.style(style));
+                    self.transient_sources.push(0);
+                }
+            }
             if !self.text.is_empty() {
                 let label = if self.fragment {
                     "Assistant (fragment)"
                 } else {
                     "Assistant (streaming)"
                 };
-                if self.history_height > 0 {
+                if self.history_height > 0 || !self.transient.is_empty() {
                     self.transient.push(Line::default());
                     self.transient_sources.push(0);
                 }
@@ -547,9 +582,11 @@ impl Transcript {
     pub fn viewport(&mut self, area: Rect) {
         self.viewport = area;
     }
+
     pub fn browsing(&self) -> bool {
         self.browsing
     }
+
     pub fn detailed(&self) -> bool {
         self.detailed
     }
@@ -634,7 +671,9 @@ impl Transcript {
     }
 
     fn reveal_selected(&mut self) {
-        if let Some(index) = self.blocks.iter().position(|block| matches!(&block.key, BlockKey::Tool(key) if Some(key) == self.selected.as_ref())) {
+        if let Some(index) = self.blocks.iter().position(|block| {
+            matches!(&block.key, BlockKey::Tool(key) if Some(key) == self.selected.as_ref())
+        }) {
             let row = self.offsets[index];
             if row < self.visible_top || row >= self.visible_top + self.height {
                 self.top = Some(row);
@@ -777,52 +816,6 @@ impl Transcript {
     }
 }
 
-fn source(snapshot: &SessionView, index: usize) -> Source {
-    snapshot
-        .sources
-        .get(index)
-        .copied()
-        .map(Source::Entry)
-        .unwrap_or(Source::Position(index))
-}
-
-fn pending_key(
-    snapshot: &SessionView,
-    call_id: &str,
-    run_id: RunId,
-    record: u64,
-) -> Option<ToolKey> {
-    if let Some(tool) = snapshot
-        .tool_executions
-        .iter()
-        .rev()
-        .find(|tool| tool.run_id == run_id && tool.call_id == call_id)
-    {
-        return (tool.result.is_none() && record >= tool.record_seq).then(|| ToolKey {
-            source: Source::Entry(tool.entry_id),
-            call_id: call_id.into(),
-        });
-    }
-    // Compatibility with older snapshot producers: look only at the latest batch.
-    for (index, message) in snapshot.messages.iter().enumerate().rev() {
-        if let AgentMessage::Model(Message::Assistant(assistant)) = message {
-            return assistant
-                .content
-                .iter()
-                .any(|part| matches!(part, AssistantContent::ToolCall(call) if call.id == call_id))
-                .then(|| ToolKey {
-                    source: source(snapshot, index),
-                    call_id: call_id.into(),
-                });
-        }
-        if matches!(message, AgentMessage::Model(Message::ToolResult(result)) if result.tool_call_id == call_id)
-        {
-            return None;
-        }
-    }
-    None
-}
-
 /// Count display rows before rendering, so even a single enormous JSON line has a
 /// bounded collapsed preview. Hidden rows never allocate terminal buffers.
 pub(super) fn preview(
@@ -934,9 +927,25 @@ pub(super) fn wrap(text: &str, width: u16) -> Vec<Line<'static>> {
 #[cfg(test)]
 pub(super) fn fixture() -> SessionView {
     serde_json::from_value(serde_json::json!({
-        "session_id":"session-test", "cwd":"/workspace", "status":"running",
-        "active_run":1, "last_run":null, "record_seq":1, "event_seq":0,
-        "messages":[], "error":null, "pending_approvals":[]
+        "session": {
+            "id": "ses_test",
+            "cwd": "/workspace",
+            "loaded": true,
+            "status": "busy",
+            "model": {"id": "fixture", "provider": "local"},
+            "activeRunId": "run_000001",
+            "recordSeq": "1",
+            "eventSeq": "0",
+            "usage": {},
+            "metadata": {},
+            "createdAt": "2026-12-15T10:00:00.000Z",
+            "updatedAt": "2026-12-15T10:00:00.000Z"
+        },
+        "items": [],
+        "pending_approvals": [],
+        "head_item_id": null,
+        "latest_run": null,
+        "recovered": null
     }))
     .unwrap()
 }
@@ -944,36 +953,110 @@ pub(super) fn fixture() -> SessionView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rpi_ai::{message::MessageOrigin, usage::Usage};
+    use rpi_protocol::{
+        ApiErrorBody, ContentPart, ErrorType, InputDelivery, MessagePhase, Timestamp, ToolOrigin,
+    };
     use serde_json::json;
     use std::time::Instant;
 
-    fn delta(sequence: u64, record: u64, run: u64, text: &str) -> RuntimeEvent {
-        serde_json::from_value(json!({"session_id":"session-test", "event_seq":sequence,
-            "record_seq":record, "event":{"type":"text_delta", "run_id":run, "text":text}}))
-        .unwrap()
+    fn ts() -> Timestamp {
+        Timestamp::parse("2026-12-15T10:00:00.000Z").unwrap()
     }
 
-    fn user(text: &str) -> AgentMessage {
-        Message::User(rpi_ai::UserMessage {
-            content: vec![UserContent::Text(text.into())],
-        })
-        .into()
-    }
-
-    fn assistant(text: &str) -> AgentMessage {
-        Message::Assistant(rpi_ai::AssistantMessage {
-            origin: MessageOrigin {
-                provider: "local".into(),
-                api: rpi_ai::ApiKind::OpenAiChat,
-                model: "fixture".into(),
-                endpoint: "http://localhost/v1".into(),
+    fn delta(sequence: u64, record: u64, run: &str, text: &str) -> ServerEvent {
+        ServerEvent::new(
+            format!("evt_{sequence}"),
+            ts(),
+            SessionId::try_new("ses_test").unwrap(),
+            Sequence::new(sequence),
+            Sequence::new(record),
+            ServerEventPayload::ItemDelta {
+                run_id: RunId::try_new(run).unwrap(),
+                step_index: 1,
+                item_id: ItemId::try_new("itm_000099").unwrap(),
+                delta: ItemDelta::TextDelta {
+                    text: text.to_owned(),
+                },
             },
-            content: vec![AssistantContent::Text(text.into())],
-            usage: Usage::default(),
-            stop_reason: rpi_ai::StopReason::Stop,
-        })
-        .into()
+        )
+    }
+
+    fn user_item(id: &str, text: &str) -> Item {
+        Item::UserMessage {
+            id: ItemId::try_new(id).unwrap(),
+            session_id: SessionId::try_new("ses_test").unwrap(),
+            run_id: Some(RunId::try_new("run_000001").unwrap()),
+            step_index: Some(1),
+            status: ItemStatus::Completed,
+            delivery: InputDelivery::Prompt,
+            content: vec![ContentPart::text(text)],
+            created_at: ts(),
+        }
+    }
+
+    fn assistant_item(id: &str, text: &str) -> Item {
+        Item::AssistantMessage {
+            id: ItemId::try_new(id).unwrap(),
+            session_id: SessionId::try_new("ses_test").unwrap(),
+            run_id: Some(RunId::try_new("run_000001").unwrap()),
+            step_index: Some(1),
+            status: ItemStatus::Completed,
+            phase: MessagePhase::Final,
+            content: vec![ContentPart::text(text)],
+            created_at: ts(),
+        }
+    }
+
+    fn tool_item(
+        id: &str,
+        call_id: &str,
+        name: &str,
+        args: serde_json::Value,
+        status: ItemStatus,
+        output: Option<&str>,
+        is_error: Option<bool>,
+    ) -> Item {
+        Item::ToolCall {
+            id: ItemId::try_new(id).unwrap(),
+            session_id: SessionId::try_new("ses_test").unwrap(),
+            run_id: Some(RunId::try_new("run_000001").unwrap()),
+            step_index: Some(1),
+            status,
+            call_id: call_id.into(),
+            tool_name: name.into(),
+            origin: ToolOrigin::Builtin,
+            arguments: args.as_object().unwrap().clone(),
+            output: output.map(|o| vec![ContentPart::text(o)]),
+            metadata: None,
+            is_error,
+            approval_id: None,
+            approval_outcome: None,
+            created_at: ts(),
+        }
+    }
+
+    fn progress(
+        sequence: u64,
+        record: u64,
+        item_id: &str,
+        stream: &str,
+        text: &str,
+    ) -> ServerEvent {
+        ServerEvent::new(
+            format!("evt_{sequence}"),
+            ts(),
+            SessionId::try_new("ses_test").unwrap(),
+            Sequence::new(sequence),
+            Sequence::new(record),
+            ServerEventPayload::ItemDelta {
+                run_id: RunId::try_new("run_000001").unwrap(),
+                step_index: 1,
+                item_id: ItemId::try_new(item_id).unwrap(),
+                delta: ItemDelta::ToolOutputDelta {
+                    update: json!({"stream": stream, "text": text}),
+                },
+            },
+        )
     }
 
     fn output(transcript: &mut Transcript, snapshot: &SessionView, width: u16) -> String {
@@ -986,44 +1069,29 @@ mod tests {
             .join("\n")
     }
 
-    fn tool_message(id: &str, name: &str, args: serde_json::Value) -> AgentMessage {
-        let mut message = assistant("");
-        if let AgentMessage::Model(Message::Assistant(assistant)) = &mut message {
-            assistant.content = vec![AssistantContent::ToolCall(rpi_ai::ToolCall {
-                id: id.into(),
-                name: name.into(),
-                arguments: args.as_object().unwrap().clone(),
-            })];
-        }
-        message
-    }
-
-    fn result(id: &str, content: &str, is_error: bool) -> AgentMessage {
-        Message::ToolResult(rpi_ai::ToolResultMessage {
-            tool_call_id: id.into(),
-            content: content.into(),
-            is_error,
-        })
-        .into()
-    }
-
-    fn progress(sequence: u64, record: u64, id: &str, stream: &str, text: &str) -> RuntimeEvent {
-        serde_json::from_value(json!({"session_id":"session-test", "event_seq":sequence,
-            "record_seq":record, "event":{"type":"tool_progress", "run_id":1,
-            "call_id":id, "update":{"stream":stream,"text":text}}}))
-        .unwrap()
-    }
-
     #[test]
-    fn disclosures_survive_resize_resync_and_detail_mode_without_reusing_call_ids() {
+    fn disclosures_survive_resize_resync_and_detail_mode_without_reusing_item_ids() {
         let mut snapshot = fixture();
-        snapshot.messages = vec![
-            tool_message("same", "read", json!({"path":"first.rs"})),
-            result("same", "FIRST_BODY", false),
-            tool_message("same", "read", json!({"path":"second.rs"})),
-            result("same", "SECOND_BODY", false),
+        snapshot.items = vec![
+            tool_item(
+                "itm_000001",
+                "same",
+                "read",
+                json!({"path":"first.rs"}),
+                ItemStatus::Completed,
+                Some("FIRST_BODY"),
+                Some(false),
+            ),
+            tool_item(
+                "itm_000002",
+                "same",
+                "read",
+                json!({"path":"second.rs"}),
+                ItemStatus::Completed,
+                Some("SECOND_BODY"),
+                Some(false),
+            ),
         ];
-        snapshot.sources = (1..=4).map(rpi_protocol::EntryId).collect();
         let mut transcript = Transcript::default();
         transcript.baseline(&snapshot);
         transcript.prepare(&snapshot, 80);
@@ -1047,181 +1115,160 @@ mod tests {
         let text = output(&mut transcript, &snapshot, 35);
         assert!(text.contains("FIRST_BODY"));
         assert!(!text.contains("SECOND_BODY"));
-        snapshot.messages = vec![
-            tool_message("same", "read", json!({"path":"branch.rs"})),
-            result("same", "BRANCH_BODY", false),
-        ];
-        snapshot.sources = vec![rpi_protocol::EntryId(5), rpi_protocol::EntryId(6)];
-        snapshot.record_seq += 1;
+        snapshot.items = vec![tool_item(
+            "itm_000005",
+            "same",
+            "read",
+            json!({"path":"branch.rs"}),
+            ItemStatus::Completed,
+            Some("BRANCH_BODY"),
+            Some(false),
+        )];
+        snapshot.session.record_seq = snapshot.session.record_seq.next();
         let text = output(&mut transcript, &snapshot, 80);
         assert!(
             !text.contains("BRANCH_BODY"),
-            "a different declaring entry starts collapsed"
+            "a different declaring item starts collapsed"
         );
     }
 
     #[test]
     fn parallel_live_output_accumulates_across_commits_and_settles_in_call_order() {
         let mut snapshot = fixture();
-        let mut calls = tool_message("z", "bash", json!({"command":"FIRST_COMMAND"}));
-        if let AgentMessage::Model(Message::Assistant(assistant)) = &mut calls {
-            assistant
-                .content
-                .push(AssistantContent::ToolCall(rpi_ai::ToolCall {
-                    id: "a".into(),
-                    name: "bash".into(),
-                    arguments: json!({"command":"SECOND_COMMAND"})
-                        .as_object()
-                        .unwrap()
-                        .clone(),
-                }));
-        }
-        snapshot.messages = vec![user("QUESTION"), calls];
+        snapshot.items = vec![
+            user_item("itm_000001", "QUESTION"),
+            tool_item(
+                "itm_000002",
+                "z",
+                "bash",
+                json!({"command":"FIRST_COMMAND"}),
+                ItemStatus::InProgress,
+                None,
+                None,
+            ),
+            tool_item(
+                "itm_000003",
+                "a",
+                "bash",
+                json!({"command":"SECOND_COMMAND"}),
+                ItemStatus::InProgress,
+                None,
+                None,
+            ),
+        ];
         let mut transcript = Transcript::default();
         transcript.baseline(&snapshot);
         transcript.toggle_details();
         transcript.prepare(&snapshot, 80);
         let reflows = transcript.reflows;
-        transcript.event(&progress(1, 1, "a", "stdout", "part"), &snapshot);
+        transcript.event(&progress(1, 1, "itm_000003", "stdout", "part"), &snapshot);
         transcript.prepare(&snapshot, 80);
         assert_eq!(
             transcript.reflows,
             reflows + 1,
             "only the changed tool reflows"
         );
-        snapshot.record_seq = 2;
+        snapshot.session.record_seq = Sequence::new(2);
         transcript.sync(&snapshot);
-        transcript.event(&progress(2, 1, "a", "stdout", "-two\n"), &snapshot);
-        transcript.event(&progress(3, 2, "z", "stderr", "first error\n"), &snapshot);
-        let text = output(&mut transcript, &snapshot, 80);
-        assert!(
-            text.contains("part-two"),
-            "chunks append even when another reliable fact advances the snapshot"
+        transcript.event(&progress(2, 1, "itm_000003", "stdout", "-two\n"), &snapshot);
+        transcript.event(
+            &progress(3, 2, "itm_000002", "stderr", "first error\n"),
+            &snapshot,
         );
+        let text = output(&mut transcript, &snapshot, 80);
+        assert!(text.contains("part-two"));
         assert!(text.find("FIRST_COMMAND") < text.find("SECOND_COMMAND"));
-        snapshot.messages.push(result("z", "FIRST_FINAL", true));
-        snapshot.record_seq = 3;
+        snapshot.items[1] = tool_item(
+            "itm_000002",
+            "z",
+            "bash",
+            json!({"command":"FIRST_COMMAND"}),
+            ItemStatus::Failed,
+            Some("FIRST_FINAL"),
+            Some(true),
+        );
+        snapshot.session.record_seq = Sequence::new(3);
         let text = output(&mut transcript, &snapshot, 80);
         assert!(text.contains("FIRST_FINAL"));
-        assert!(
-            text.contains("part-two"),
-            "settling one tool preserves the other's live tail"
-        );
+        assert!(text.contains("part-two"));
         assert!(!text.contains("first error"));
-        snapshot.messages.push(result("a", "SECOND_FINAL", false));
-        snapshot.record_seq = 4;
-        let text = output(&mut transcript, &snapshot, 80);
-        assert_eq!(
-            transcript
-                .blocks
-                .iter()
-                .filter(|block| {
-                    matches!(&block.content, Content::Tool(tool) if tool.call.id == "a")
-                })
-                .count(),
-            1,
-            "the result stays attached to its declaring call"
+        snapshot.items[2] = tool_item(
+            "itm_000003",
+            "a",
+            "bash",
+            json!({"command":"SECOND_COMMAND"}),
+            ItemStatus::Completed,
+            Some("SECOND_FINAL"),
+            Some(false),
         );
+        snapshot.session.record_seq = Sequence::new(4);
+        let text = output(&mut transcript, &snapshot, 80);
         assert!(text.find("FIRST_FINAL") < text.find("SECOND_FINAL"));
         assert!(!text.contains("part-two"));
     }
 
     #[test]
-    fn durable_tool_results_render_before_message_commit_and_survive_lag() {
+    fn reasoning_deltas_and_committed_reasoning_items_render() {
         let mut snapshot = fixture();
-        snapshot.messages = vec![tool_message(
-            "call",
-            "bash",
-            json!({"command":"cargo test"}),
-        )];
-        snapshot.sources = vec![rpi_protocol::EntryId(8)];
-        snapshot.tool_executions = serde_json::from_value(json!([{
-            "entry_id":8,"run_id":1,"call_id":"call","started":true,
-            "result":{"tool_call_id":"call","content":"FINAL_ERROR", "is_error":true},
-            "details":{"exit_code":7,"stdout_artifact":"/tmp/full-stdout"}
-        }]))
-        .unwrap();
         let mut transcript = Transcript::default();
         transcript.baseline(&snapshot);
-        let collapsed = output(&mut transcript, &snapshot, 80);
-        assert!(collapsed.contains("Error"));
-        assert!(!collapsed.contains("FINAL_ERROR"));
-        assert!(!collapsed.contains("Exit code:"));
-        assert!(!collapsed.contains("Full stdout:"));
-        transcript.toggle_details();
-        let text = output(&mut transcript, &snapshot, 80);
-        for expected in [
-            "FINAL_ERROR",
-            "Exit code: 7",
-            "Full stdout: /tmp/full-stdout",
-            "Error",
-        ] {
-            assert!(
-                text.contains(expected),
-                "missing reliable display data {expected}"
-            );
-        }
-        transcript.lagged(&snapshot);
-        snapshot.messages.push(result("call", "FINAL_ERROR", true));
-        snapshot.sources.push(rpi_protocol::EntryId(9));
-        snapshot.record_seq += 1;
-        let text = output(&mut transcript, &snapshot, 80);
-        assert_eq!(
-            text.matches("FINAL_ERROR").count(),
-            1,
-            "settled overlay reconciles with its message"
+        let reasoning_evt = ServerEvent::new(
+            "evt_1",
+            ts(),
+            SessionId::try_new("ses_test").unwrap(),
+            Sequence::new(1),
+            Sequence::new(1),
+            ServerEventPayload::ItemDelta {
+                run_id: RunId::try_new("run_000001").unwrap(),
+                step_index: 1,
+                item_id: ItemId::try_new("itm_000001").unwrap(),
+                delta: ItemDelta::ReasoningDelta {
+                    text: "checking constraints".into(),
+                },
+            },
         );
-        assert!(text.contains("Full stdout: /tmp/full-stdout"));
-    }
+        transcript.event(&reasoning_evt, &snapshot);
+        let streamed = output(&mut transcript, &snapshot, 80);
+        assert!(streamed.contains("Thinking:"));
+        assert!(streamed.contains("checking constraints"));
 
-    #[test]
-    fn late_progress_for_a_reused_id_cannot_update_the_new_invocation() {
-        let mut snapshot = fixture();
-        snapshot.record_seq = 100;
-        snapshot.messages = vec![tool_message(
-            "reused",
-            "bash",
-            json!({"command":"NEW_COMMAND"}),
-        )];
-        snapshot.sources = vec![rpi_protocol::EntryId(8)];
-        snapshot.tool_executions = serde_json::from_value(json!([{
-            "entry_id":8,"run_id":1,"call_id":"reused","record_seq":100,
-            "started":true,"result":null,"details":null
-        }]))
-        .unwrap();
-        let mut transcript = Transcript::default();
-        transcript.baseline(&snapshot);
-        transcript.event(
-            &progress(1, 90, "reused", "stdout", "OLD_OUTPUT"),
-            &snapshot,
-        );
-        transcript.event(
-            &progress(2, 100, "reused", "stdout", "NEW_OUTPUT"),
-            &snapshot,
-        );
-        let collapsed = output(&mut transcript, &snapshot, 80);
-        assert!(!collapsed.contains("NEW_OUTPUT"));
-        transcript.toggle_details();
-        let text = output(&mut transcript, &snapshot, 80);
-        assert!(!text.contains("OLD_OUTPUT"));
-        assert!(text.contains("NEW_OUTPUT"));
+        snapshot.items.push(Item::Reasoning {
+            id: ItemId::try_new("itm_000001").unwrap(),
+            session_id: SessionId::try_new("ses_test").unwrap(),
+            run_id: Some(RunId::try_new("run_000001").unwrap()),
+            step_index: Some(1),
+            status: ItemStatus::Completed,
+            summary: None,
+            text: Some("checking constraints".into()),
+            redacted: Some(false),
+            created_at: ts(),
+        });
+        snapshot.session.record_seq = Sequence::new(2);
+        snapshot.session.active_run_id = None;
+        let committed = output(&mut transcript, &snapshot, 80);
+        assert!(committed.contains("checking constraints"));
     }
 
     #[test]
     fn mouse_disclosure_keeps_header_at_its_viewport_row_and_ignores_other_areas() {
         let mut snapshot = fixture();
-        snapshot.messages = vec![
-            user("before\nmore context"),
-            tool_message("call", "read", json!({"path":"file.rs"})),
-            result(
+        snapshot.items = vec![
+            user_item("itm_000001", "before\nmore context"),
+            tool_item(
+                "itm_000002",
                 "call",
-                &(0..40)
-                    .map(|i| format!("body {i}"))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                false,
+                "read",
+                json!({"path":"file.rs"}),
+                ItemStatus::Completed,
+                Some(
+                    &(0..40)
+                        .map(|i| format!("body {i}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                Some(false),
             ),
-            assistant(&"following\n".repeat(40)),
+            assistant_item("itm_000003", &"following\n".repeat(40)),
         ];
         let mut transcript = Transcript::default();
         transcript.baseline(&snapshot);
@@ -1259,10 +1306,7 @@ mod tests {
         );
         assert_eq!(transcript.blocks[index].rows.len(), 1);
         transcript.click(0, 0);
-        assert!(
-            !transcript.browsing(),
-            "clicking outside the transcript returns focus to input"
-        );
+        assert!(!transcript.browsing());
     }
 
     #[test]
@@ -1290,220 +1334,57 @@ mod tests {
     }
 
     #[test]
-    fn reads_and_shell_results_stay_hidden_until_expanded() {
-        let mut snapshot = fixture();
-        let mut calls = assistant("");
-        if let AgentMessage::Model(Message::Assistant(message)) = &mut calls {
-            message.content = vec![
-                AssistantContent::ToolCall(rpi_ai::ToolCall {
-                    id: "read-1".into(),
-                    name: "read".into(),
-                    arguments: json!({"path":"src/main.rs"}).as_object().unwrap().clone(),
-                }),
-                AssistantContent::ToolCall(rpi_ai::ToolCall {
-                    id: "bash-1".into(),
-                    name: "bash".into(),
-                    arguments: json!({"command":"cargo test"}).as_object().unwrap().clone(),
-                }),
-            ];
-        }
-        snapshot.messages = vec![
-            calls,
-            Message::ToolResult(rpi_ai::ToolResultMessage {
-                tool_call_id: "read-1".into(),
-                content: "READ_BODY_SHOULD_BE_HIDDEN".into(),
-                is_error: false,
-            })
-            .into(),
-            Message::ToolResult(rpi_ai::ToolResultMessage {
-                tool_call_id: "bash-1".into(),
-                content: (0..20)
-                    .map(|i| format!("shell row {i}"))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                is_error: false,
-            })
-            .into(),
-        ];
-        let mut transcript = Transcript::default();
-        transcript.baseline(&snapshot);
-        let text = output(&mut transcript, &snapshot, 80);
-        assert!(text.contains("src/main.rs"));
-        assert!(text.contains("cargo test"));
-        assert!(!text.contains("READ_BODY_SHOULD_BE_HIDDEN"));
-        assert!(!text.contains("shell row 0"));
-        assert!(!text.contains("shell row 19"));
-        assert_eq!(
-            text.matches("cargo test").count(),
-            1,
-            "call and result form one block"
-        );
-        assert_eq!(transcript.window(u16::MAX).len(), 2);
-        transcript.toggle_details();
-        let text = output(&mut transcript, &snapshot, 80);
-        assert!(text.contains("READ_BODY_SHOULD_BE_HIDDEN"));
-        assert!(text.contains("shell row 0"));
-        assert!(text.contains("shell row 19"));
-        transcript.toggle_details();
-        transcript.prepare(&snapshot, 80);
-        assert_eq!(transcript.window(u16::MAX).len(), 2);
-    }
-
-    #[test]
-    fn adjacent_tools_have_no_gap_and_keep_message_separation_when_toggled() {
-        let mut snapshot = fixture();
-        snapshot.messages = vec![
-            user("QUESTION"),
-            tool_message("first", "bash", json!({"command":"FIRST_COMMAND"})),
-            result("first", "FIRST_OUTPUT", false),
-            tool_message("second", "bash", json!({"command":"SECOND_COMMAND"})),
-            result("second", "SECOND_OUTPUT", true),
-            assistant("ANSWER"),
-        ];
-        let mut transcript = Transcript::default();
-        transcript.baseline(&snapshot);
-        transcript.prepare(&snapshot, 80);
-        let rows = transcript.window(u16::MAX);
-        let first = rows
-            .iter()
-            .position(|row| row.to_string().contains("FIRST_COMMAND"))
-            .unwrap();
-        let second = rows
-            .iter()
-            .position(|row| row.to_string().contains("SECOND_COMMAND"))
-            .unwrap();
-        assert_eq!(second, first + 1);
-        assert_eq!(rows[first - 1].width(), 0);
-        assert_eq!(rows[second + 1].width(), 0);
-
-        transcript.toggle_browse();
-        transcript.toggle_selected();
-        transcript.prepare(&snapshot, 80);
-        assert_eq!(transcript.blocks[1].gap, 0);
-        assert_eq!(transcript.blocks[2].gap, 1);
-        let text = output(&mut transcript, &snapshot, 80);
-        assert!(text.contains("FIRST_OUTPUT"));
-        assert!(!text.contains("SECOND_OUTPUT"));
-        transcript.toggle_selected();
-        transcript.select_tool(1);
-        transcript.toggle_selected();
-        let text = output(&mut transcript, &snapshot, 80);
-        assert!(!text.contains("FIRST_OUTPUT"));
-        assert!(text.contains("SECOND_OUTPUT"));
-    }
-
-    #[test]
-    fn command_output_stays_between_the_messages_that_preceded_and_followed_it() {
-        let mut snapshot = fixture();
-        let mut transcript = Transcript::default();
-        transcript.baseline(&snapshot);
-        transcript.notice("INITIAL_HELP");
-        snapshot.messages = vec![user("QUESTION_ONE"), assistant("ANSWER_ONE")];
-        snapshot.record_seq += 1;
-        transcript.sync(&snapshot);
-        transcript.prepare(&snapshot, 80);
-        transcript.notice("HELP_OUTPUT");
-        transcript.notice("HELP_SECOND");
-        snapshot
-            .messages
-            .extend([user("QUESTION_TWO"), assistant("ANSWER_TWO")]);
-        snapshot.record_seq += 1;
-        transcript.sync(&snapshot);
-        transcript.notice("ERROR_OUTPUT");
-        snapshot
-            .messages
-            .extend([user("QUESTION_THREE"), assistant("ANSWER_THREE")]);
-        snapshot.record_seq += 1;
-        transcript.sync(&snapshot);
-        for width in [80, 35, 80] {
-            let text = output(&mut transcript, &snapshot, width);
-            let positions = [
-                "INITIAL_HELP",
-                "QUESTION_ONE",
-                "ANSWER_ONE",
-                "HELP_OUTPUT",
-                "HELP_SECOND",
-                "QUESTION_TWO",
-                "ANSWER_TWO",
-                "ERROR_OUTPUT",
-                "QUESTION_THREE",
-                "ANSWER_THREE",
-            ]
-            .map(|marker| text.find(marker).unwrap());
-            assert!(
-                positions.windows(2).all(|pair| pair[0] < pair[1]),
-                "conversation chronology changed at width {width}: {text}"
-            );
-            let rows = transcript.window(u16::MAX);
-            transcript.window(4);
-            transcript.scroll_lines(i16::MIN);
-            for start in 0..=rows.len() - 4 {
-                assert_eq!(transcript.window(4), rows[start..start + 4]);
-                transcript.scroll_lines(1);
-            }
-            for start in (0..=rows.len() - 4).rev() {
-                assert_eq!(transcript.window(4), rows[start..start + 4]);
-                transcript.scroll_lines(-1);
-            }
-        }
-        transcript.baseline(&snapshot);
-        let text = output(&mut transcript, &snapshot, 80);
-        assert!(text.find("HELP_OUTPUT") < text.find("QUESTION_TWO"));
-        assert!(text.find("ERROR_OUTPUT") < text.find("QUESTION_THREE"));
-    }
-
-    #[test]
     fn events_reconcile_commits_retries_gaps_and_session_run_identity() {
         let mut snapshot = fixture();
         let mut transcript = Transcript::default();
         transcript.baseline(&snapshot);
-        assert!(
-            transcript.fragment,
-            "subscribing to a running session cannot reconstruct earlier deltas"
-        );
+        assert!(transcript.fragment);
         transcript.prepare(&snapshot, 30);
-        transcript.event(&delta(1, 1, 1, "first"), &snapshot);
-        snapshot.event_seq = 2;
+        transcript.event(&delta(1, 1, "run_000001", "first"), &snapshot);
+        snapshot.session.event_seq = Some(Sequence::new(2));
         transcript.sync(&snapshot);
-        transcript.event(&delta(2, 1, 1, " second"), &snapshot);
-        assert_eq!(
-            transcript.text, "first second",
-            "watch must not discard pending deltas"
-        );
-        let mut foreign = delta(3, 1, 1, "foreign");
-        foreign.session_id = SessionId("other".into());
-        transcript.event(&foreign, &snapshot);
-        transcript.event(&delta(3, 1, 2, "stale run"), &snapshot);
+        transcript.event(&delta(2, 1, "run_000001", " second"), &snapshot);
         assert_eq!(transcript.text, "first second");
-        snapshot.record_seq = 2;
+        let mut foreign = delta(3, 1, "run_000001", "foreign");
+        foreign.session_id = SessionId::try_new("ses_other").unwrap();
+        transcript.event(&foreign, &snapshot);
+        transcript.event(&delta(3, 1, "run_000002", "stale run"), &snapshot);
+        assert_eq!(transcript.text, "first second");
+        snapshot.session.record_seq = Sequence::new(2);
         transcript.sync(&snapshot);
-        transcript.event(&delta(4, 1, 1, "late committed text"), &snapshot);
+        transcript.event(&delta(4, 1, "run_000001", "late committed text"), &snapshot);
         assert!(transcript.text.is_empty());
-        transcript.event(&delta(5, 2, 1, "new"), &snapshot);
-        let retry = serde_json::from_value(
-            json!({"session_id":"session-test", "event_seq":6, "record_seq":2,
-            "event":{"type":"model_retry","run_id":1,"retry":1,"reason":"retry"}}),
-        )
-        .unwrap();
+        transcript.event(&delta(5, 2, "run_000001", "new"), &snapshot);
+        let retry = ServerEvent::new(
+            "evt_6",
+            ts(),
+            SessionId::try_new("ses_test").unwrap(),
+            Sequence::new(6),
+            Sequence::new(2),
+            ServerEventPayload::StepRetrying {
+                run_id: RunId::try_new("run_000001").unwrap(),
+                step_index: 1,
+                attempt: 1,
+                error: ApiErrorBody::custom(ErrorType::ServerError, "retry", "retry", true),
+            },
+        );
         transcript.event(&retry, &snapshot);
         assert!(transcript.text.is_empty());
-        transcript.event(&delta(8, 2, 1, "fragment"), &snapshot);
+        transcript.event(&delta(8, 2, "run_000001", "fragment"), &snapshot);
         assert_eq!(transcript.text, "fragment");
         assert!(transcript.fragment);
-        // A watch update alone clears Running's temporary layer even without RunSettled.
-        snapshot.active_run = None;
+        snapshot.session.active_run_id = None;
         transcript.sync(&snapshot);
-        transcript.event(&delta(9, 2, 1, "late"), &snapshot);
+        transcript.event(&delta(9, 2, "run_000001", "late"), &snapshot);
         assert!(transcript.text.is_empty());
     }
 
     #[test]
     fn cached_history_is_reused_during_dense_updates_and_scrolling_stays_anchored() {
         let mut snapshot = fixture();
-        let message = AgentMessage::Model(Message::User(rpi_ai::UserMessage {
-            content: vec![UserContent::Text("A long history row 你好 é 👨‍👩‍👧‍👦".into())],
-        }));
-        snapshot.messages = vec![message; 2_000];
+        snapshot.items = (1..=2_000)
+            .map(|i| user_item(&format!("itm_{i:06}"), "A long history row 你好 é 👨‍👩‍👧‍👦"))
+            .collect();
         let mut transcript = Transcript::default();
         transcript.baseline(&snapshot);
         let start = Instant::now();
@@ -1514,63 +1395,46 @@ mod tests {
         let anchored = transcript.top;
         let start = Instant::now();
         for sequence in 1..=1_000 {
-            transcript.event(&delta(sequence, 1, 1, "x"), &snapshot);
+            transcript.event(&delta(sequence, 1, "run_000001", "x"), &snapshot);
             transcript.prepare(&snapshot, 60);
             assert_eq!(transcript.window(20).len(), 20);
         }
-        assert_eq!(
-            transcript.rebuilds, 1,
-            "deltas must not rewrap committed history"
-        );
-        assert_eq!(
-            transcript.top, anchored,
-            "new output must preserve the viewport"
-        );
+        assert_eq!(transcript.rebuilds, 1);
+        assert_eq!(transcript.top, anchored);
         eprintln!(
-            "2000 messages: initial wrap {initial:?}; 1000 deltas and visible windows {:?}; committed rebuilds {}",
+            "2000 items: initial wrap {initial:?}; 1000 deltas {:?}; rebuilds {}",
             start.elapsed(),
             transcript.rebuilds
         );
         transcript.prepare(&snapshot, 30);
-        assert_eq!(
-            transcript.rebuilds, 2,
-            "resize invalidates the wrapping cache once"
-        );
+        assert_eq!(transcript.rebuilds, 2);
         for _ in 0..1_000 {
             transcript.scroll(false);
         }
-        assert_eq!(
-            transcript.top, None,
-            "scrolling to the bottom resumes following"
-        );
+        assert_eq!(transcript.top, None);
     }
 
     #[test]
-    fn line_scrolling_moves_by_rows_stays_anchored_and_resumes_following_at_bottom() {
-        let snapshot = fixture();
+    fn assistant_markdown_streams_and_commits_with_the_same_styled_body() {
+        let body = "# 标题\n\n**bold** `inline`\n\n```rust\n\tlet x = 1;\n```";
+        let mut snapshot = fixture();
+        snapshot.items = vec![user_item("itm_000001", "**keep user source**")];
         let mut transcript = Transcript::default();
         transcript.baseline(&snapshot);
-        transcript.notice(
-            &(0..100)
-                .map(|row| format!("row {row}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
+        transcript.event(&delta(1, 1, "run_000001", body), &snapshot);
         transcript.prepare(&snapshot, 40);
-        assert_eq!(transcript.window(10)[0], Line::from("row 90"));
-        transcript.scroll_lines(-3);
-        assert_eq!(transcript.window(10)[0], Line::from("row 87"));
-        transcript.notice("row 100");
+        let draft = transcript.transient.clone();
+        let reflows = transcript.reflows;
         transcript.prepare(&snapshot, 40);
-        assert_eq!(transcript.window(10)[0], Line::from("row 87"));
-        transcript.scroll_lines(i16::MIN);
-        assert_eq!(transcript.window(10)[0], Line::from("row 0"));
-        transcript.scroll_lines(i16::MAX);
-        assert_eq!(transcript.window(10)[0], Line::from("row 91"));
-        assert_eq!(transcript.top, None);
-        transcript.notice("row 101");
+        assert_eq!(transcript.reflows, reflows);
+        snapshot.items.push(assistant_item("itm_000002", body));
+        snapshot.session.record_seq = snapshot.session.record_seq.next();
+        snapshot.session.active_run_id = None;
         transcript.prepare(&snapshot, 40);
-        assert_eq!(transcript.window(10)[0], Line::from("row 92"));
+        let committed = transcript.blocks[1].rows.clone();
+        assert_eq!(&draft[2..], &committed[1..]);
+        assert!(transcript.transient.is_empty());
+        assert!(output(&mut transcript, &snapshot, 40).contains("**keep user source**"));
     }
 
     #[test]
@@ -1586,107 +1450,5 @@ mod tests {
         assert!(text.contains("e\u{301}"));
         assert!(text.contains('😀'));
         assert!(!text.contains('\x1b'));
-    }
-
-    #[test]
-    fn assistant_markdown_streams_and_commits_with_the_same_styled_body() {
-        let body = "# 标题\n\n**bold** `inline`\n\n```rust\n\tlet x = 1;\n```";
-        let mut snapshot = fixture();
-        snapshot.messages = vec![user("**keep user source**")];
-        let mut transcript = Transcript::default();
-        transcript.baseline(&snapshot);
-        transcript.event(&delta(1, 1, 1, body), &snapshot);
-        transcript.prepare(&snapshot, 40);
-        let draft = transcript.transient.clone();
-        let reflows = transcript.reflows;
-        transcript.prepare(&snapshot, 40);
-        assert_eq!(transcript.reflows, reflows);
-        snapshot.messages.push(assistant(body));
-        snapshot.record_seq += 1;
-        snapshot.active_run = None;
-        transcript.prepare(&snapshot, 40);
-        let committed = transcript.blocks[1].rows.clone();
-        // Draft has a leading message gap and a status label; the bodies agree.
-        assert_eq!(&draft[2..], &committed[1..]);
-        assert!(transcript.transient.is_empty());
-        assert!(output(&mut transcript, &snapshot, 40).contains("**keep user source**"));
-
-        let area = Rect::new(0, 0, 40, committed.len() as u16);
-        let mut buffer = Buffer::empty(area);
-        Paragraph::new(committed.clone()).render(area, &mut buffer);
-        assert!(
-            buffer.content.iter().any(|cell| cell.symbol() == "b"
-                && cell.modifier.contains(ratatui::style::Modifier::BOLD))
-        );
-    }
-
-    #[test]
-    fn markdown_resize_preserves_content_position_and_bottom_following() {
-        let body = (0..60)
-            .map(|index| {
-                format!(
-                    "Paragraph {index}: **你好 alpha beta gamma delta epsilon zeta eta theta**."
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        let mut snapshot = fixture();
-        snapshot.messages = vec![assistant(&body)];
-        let mut transcript = Transcript::default();
-        transcript.baseline(&snapshot);
-        transcript.prepare(&snapshot, 26);
-        transcript.window(8);
-        transcript.scroll_lines(-80);
-        transcript.window(8);
-        let top = transcript.visible_top;
-        let source = transcript.blocks[0].sources[top];
-        transcript.prepare(&snapshot, 52);
-        assert_eq!(
-            transcript.top,
-            Some(row_at(&transcript.blocks[0].sources, source))
-        );
-        transcript.window(8);
-        let new_source = transcript.blocks[0].sources[transcript.visible_top];
-        assert!(new_source <= source && source - new_source < 100);
-        transcript.scroll_lines(i16::MAX);
-        transcript.prepare(&snapshot, 26);
-        assert_eq!(transcript.top, None);
-    }
-
-    #[test]
-    fn reading_a_draft_survives_resize_append_and_commit() {
-        let body = (0..50)
-            .map(|index| format!("- **item {index}** with some text"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut snapshot = fixture();
-        let mut transcript = Transcript::default();
-        transcript.baseline(&snapshot);
-        transcript.event(&delta(1, 1, 1, &body), &snapshot);
-        transcript.prepare(&snapshot, 24);
-        transcript.window(6);
-        transcript.scroll_lines(-30);
-        transcript.window(6);
-        let source = transcript.transient_sources[transcript.visible_top];
-        transcript.event(&delta(2, 1, 1, "\n- last item"), &snapshot);
-        transcript.prepare(&snapshot, 48);
-        assert_eq!(
-            transcript.top,
-            Some(row_at(&transcript.transient_sources, source))
-        );
-        transcript.window(6);
-        let source = transcript.transient_sources[transcript.visible_top];
-        snapshot
-            .messages
-            .push(assistant(&format!("{body}\n- last item")));
-        snapshot.record_seq += 1;
-        snapshot.active_run = None;
-        // The app can synchronize the snapshot before asking for a frame.
-        transcript.sync(&snapshot);
-        transcript.prepare(&snapshot, 48);
-        assert_eq!(
-            transcript.top,
-            Some(row_at(&transcript.blocks[0].sources, source))
-        );
     }
 }

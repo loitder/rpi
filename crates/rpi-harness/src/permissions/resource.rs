@@ -33,7 +33,7 @@ impl Resource {
                 Ok(target) => Self {
                     inside: target.starts_with(cwd),
                     scope: ApprovalScope::Path {
-                        path: target.clone(),
+                        path: target.display().to_string(),
                     },
                     target: Some(target),
                     readable,

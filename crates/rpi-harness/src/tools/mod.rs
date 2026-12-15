@@ -62,6 +62,35 @@ impl BuiltinTool {
         // read-only preset uses the same four capabilities for that reason.
         vec![Self::Read, Self::Grep, Self::Find, Self::Ls]
     }
+
+    /// Returns the wire-format lowercase name for this built-in tool.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Edit => "edit",
+            Self::Write => "write",
+            Self::Bash => "bash",
+            Self::Grep => "grep",
+            Self::Find => "find",
+            Self::Ls => "ls",
+        }
+    }
+
+    /// Parses a wire-format lowercase built-in tool name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "read" => Some(Self::Read),
+            "edit" => Some(Self::Edit),
+            "write" => Some(Self::Write),
+            "bash" => Some(Self::Bash),
+            "grep" => Some(Self::Grep),
+            "find" => Some(Self::Find),
+            "ls" => Some(Self::Ls),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) fn builtins(settings: &WorkspaceOptions) -> Vec<RegisteredTool> {

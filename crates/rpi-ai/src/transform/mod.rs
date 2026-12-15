@@ -39,6 +39,13 @@ fn target_id(id: &str, used: &mut HashSet<String>) -> String {
 }
 /// 校验对话历史，生成适配目标模型的副本。
 ///
+/// 思考块回放规则：
+/// - 仅当目标与原始消息完全同源（`provider`、`api`、`model`、`endpoint` 均一致）且目标协议为
+///   [`ApiKind::AnthropicMessages`] 时，才保留兼容的 `Thinking`（含 `AnthropicSignature` 或无元数据）
+///   与 `RedactedThinking`（`AnthropicRedacted`）块用于原样签名回放。
+/// - 跨源切换以及所有 [`ApiKind::OpenAiChat`]（含 DeepSeek 等兼容端点）请求均会剥离历史思考块，
+///   同时保持调用方原始历史不变；若剥离后某条助手消息无剩余可见内容或工具调用，则从请求视图中省略该条。
+///
 /// # Errors
 /// 工具历史或图片数据不合法，或目标模型缺少所需能力时返回错误。
 pub fn transform_messages(

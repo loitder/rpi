@@ -1,0 +1,37 @@
+[package]
+name = "rpi-server"
+description = "Unified control-plane server for rpi with transport-independent ServerCore, HTTP REST, SSE, Unix sockets, and OpenAPI 3.1"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+axum = "0.8"
+bytes = "1"
+futures.workspace = true
+http = "1"
+http-body-util = "0.1"
+rpi-ai = { path = "../rpi-ai" }
+rpi-harness = { path = "../rpi-harness" }
+rpi-protocol = { path = "../rpi-protocol", features = ["openapi"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+subtle = "2.6"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "signal"] }
+tokio-stream = "0.1"
+tracing = "0.1"
+utoipa.workspace = true
+
+[dev-dependencies]
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+rpi-ai = { path = "../rpi-ai", features = ["test-util"] }
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true

@@ -2,7 +2,7 @@
 
 Coding Agent 的原生执行宿主。`Runtime` 创建并持有多个会话任务，`SessionHandle` 提供提交、等待、运行中控制、快照与展示订阅。每个 Session 独占权威历史、执行环境和内存/JSONL 存储；每次 Run 使用临时 Core Agent，通过有界请求与确认更新 Session。CLI 使用同一套 API。
 
-`session/` 包含会话所有者、状态、命令与文件持久化实现；`execution` 连接一次 Core 执行与提交请求；`runtime` 只管理注册、任务所有权与关闭。SDK 入口已统一调整，JSONL 仅接受 schema v2，不兼容旧日志。组件职责与数据流见[整体架构](../../docs/architecture.md)。
+`session/` 包含会话所有者、状态、命令与文件持久化实现；`store` 提供无锁只读 `SessionStore` 与 `fork_session`；`execution` 连接一次 Core 执行与提交请求；`runtime` 只管理注册、任务所有权与关闭。SDK 与协议对齐为四层模型（`Session → Run → Step → Item`），JSONL 仅接受 schema v3，不兼容旧日志。组件职责与数据流见[整体架构](../../docs/architecture.md)。
 
 ## 原生调用
 
@@ -11,15 +11,15 @@ Coding Agent 的原生执行宿主。`Runtime` 创建并持有多个会话任务
 ```rust,no_run
 use rpi_ai::{Client, Model};
 use rpi_harness::{Runtime, SessionOptions};
-use rpi_protocol::PromptInput;
+use rpi_protocol::Input;
 
 async fn task(client: Client, model: Model) -> Result<(), Box<dyn std::error::Error>> {
     let runtime = Runtime::new();
     let session = runtime.create_session(SessionOptions::new(client, model)).await?;
-    let run = session.submit(PromptInput { text: "检查项目并修复测试失败".into() }).await?;
-    let result = session.wait(run).await?;
-    println!("{}", result.text);
-    println!("{} 条消息", session.snapshot().messages.len());
+    let run = session.submit(Input::from("检查项目并修复测试失败")).await?;
+    let result = session.wait(&run.id).await?;
+    println!("{}", result.output_text.as_deref().unwrap_or(""));
+    println!("{} 条项目", session.snapshot().items.len());
     // 后续 submit 沿用同一会话；始终 await shutdown 等待工具回收。
     runtime.shutdown().await?;
     Ok(())
@@ -37,7 +37,7 @@ async fn create(client: Client, model: Model) -> Result<(), Box<dyn std::error::
     let session = runtime.create_session(SessionOptions {
         workspace: WorkspaceOptions {
             cwd: "/path/to/project".into(),
-            max_model_requests: 16,
+            max_steps: 16,
             ..Default::default()
         },
         persistence: SessionPersistence::Jsonl("session.jsonl".into()),
@@ -173,13 +173,13 @@ cargo test -p rpi-harness --test search_contract
 
 创建时规范化 cwd，按根目录到 cwd 的顺序读取存在的 `AGENTS.md`，每份限制 256 KiB，拒绝不可读或非 UTF-8 内容。通过 `resources().await` 查看启动时加载的 settings、Prompt 和来源，当前生效的 system/tools 通过 `projection().await` 查看；嵌套目录中的 AGENTS 需由模型在修改前按提示检查。资源在 Session 创建时加载，之后不会自动重载。
 
-`WorkspaceOptions` 默认每次 Run 最多准备 32 个模型请求，每次 bash 最多执行 120 秒；工具可缩短但不能放宽 shell 时限。达到模型请求上限时 Run 失败，保留已完成的文件修改和历史。`model_retries` 默认 0，可启用对暂时性模型流错误的有限重试；重试重新检查请求预算，不重放工具。`set_options().await` 可修改下次执行的模型选项。
+`WorkspaceOptions` 默认每次 Run 最多执行 32 步（`max_steps`），每次 bash 最多执行 120 秒；工具可缩短但不能放宽 shell 时限。达到步数上限时 Run 以 `Incomplete(MaxSteps)` 结算，保留已完成的文件修改和历史。`model_retries` 默认 0，可启用对单步内暂时性模型流错误的有限重试；重试不消耗 `max_steps`，也不重放工具。`set_options().await` 可修改下次执行的模型选项。
 
-`session.cancel(run_id).await` 请求协作取消，随后继续 `wait(run_id).await` 等待所有已启动工作收尾。已经开始的文件写入会等待完成，正在运行的 shell 会终止并回收，未启动工具补错误结果；取消不回滚文件。丢弃 Handle 只脱离客户端，会话仍由 Runtime 持有。
+`session.cancel(&run_id).await` 请求协作取消，随后继续 `wait(&run_id).await` 等待所有已启动工作收尾。已经开始的文件写入会等待完成，正在运行的 shell 会终止并回收，未启动工具补错误结果；取消不回滚文件。丢弃 Handle 只脱离客户端，会话仍由 Runtime 持有。
 
-`submit` 的回执表示输入事实已接受，`wait` 返回最终 `RunResult`。Failed 是业务结果；`run_error(run_id).await` 可进一步检查原始 SDK 错误链与 partial 草稿。命令失败和无法可靠结算通过 Result 错误通道返回。已完成消息保存在 `snapshot().messages` 中。
+`submit` 的回执表示输入事实已接受并返回初始 `Run`，`wait` 返回最终 `Run`。`Failed` 是业务结果；`run_error(&run_id).await` 可进一步检查原始 SDK 错误链与 partial 草稿。命令失败和无法可靠结算通过 Result 错误通道返回。已完成展示项保存在 `snapshot().items` 中。
 
-`subscribe()` 返回容量 128 的展示广播；无人接收或消费滞后不阻断执行。文本 delta 是临时输出，ToolPreparing 也不表示工具实际执行。wait 不依赖展示；慢观察者通过 snapshot 重同步。`watch()` 读取 Session 发布的最新视图，不会反向写状态。
+`subscribe()` 返回容量 128 的标准 `ServerEvent` 广播；无人接收或消费滞后不阻断执行。流式 `ItemDelta` 是临时展示，wait 不依赖展示；慢观察者通过 snapshot 重同步。`watch()` 读取 Session 发布的最新 `SessionView`，不会反向写状态。
 
 `snapshot().sources` 与 `messages` 一一对应，提供稳定的原始条目 ID；`tool_executions` 暴露活动投影中的工具开始状态、最终结果和应用侧 `details`。调用身份由声明该调用的 `entry_id` 与 `call_id` 共同确定，同一 ID 在后续模型回合复用时仍能区分；`record_seq` 标记声明位置，可用于过滤旧调用的迟到进度。最终结果提交后即在快照中可见，无需等待对应的消息条目；恢复日志可重建这些信息，导航与压缩会过滤不在当前投影中的调用。展示层的折叠状态不写入会话日志，也不影响模型上下文。
 
@@ -189,7 +189,7 @@ cargo test -p rpi-harness --test search_contract
 
 恢复保留已接受输入，将未结束的 Run 结算为 `Interrupted`，修复工具配对。只恢复可确认的最终结果，否则补充副作用未知的中断错误；不会再次执行工具或 hooks。不完整末行先备份再截断，中部错误拒绝可写打开。`pending_inputs().await` 可检查尚未物化的持久输入。日志由文件独占锁保护，不能同时打开两个写会话。
 
-`tree().await` 保留所有分支，`projection().await` 返回活动路径及消息来源；`navigate(None)` 回到空根，`branch(entry_id)` 从历史节点继续。结构操作要求 Idle，不能切入未结算的工具组，也不回滚文件系统。`compact(summary, retained_from)` 追加摘要节点并保留原始节点；保留边界同样不能拆开工具调用和结果。导航旧分支可查看原始消息。
+`tree(include_items).await` 保留所有分支，`projection().await` 返回活动路径及消息来源；`checkout(None)` 回到空根，`checkout(Some(item_id))` 切换到历史节点继续。结构操作要求 Idle，不能切入未结算的工具组，也不回滚文件系统。`compact(summary, retained_from_item_id)` 追加摘要节点并保留原始节点；保留边界同样不能拆开工具调用和结果。未加载会话的列表、只读投影与分叉由无锁 `SessionStore` 提供。
 
 ## Runtime 多会话
 

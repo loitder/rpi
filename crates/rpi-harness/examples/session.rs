@@ -1,7 +1,7 @@
 //! Native embedding: repeated runs share one session-owned memory history.
 use rpi_ai::{ApiKind, Auth, Client, Model, ProviderOptions, Secret};
 use rpi_harness::{Runtime, SessionOptions, WorkspaceOptions};
-use rpi_protocol::PromptInput;
+use rpi_protocol::Input;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -31,16 +31,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         prompts
     };
     for text in prompts {
-        let run_id = session.submit(PromptInput { text }).await?;
+        let run = session.submit(Input::from(text)).await?;
         // A caller may cancel this run from another task using the same handle.
         // Always await settlement so started tools finish their cleanup.
-        let result = session.wait(run_id).await?;
-        println!("{}", result.text);
+        let result = session.wait(&run.id).await?;
+        println!("{}", result.output_text.as_deref().unwrap_or(""));
         eprintln!(
-            "run {:?}: {:?}; {} history messages",
-            result.run_id,
-            result.outcome,
-            session.snapshot().messages.len()
+            "run {}: {:?}; {} history items",
+            result.id,
+            result.status,
+            session.snapshot().items.len()
         );
     }
     runtime.shutdown().await?;

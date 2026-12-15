@@ -5,7 +5,10 @@ mod resource;
 pub(crate) use policy::evaluate;
 pub(crate) use registry::Registry;
 pub(crate) use resource::Resource;
-use rpi_protocol::ToolOrigin;
+use rpi_protocol::{
+    PermissionEffectDto, PermissionModeDto, PermissionRuleDto, PermissionsConfigDto,
+    ResourceMatcherDto, ToolOrigin, ToolSelectorDto,
+};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
 
@@ -21,6 +24,29 @@ pub enum ApprovalMode {
     /// Explicitly allow defaults; mandatory ask and deny rules still apply.
     AutoApprove,
 }
+
+impl ApprovalMode {
+    /// Converts a wire [`PermissionModeDto`] to an [`ApprovalMode`].
+    #[must_use]
+    pub const fn from_dto(dto: PermissionModeDto) -> Self {
+        match dto {
+            PermissionModeDto::Ask => Self::Ask,
+            PermissionModeDto::Never => Self::Never,
+            PermissionModeDto::AutoApprove => Self::AutoApprove,
+        }
+    }
+
+    /// Converts this mode to a wire [`PermissionModeDto`].
+    #[must_use]
+    pub const fn to_dto(self) -> PermissionModeDto {
+        match self {
+            Self::Ask => PermissionModeDto::Ask,
+            Self::Never => PermissionModeDto::Never,
+            Self::AutoApprove => PermissionModeDto::AutoApprove,
+        }
+    }
+}
+
 /// How a session exposes unresolved calls.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ApprovalChannel {
@@ -30,6 +56,7 @@ pub enum ApprovalChannel {
     /// A trusted client responds through SessionHandle.
     Handle,
 }
+
 /// Per-session approval transport and optional deadline.
 #[derive(Debug, Clone, Default)]
 pub struct ApprovalOptions {
@@ -38,6 +65,7 @@ pub struct ApprovalOptions {
     /// Maximum approval wait; None waits until response or cancellation.
     pub timeout: Option<Duration>,
 }
+
 /// Result of a matching permission rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +77,29 @@ pub enum PermissionEffect {
     /// Reject the call.
     Deny,
 }
+
+impl PermissionEffect {
+    /// Converts a wire [`PermissionEffectDto`] to a [`PermissionEffect`].
+    #[must_use]
+    pub const fn from_dto(dto: PermissionEffectDto) -> Self {
+        match dto {
+            PermissionEffectDto::Allow => Self::Allow,
+            PermissionEffectDto::Ask => Self::Ask,
+            PermissionEffectDto::Deny => Self::Deny,
+        }
+    }
+
+    /// Converts this effect to a wire [`PermissionEffectDto`].
+    #[must_use]
+    pub const fn to_dto(self) -> PermissionEffectDto {
+        match self {
+            Self::Allow => PermissionEffectDto::Allow,
+            Self::Ask => PermissionEffectDto::Ask,
+            Self::Deny => PermissionEffectDto::Deny,
+        }
+    }
+}
+
 /// Exact tool selector. No wildcards or model-declared capability inference.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -80,7 +131,45 @@ pub enum ToolSelector {
         name: String,
     },
 }
+
 impl ToolSelector {
+    /// Converts a wire [`ToolSelectorDto`] to a [`ToolSelector`].
+    #[must_use]
+    pub fn from_dto(dto: &ToolSelectorDto) -> Self {
+        match dto {
+            ToolSelectorDto::Any => Self::Any,
+            ToolSelectorDto::Builtin { name } => Self::Builtin { name: name.clone() },
+            ToolSelectorDto::Extension { extension, name } => Self::Extension {
+                extension: extension.clone(),
+                name: name.clone(),
+            },
+            ToolSelectorDto::Mcp { server, tool } => Self::Mcp {
+                server: server.clone(),
+                tool: tool.clone(),
+            },
+            ToolSelectorDto::Dynamic { name } => Self::Dynamic { name: name.clone() },
+            _ => Self::Any,
+        }
+    }
+
+    /// Converts this selector to a wire [`ToolSelectorDto`].
+    #[must_use]
+    pub fn to_dto(&self) -> ToolSelectorDto {
+        match self {
+            Self::Any => ToolSelectorDto::Any,
+            Self::Builtin { name } => ToolSelectorDto::Builtin { name: name.clone() },
+            Self::Extension { extension, name } => ToolSelectorDto::Extension {
+                extension: extension.clone(),
+                name: name.clone(),
+            },
+            Self::Mcp { server, tool } => ToolSelectorDto::Mcp {
+                server: server.clone(),
+                tool: tool.clone(),
+            },
+            Self::Dynamic { name } => ToolSelectorDto::Dynamic { name: name.clone() },
+        }
+    }
+
     pub(crate) fn matches(&self, name: &str, origin: &ToolOrigin) -> bool {
         match (self, origin) {
             (Self::Any, _) => true,
@@ -105,6 +194,7 @@ impl ToolSelector {
         }
     }
 }
+
 /// Resource condition supported by a known builtin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -124,6 +214,38 @@ pub enum ResourceMatcher {
         command: String,
     },
 }
+
+impl ResourceMatcher {
+    /// Converts a wire [`ResourceMatcherDto`] to a [`ResourceMatcher`].
+    #[must_use]
+    pub fn from_dto(dto: &ResourceMatcherDto) -> Self {
+        match dto {
+            ResourceMatcherDto::Workspace => Self::Workspace,
+            ResourceMatcherDto::External => Self::External,
+            ResourceMatcherDto::Path { path } => Self::Path { path: path.into() },
+            ResourceMatcherDto::Command { command } => Self::Command {
+                command: command.clone(),
+            },
+            _ => Self::External,
+        }
+    }
+
+    /// Converts this matcher to a wire [`ResourceMatcherDto`].
+    #[must_use]
+    pub fn to_dto(&self) -> ResourceMatcherDto {
+        match self {
+            Self::Workspace => ResourceMatcherDto::Workspace,
+            Self::External => ResourceMatcherDto::External,
+            Self::Path { path } => ResourceMatcherDto::Path {
+                path: path.display().to_string(),
+            },
+            Self::Command { command } => ResourceMatcherDto::Command {
+                command: command.clone(),
+            },
+        }
+    }
+}
+
 /// One explicit rule; matching denies outrank asks, which outrank allows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,6 +259,31 @@ pub struct PermissionRule {
     /// Permission outcome.
     pub effect: PermissionEffect,
 }
+
+impl PermissionRule {
+    /// Converts a wire [`PermissionRuleDto`] to a [`PermissionRule`].
+    #[must_use]
+    pub fn from_dto(dto: &PermissionRuleDto) -> Self {
+        Self {
+            id: dto.id.clone(),
+            tool: ToolSelector::from_dto(&dto.tool),
+            resource: dto.resource.as_ref().map(ResourceMatcher::from_dto),
+            effect: PermissionEffect::from_dto(dto.effect),
+        }
+    }
+
+    /// Converts this rule to a wire [`PermissionRuleDto`].
+    #[must_use]
+    pub fn to_dto(&self) -> PermissionRuleDto {
+        PermissionRuleDto {
+            id: self.id.clone(),
+            tool: self.tool.to_dto(),
+            resource: self.resource.as_ref().map(ResourceMatcher::to_dto),
+            effect: self.effect.to_dto(),
+        }
+    }
+}
+
 /// Immutable policy for a live session.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -145,4 +292,24 @@ pub struct PermissionOptions {
     pub mode: ApprovalMode,
     /// Explicit rules, evaluated independent of order.
     pub rules: Vec<PermissionRule>,
+}
+
+impl PermissionOptions {
+    /// Converts a wire [`PermissionsConfigDto`] to a [`PermissionOptions`].
+    #[must_use]
+    pub fn from_dto(dto: &PermissionsConfigDto) -> Self {
+        Self {
+            mode: ApprovalMode::from_dto(dto.mode),
+            rules: dto.rules.iter().map(PermissionRule::from_dto).collect(),
+        }
+    }
+
+    /// Converts these options to a wire [`PermissionsConfigDto`].
+    #[must_use]
+    pub fn to_dto(&self) -> PermissionsConfigDto {
+        PermissionsConfigDto {
+            mode: self.mode.to_dto(),
+            rules: self.rules.iter().map(PermissionRule::to_dto).collect(),
+        }
+    }
 }

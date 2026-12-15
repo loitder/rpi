@@ -3,9 +3,9 @@ mod common;
 use common::*;
 use rpi_agent::{
     Agent, AgentErrorKind, AgentEvent, AgentHandle, AgentHooks, AgentMessage, AgentOptions,
-    AgentState, AgentToolResult, AgentTurnContext, BoxFuture, CancellationToken, EventSink,
-    HookError, NextTurnUpdate, QueueMode, RequestContext, RequestUpdate, RunOutcome,
-    SubscriberError, ToolCallContext, ToolCallDecision, TurnDecision, TurnOutcome,
+    AgentState, AgentToolResult, BoxFuture, CancellationToken, EventSink, HookError, LoopOutcome,
+    NextStepUpdate, QueueMode, RequestContext, RequestUpdate, StepContext, StepDecision,
+    StepOutcome, SubscriberError, ToolCallContext, ToolCallDecision,
 };
 use rpi_ai::{Message, RequestOptions, StopReason};
 use serde_json::json;
@@ -89,21 +89,21 @@ impl AgentHooks for Pipeline {
         result.details = Some(json!({"application":"only"}));
         Box::pin(async move { Ok(result) })
     }
-    fn finish_turn(
+    fn finish_step(
         &self,
-        _: AgentTurnContext,
+        _: StepContext,
         _: CancellationToken,
-    ) -> BoxFuture<'_, Result<TurnDecision, HookError>> {
+    ) -> BoxFuture<'_, Result<StepDecision, HookError>> {
         self.record("finish");
-        Box::pin(async { Ok(TurnDecision::Default) })
+        Box::pin(async { Ok(StepDecision::Default) })
     }
-    fn prepare_next_turn(
+    fn prepare_next_step(
         &self,
-        _: AgentTurnContext,
+        _: StepContext,
         _: CancellationToken,
-    ) -> BoxFuture<'_, Result<NextTurnUpdate, HookError>> {
+    ) -> BoxFuture<'_, Result<NextStepUpdate, HookError>> {
         self.record("next");
-        Box::pin(async { Ok(NextTurnUpdate::default()) })
+        Box::pin(async { Ok(NextStepUpdate::default()) })
     }
 }
 #[tokio::test]
@@ -200,7 +200,7 @@ impl AgentHooks for Block {
     }
 }
 #[tokio::test]
-async fn blocked_tools_skip_execution_and_after_hook_and_can_end_automatic_turns() {
+async fn blocked_tools_skip_execution_and_after_hook_and_can_end_automatic_steps() {
     let (options, adapter) = setup(vec![calls(
         &[("1", "echo", json!({"text":"a"}))],
         StopReason::ToolUse,
@@ -342,14 +342,14 @@ async fn steering_precedes_tool_continuation_and_follow_up_with_independent_fifo
 struct Decisions {
     handle: AgentHandle,
     count: AtomicUsize,
-    decision: TurnDecision,
+    decision: StepDecision,
 }
 impl AgentHooks for Decisions {
-    fn finish_turn(
+    fn finish_step(
         &self,
-        _: AgentTurnContext,
+        _: StepContext,
         _: CancellationToken,
-    ) -> BoxFuture<'_, Result<TurnDecision, HookError>> {
+    ) -> BoxFuture<'_, Result<StepDecision, HookError>> {
         let first = self.count.fetch_add(1, Ordering::SeqCst) == 0;
         if first {
             self.handle.steer(user("steer"));
@@ -358,7 +358,7 @@ impl AgentHooks for Decisions {
         let decision = if first {
             self.decision
         } else {
-            TurnDecision::Default
+            StepDecision::Default
         };
         Box::pin(async move { Ok(decision) })
     }
@@ -371,7 +371,7 @@ async fn finish_end_does_not_consume_queues() {
     let hooks = Arc::new(Decisions {
         handle: handle.clone(),
         count: AtomicUsize::new(0),
-        decision: TurnDecision::End,
+        decision: StepDecision::End,
     });
     let result = agent
         .prompt(vec![user("go")])
@@ -380,7 +380,7 @@ async fn finish_end_does_not_consume_queues() {
         .events(&())
         .await
         .unwrap();
-    assert_eq!(result.outcome, RunOutcome::EndedByHook);
+    assert_eq!(result.outcome, LoopOutcome::EndedByHook);
     assert_eq!(adapter.calls(), 1);
     assert_eq!(handle.pending().steering_len(), 1);
     assert_eq!(handle.pending().follow_up_len(), 1);
@@ -389,15 +389,15 @@ async fn finish_end_does_not_consume_queues() {
 #[derive(Debug)]
 struct ContinueOnce(AtomicUsize);
 impl AgentHooks for ContinueOnce {
-    fn finish_turn(
+    fn finish_step(
         &self,
-        _: AgentTurnContext,
+        _: StepContext,
         _: CancellationToken,
-    ) -> BoxFuture<'_, Result<TurnDecision, HookError>> {
+    ) -> BoxFuture<'_, Result<StepDecision, HookError>> {
         let decision = if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-            TurnDecision::Continue
+            StepDecision::Continue
         } else {
-            TurnDecision::Default
+            StepDecision::Default
         };
         Box::pin(async move { Ok(decision) })
     }
@@ -431,22 +431,22 @@ struct LateSteering {
     handle: AgentHandle,
 }
 impl AgentHooks for LateSteering {
-    fn prepare_next_turn(
+    fn prepare_next_step(
         &self,
-        _: AgentTurnContext,
+        _: StepContext,
         _: CancellationToken,
-    ) -> BoxFuture<'_, Result<NextTurnUpdate, HookError>> {
+    ) -> BoxFuture<'_, Result<NextStepUpdate, HookError>> {
         self.handle.steer(user("late"));
         Box::pin(async {
-            Ok(NextTurnUpdate {
+            Ok(NextStepUpdate {
                 messages: vec![user("hook input")],
-                ..NextTurnUpdate::default()
+                ..NextStepUpdate::default()
             })
         })
     }
 }
 #[tokio::test]
-async fn steering_arriving_during_next_turn_preparation_is_taken_before_request() {
+async fn steering_arriving_during_next_step_preparation_is_taken_before_request() {
     let (options, adapter) = setup(vec![
         calls(&[("1", "echo", json!({"text":"a"}))], StopReason::ToolUse),
         text("done"),
@@ -501,19 +501,19 @@ impl AgentHooks for FailToolHook {
     ) -> BoxFuture<'_, Result<AgentToolResult, HookError>> {
         Box::pin(async { Err(HookError::new("after failed")) })
     }
-    fn finish_turn(
+    fn finish_step(
         &self,
-        cx: AgentTurnContext,
+        cx: StepContext,
         _: CancellationToken,
-    ) -> BoxFuture<'_, Result<TurnDecision, HookError>> {
-        assert!(matches!(cx.outcome, TurnOutcome::Failed(_)));
+    ) -> BoxFuture<'_, Result<StepDecision, HookError>> {
+        assert!(matches!(cx.outcome, StepOutcome::Failed(_)));
         assert_eq!(tool_results(&cx.new_messages).len(), 2);
         self.finishes.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async { Ok(TurnDecision::Default) })
+        Box::pin(async { Ok(StepDecision::Default) })
     }
 }
 #[tokio::test]
-async fn tool_hook_failures_still_settle_all_calls_before_finish_turn() {
+async fn tool_hook_failures_still_settle_all_calls_before_finish_step() {
     for after in [true, false] {
         let (options, _) = setup(vec![calls(
             &[
@@ -595,7 +595,7 @@ async fn cancellation_awaits_all_active_parallel_tools() {
         }
     );
     let result = result.unwrap();
-    assert_eq!(result.outcome, RunOutcome::Cancelled);
+    assert_eq!(result.outcome, LoopOutcome::Cancelled);
     assert_eq!(finished.load(Ordering::SeqCst), 2);
     assert_eq!(tool_results(&result.new_messages).len(), 2);
 }

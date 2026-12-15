@@ -21,7 +21,7 @@ Core 提供机制和回调，harness 实现策略。例如 `before_tool_call` �
 | --- | --- |
 | 小内核、按需组合 | `Agent` 封装状态，私有 `AgentLoopDriver::agent_loop` 执行通用闭环 |
 | 应用历史与模型输入分离 | `AgentMessage → transform_context → convert_to_llm → Message` |
-| 执行过程可观察 | Agent、turn、message、tool 四层事件 |
+| 执行过程可观察 | Run、step、message、tool 四层事件 |
 | 工具结果面向两类消费者 | `content` 给模型，`details` 给应用 |
 | 用户可以介入执行 | steering、follow-up、取消分别定义 |
 
@@ -51,7 +51,7 @@ Core 提供机制和回调，harness 实现策略。例如 `before_tool_call` �
 └────────────────────────┘                      └────────────────────────┘
 ```
 
-`Agent::new(options)` 校验统一的 AgentOptions 并构造有状态 Agent；`prompt` 返回借用 Agent 的 AgentLoopRequest，配置本次依赖后 await，进入唯一的私有 `AgentLoopDriver::agent_loop`。同一个 Agent 的多次 prompt 复用历史。一次 **run** 可含多个 **turn**；一个 turn 是一次模型生成及其整批工具结果。
+`Agent::new(options)` 校验统一的 AgentOptions 并构造有状态 Agent；`prompt` 返回借用 Agent 的 AgentLoopRequest，配置本次依赖后 await，进入唯一的私有 `AgentLoopDriver::agent_loop`。同一个 Agent 的多次 prompt 复用历史。一次 **Run** 可含多个 **Step**；一个 Step 是一次模型生成（含步内瞬态重试）及其整批工具结果。
 
 ## 3. 核心数据结构
 
@@ -150,13 +150,14 @@ let result = agent.prompt(input)
     .hooks(run_hooks)
     .await?;
 
-struct AgentTurnContext {
+struct StepContext {
+    step_index: usize,
     context: AgentContext,
-    outcome: TurnOutcome,
+    outcome: StepOutcome,
     new_messages: Vec<AgentMessage>,
 }
 
-enum TurnDecision { Default, Continue, End }
+enum StepDecision { Default, Continue, End }
 ```
 
 `AgentOptions` 统一配置模型、工具、调度方式和默认 hook；`AgentState` 保存当前工作上下文、模型与选项。`AgentLoopRequest` 持有本次取消令牌、观察者、提交端点和 hook，不复制历史。运行 hook 替换本次默认 hook；回调明确返回的设置与上下文更新仍同步到 state，并持久影响后续运行。
@@ -170,8 +171,8 @@ enum TurnDecision { Default, Continue, End }
 | `before_tool_call` | `ToolCallContext → Allow / Block { reason, terminate }` | 参数校验后、execute 前拦截；默认 Allow |
 | `after_tool_call` | `ToolCallContext + AgentToolResult → AgentToolResult` | 修改最终工具结果；默认保持原样 |
 | `prepare_request` | `RequestContext → RequestUpdate` | 每次请求前更新上下文/模型/参数；默认无更新 |
-| `finish_turn` | `AgentTurnContext → TurnDecision` | 本轮结果结算后决定调度；默认自然调度 |
-| `prepare_next_turn` | `AgentTurnContext → NextTurnUpdate` | 已确定继续时准备下一轮；默认无更新 |
+| `finish_step` | `StepContext → StepDecision` | 本步结果结算后决定调度；默认自然调度 |
+| `prepare_next_step` | `StepContext → NextStepUpdate` | 已确定继续时准备下一步；默认无更新 |
 
 辅助结构的字段与作用：
 
@@ -180,9 +181,9 @@ enum TurnDecision { Default, Continue, End }
 | `ToolCallContext` | 发起调用的 assistant、原始 call、校验后 args、当前 AgentContext |
 | `RequestContext` | 当前 AgentContext、model、options |
 | `RequestUpdate` | 可选替换的 context、model、options |
-| `NextTurnUpdate` | RequestUpdate，以及待追加的 AgentMessage 列表 |
-| `TurnOutcome` | 完整 assistant + 工具结果，或错误 + 可选失败草稿 |
-| `AgentTurnContext` | 已完成回合及本次 run 新增消息；供回合回调判断下一步 |
+| `NextStepUpdate` | RequestUpdate，以及待追加的 AgentMessage 列表 |
+| `StepOutcome` | 完整 assistant + 工具结果，或错误 + 可选失败草稿 |
+| `StepContext` | 1-based `step_index`、已完成步骤及本次 run 新增消息；供步骤回调判断下一步 |
 
 这些回调只定义接入时机。Core 不内置压缩、检索、审批、重试、模型路由或步数预算。
 
@@ -200,37 +201,39 @@ struct PendingMessages {
 
 struct RunResult {
     new_messages: Vec<AgentMessage>,
-    outcome: RunOutcome, // Completed / Cancelled / EndedByHook
+    outcome: LoopOutcome, // Completed / Cancelled / EndedByHook
+    step_count: usize,
+    usage: rpi_ai::Usage,
 }
 ```
 
 两个队列独立 FIFO，默认每次取一条；`All` 取当前已排队的一批。低层循环通过 `QueueSource` 的两个异步取消息回调读取输入，独立使用时可接自定义来源；`Agent` 将自己的队列适配为该接口。
 
-一次被 await 的 prompt 请求对应一个 Run，私有的上下文启动模式同样建立一个 Run；其中每次模型生成及其工具批次对应一个 Turn。Steering 在安全边界优先进入下一 Turn；follow-up 在没有 steering 和工具自动续轮时进入下一 Turn。二者均延续当前 Run，宿主不为它们新建 RunId；AgentEnd 仅在 Run 结束时发送。空闲入队不自动启动执行。
+一次被 await 的 prompt 请求对应一个 Run，私有的上下文启动模式同样建立一个 Run；其中每次模型生成及其工具批次对应一个 Step。Steering 在安全边界优先进入下一 Step；follow-up 在没有 steering 和工具自动续步时进入下一 Step。二者均延续当前 Run，宿主不为它们新建 RunId；`RunEnd` 仅在 Run 结束时发送。空闲入队不自动启动执行。
 
-`RunResult` 只包含本次运行新增消息和结束原因；`AgentError` 保留底层错误、已提交消息和可选失败草稿。不生成 Session 报告、费用报表或持久化恢复状态。
+`RunResult` 包含本次运行新增消息、结束原因（`LoopOutcome`）、已启动步数（`step_count`）与汇总 token 用量（`usage`）；`AgentError` 保留底层错误、已提交消息和可选失败草稿。不生成 Session 报告、费用报表或持久化恢复状态。
 
 ## 4. 执行流程
 
-### 4.1 一轮执行与后续调度
+### 4.1 单步执行与后续调度
 
 ```text
 prompt(new messages) / 私有上下文启动模式
                      │
                      ▼
-                 AgentStart
+                 RunStart
                      │
-              取本轮 steering
+              取本步 steering
                      │
        ┌─────────────▼──────────────────┐
-       │ prepare_next_turn（非首轮）    │
-       │ → TurnStart                    │
+       │ prepare_next_step（非首步）    │
+       │ → StepStart { step_index }     │
        │ → 追加输入，发出消息事件       │
        │ → prepare_request              │
        │ → transform_context            │
        │ → convert_to_llm               │
        │ → 构造 rpi_ai::Context         │
-       │ → Client.stream / finish       ├─ 失败/取消 → finish_turn → TurnEnd → AgentEnd
+       │ → Client.stream / finish       ├─ 失败/取消 → finish_step → StepEnd → (StepRetry / RunEnd)
        └─────────────┬──────────────────┘
                      ▼
             完整 assistant 提交
@@ -239,19 +242,19 @@ prompt(new messages) / 私有上下文启动模式
            工具批次（若有调用）
                      │
                      ▼
-              finish_turn → TurnEnd
+              finish_step → StepEnd
                      │
        ┌─────────────▼─────────────────────────┐
-       │ 失败/取消                 → 结束      │
+       │ 失败/取消                 → 结束/重试 │
        │ End                       → 结束      │
-       │ steering                  → 下一轮    │
-       │ 工具要求自动续轮          → 下一轮    │
-       │ follow-up                 → 下一轮    │
-       │ Continue                  → 下一轮    │
+       │ steering                  → 下一步    │
+       │ 工具要求自动续步          → 下一步    │
+       │ follow-up                 → 下一步    │
+       │ Continue                  → 下一步    │
        │ 其余                      → 结束      │
        └─────────────┬─────────────────────────┘
                      ▼
-          AgentEnd → 等待订阅者 → 返回
+           RunEnd → 等待订阅者 → 返回
 ```
 
 `Continue` 只保证一个下一请求；工具、队列已触发的请求可满足它，不额外多调用一次。`End` 不消费队列。Steering 在整批工具完成后生效；follow-up 仅在没有工具续轮和 steering 时消费。非首轮准备期间新到的 steering，若尚未选中一批，可在请求前再取一次。
@@ -292,14 +295,15 @@ prompt(new messages) / 私有上下文启动模式
 
 | 事件 | 核心载荷/作用 |
 | --- | --- |
-| `AgentStart / AgentEnd` | 运行边界；结束载荷为 RunResult 或 AgentError |
-| `TurnStart / TurnEnd` | 回合边界；结束载荷为 TurnOutcome |
+| `RunStart / RunEnd` | 运行边界；结束载荷为 `Result<RunResult, AgentError>` |
+| `StepStart / StepEnd` | 步骤边界；含 1-based `step_index`，结束载荷为 `StepOutcome` |
+| `StepRetry` | 步内模型瞬态失败重试；含 `step_index`、1-based `attempt` 与 `StreamError` |
 | `MessageStart / MessageEnd` | 输入、assistant、工具结果的生命周期；End 表示已写入内存历史 |
 | `MessageUpdate` | assistant 的 SDK StreamEvent；不复制完整消息 |
 | `MessageFailed` | 错误及可选 PartialAssistantMessage；不提交失败 assistant |
 | `ToolExecutionStart / Update / End` | call ID、名称、参数、进度/最终 AgentToolResult |
 
-事件先更新 AgentState，再顺序 await 订阅者；assistant 的 MessageEnd 回调完成后才开始工具管线。正常返回前等待 AgentEnd 订阅者完成；订阅者失败则返回错误，不保证继续向它交付事件。
+事件先更新 AgentState，再顺序 await 订阅者；assistant 的 MessageEnd 回调完成后才开始工具管线。正常返回前等待 RunEnd 订阅者完成；订阅者失败则返回错误，不保证继续向它交付事件。
 
 | 入口 | 作用 |
 | --- | --- |

@@ -1,6 +1,8 @@
 use crate::args::Output;
-use rpi_harness::{RuntimeEvent, SessionHandle};
-use rpi_protocol::{DisplayEvent, RunOutcome, RunResult};
+use rpi_harness::SessionHandle;
+use rpi_protocol::{
+    ApprovalDecision, ContentPart, Item, ItemDelta, Run, RunStatus, ServerEvent, ServerEventPayload,
+};
 use serde_json::json;
 use std::{
     io::{self, Write},
@@ -27,7 +29,7 @@ pub(crate) fn prompt_marker(args: &Output) {
 }
 
 pub(crate) fn display_event(
-    event: Result<RuntimeEvent, broadcast::error::RecvError>,
+    event: Result<ServerEvent, broadcast::error::RecvError>,
     args: &Output,
     streamed: Option<&mut String>,
 ) {
@@ -36,37 +38,100 @@ pub(crate) fn display_event(
             if args.json {
                 emit(json!({"type":"event","event":event}));
             } else if streamed.is_some() || args.verbose {
-                match event.event {
-                    DisplayEvent::ModelRetry { retry, reason, .. } => {
+                match event.payload {
+                    ServerEventPayload::StepRetrying { attempt, error, .. } => {
                         if let Some(streamed) = streamed {
                             streamed.clear();
                         }
-                        eprintln!("\nrpi: previous model draft discarded; retry {retry}: {reason}");
+                        eprintln!(
+                            "\nrpi: previous model draft discarded; retry {attempt}: {}",
+                            error.message
+                        );
                     }
-                    DisplayEvent::TextDelta { text, .. } => {
+                    ServerEventPayload::ItemDelta {
+                        delta: ItemDelta::TextDelta { text },
+                        ..
+                    } => {
                         if let Some(streamed) = streamed {
                             streamed.push_str(&text);
                             print!("{text}");
                             let _ = io::stdout().flush();
                         }
                     }
-                    DisplayEvent::ToolPreparing { name, .. } => eprintln!("[{name}] preparing"),
-                    DisplayEvent::ToolSettled {
-                        name,
-                        content,
-                        is_error,
+                    ServerEventPayload::ItemDelta {
+                        delta: ItemDelta::ReasoningDelta { text },
                         ..
                     } => {
-                        let status = if is_error { "failed" } else { "finished" };
                         if args.verbose {
-                            eprintln!("[{name}] {status}\n{content}");
-                        } else {
-                            eprintln!("[{name}] {status}");
+                            eprint!("{text}");
+                            let _ = io::stderr().flush();
                         }
                     }
-                    DisplayEvent::ToolProgress { update, .. } => {
+                    ServerEventPayload::ItemDelta {
+                        delta: ItemDelta::ToolOutputDelta { update },
+                        ..
+                    } => {
                         if let Some(text) = update["text"].as_str() {
                             eprint!("{text}");
+                        }
+                    }
+                    ServerEventPayload::ItemStarted { item, .. } => {
+                        if let Item::ToolCall { tool_name, .. } = item.as_ref() {
+                            eprintln!("[{tool_name}] preparing");
+                        } else if args.verbose && matches!(item.as_ref(), Item::Reasoning { .. }) {
+                            eprint!("[thinking] ");
+                            let _ = io::stderr().flush();
+                        }
+                    }
+                    ServerEventPayload::ItemCompleted { item, .. } => match item.as_ref() {
+                        Item::ToolCall {
+                            tool_name,
+                            output,
+                            is_error,
+                            ..
+                        } => {
+                            let status = if is_error.unwrap_or(false) {
+                                "failed"
+                            } else {
+                                "finished"
+                            };
+                            if args.verbose {
+                                let content = output
+                                    .as_deref()
+                                    .unwrap_or(&[])
+                                    .iter()
+                                    .filter_map(|part| match part {
+                                        ContentPart::Text { text } => Some(text.as_str()),
+                                        _ => None,
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                eprintln!("[{tool_name}] {status}\n{content}");
+                            } else {
+                                eprintln!("[{tool_name}] {status}");
+                            }
+                        }
+                        Item::Reasoning { .. } if args.verbose => {
+                            eprintln!();
+                        }
+                        _ => {}
+                    },
+                    ServerEventPayload::StepCompleted { step } => {
+                        if args.verbose && !step.usage.is_empty() {
+                            let input = step.usage.input_tokens.unwrap_or(0);
+                            let output = step.usage.output_tokens.unwrap_or(0);
+                            let reasoning = step.usage.reasoning_tokens.unwrap_or(0);
+                            if reasoning > 0 {
+                                eprintln!(
+                                    "[step {}] tokens: in={input} out={output} reasoning={reasoning}",
+                                    step.step_index
+                                );
+                            } else {
+                                eprintln!(
+                                    "[step {}] tokens: in={input} out={output}",
+                                    step.step_index
+                                );
+                            }
                         }
                     }
                     _ => {}
@@ -84,29 +149,28 @@ pub(crate) fn display_event(
     }
 }
 
-pub(crate) fn settled(
-    handle: &SessionHandle,
-    result: &RunResult,
-    args: &Output,
-    streamed: Option<&str>,
-) {
+pub(crate) fn settled(handle: &SessionHandle, run: &Run, args: &Output, streamed: Option<&str>) {
     if args.json {
         emit(
-            json!({"type":"result","session_id":handle.session_id(),"result":result,"snapshot":handle.snapshot()}),
+            json!({"type":"result","session_id":handle.session_id(),"result":run,"snapshot":handle.snapshot()}),
         );
     } else {
         let streamed = streamed.unwrap_or_default();
         if !streamed.is_empty() {
             println!();
         }
-        if !result.text.is_empty()
-            && result.outcome != RunOutcome::Failed
-            && (streamed.is_empty() || !streamed.ends_with(&result.text))
+        let text = run.output_text.as_deref().unwrap_or_default();
+        if !text.is_empty()
+            && run.status == RunStatus::Completed
+            && (streamed.is_empty() || !streamed.ends_with(text))
         {
-            println!("{}", result.text);
+            println!("{text}");
         }
-        if let Some(error) = &result.error {
-            eprintln!("rpi: {error}");
+        if let Some(details) = &run.incomplete_details {
+            eprintln!("rpi: run incomplete ({:?})", details.reason);
+        }
+        if let Some(error) = &run.error {
+            eprintln!("rpi: {}", error.message);
         }
     }
 }
@@ -123,10 +187,10 @@ pub(crate) fn report_error(json: bool, message: &str) {
     }
 }
 
-pub(crate) fn exit_code(result: &RunResult) -> ExitCode {
-    match result.outcome {
-        RunOutcome::Completed => ExitCode::SUCCESS,
-        RunOutcome::Cancelled => ExitCode::from(130),
+pub(crate) fn exit_code(run: &Run) -> ExitCode {
+    match run.status {
+        RunStatus::Completed => ExitCode::SUCCESS,
+        RunStatus::Cancelled => ExitCode::from(130),
         _ => ExitCode::FAILURE,
     }
 }
@@ -151,7 +215,7 @@ pub(crate) fn command_result(
         }
         Outcome::ApprovalResponded(id) => {
             lines.push(format!("Approval {id} resolved."));
-            json!({"type":"approval_responded","request_id":id})
+            json!({"type":"approval_responded","approval_id":id})
         }
         Outcome::Started { session_id, run_id } => {
             json!({"type":"accepted","session_id":session_id,"run_id":run_id})
@@ -159,7 +223,7 @@ pub(crate) fn command_result(
         Outcome::Steering(run_id) => json!({"type":"steering_accepted","run_id":run_id}),
         Outcome::Queued(run_id) => json!({"type":"queued","run_id":run_id}),
         Outcome::Cancelled(run_id) => json!({"type":"cancel_requested","run_id":run_id}),
-        Outcome::Snapshot(snapshot) | Outcome::Branched(snapshot) => {
+        Outcome::Snapshot(snapshot) | Outcome::CheckedOut(snapshot) => {
             if !json_output && matches!(result, Outcome::Snapshot(_)) {
                 lines.push(serde_json::to_string_pretty(snapshot)?);
             }
@@ -167,37 +231,36 @@ pub(crate) fn command_result(
         }
         Outcome::Tree(tree) => {
             if !json_output {
-                for entry in &tree.entries {
-                    let parent = entry
-                        .parent_id
-                        .map_or_else(|| "root".into(), |id| id.to_string());
-                    let message = serde_json::to_string(&entry.message)?;
-                    let preview: String = message.chars().take(120).collect();
+                for node in &tree.nodes {
+                    let parent = node
+                        .parent_item_id
+                        .as_ref()
+                        .map_or_else(|| "root".into(), ToString::to_string);
+                    let marker = if tree.head_item_id.as_ref() == Some(&node.item_id) {
+                        "* "
+                    } else {
+                        "  "
+                    };
                     lines.push(format!(
-                        "{}{} <- {parent} {preview}",
-                        if tree.cursor == Some(entry.id) {
-                            "* "
-                        } else {
-                            "  "
-                        },
-                        entry.id
+                        "{marker}{} <- {parent} [{}]",
+                        node.item_id, node.item_type
                     ));
                 }
-                if tree.cursor.is_none() {
+                if tree.head_item_id.is_none() {
                     lines.push("* root".into());
                 }
             }
             json!({"type":"tree","tree":tree})
         }
         Outcome::Compacted {
-            entry,
-            projection,
+            item,
+            compaction_item,
             snapshot,
         } => {
             lines.push(format!(
-                "Compacted context; retained history starts at entry {entry}."
+                "Compacted context; retained history starts at item {item}."
             ));
-            json!({"type":"compacted","projection":projection,"snapshot":snapshot})
+            json!({"type":"compacted","compactionItem":compaction_item,"snapshot":snapshot})
         }
         Outcome::Skills(skills) => {
             if !json_output {
@@ -253,14 +316,16 @@ pub(crate) fn format_approval(request: &rpi_protocol::ApprovalRequest) -> String
         .map(|(marker, line)| format!("  {marker} {line}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let choices = if request.session_scope.is_some() {
-        "once|session|deny|cancel"
+    let choices = if request
+        .allowed_decisions
+        .contains(&ApprovalDecision::AllowSession)
+    {
+        "allow-once|allow-session|deny|cancel-run"
     } else {
-        "once|deny|cancel"
+        "allow-once|deny|cancel-run"
     };
     format!(
-        "Permission required · {}\n{}\n\n{preview}\n\n{}\nEnter a number to choose, or reply with:
-/approve {} {choices} [reason]",
+        "Permission required · {}\n{}\n\n{preview}\n\n{}\nEnter a number to choose, or reply with:\n/approve {} {choices} [reason]",
         approval::title(request),
         approval::location(request),
         approval::choices(request)
@@ -269,7 +334,7 @@ pub(crate) fn format_approval(request: &rpi_protocol::ApprovalRequest) -> String
             .map(|(index, (_, label))| format!("{}. {label}", index + 1))
             .collect::<Vec<_>>()
             .join("\n"),
-        request.request_id
+        request.id
     )
 }
 

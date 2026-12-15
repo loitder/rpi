@@ -6,15 +6,15 @@ use rpi_ai::{
     stream::AdapterEvent,
 };
 use rpi_harness::{
-    Runtime, RuntimeError, SessionHandle, SessionOptions, SessionPersistence, SessionStatus,
+    Runtime, SessionError, SessionHandle, SessionOptions, SessionPersistence, SessionStatus,
     WorkspaceOptions,
 };
-use rpi_protocol::{PromptInput, RunId, RunOutcome};
+use rpi_protocol::{Input, Item, ItemStatus, RunId, RunStatus, Sequence};
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::sync::Notify;
 
-fn input(text: &str) -> PromptInput {
-    PromptInput { text: text.into() }
+fn input(text: &str) -> Input {
+    Input::from(text)
 }
 
 fn text(text: &str) -> Vec<ScriptStep> {
@@ -102,7 +102,7 @@ async fn session_options_apply_workspace_and_initial_request_overrides() {
             workspace: WorkspaceOptions {
                 cwd: root.path().into(),
                 builtin_tools: Vec::new(),
-                max_model_requests: 1,
+                max_steps: 1,
                 ..Default::default()
             },
             ..SessionOptions::new(client, model)
@@ -114,14 +114,17 @@ async fn session_options_apply_workspace_and_initial_request_overrides() {
             };
         }
         let session = runtime.create_session(options).await.unwrap();
-        assert_eq!(session.snapshot().cwd, root.path().canonicalize().unwrap());
+        assert_eq!(
+            session.snapshot().session.cwd,
+            root.path().canonicalize().unwrap().display().to_string()
+        );
         let run = session
             .submit(input("use configured options"))
             .await
             .unwrap();
         assert_eq!(
-            session.wait(run).await.unwrap().outcome,
-            RunOutcome::Completed
+            session.wait(&run.id).await.unwrap().status,
+            RunStatus::Completed
         );
         let requests = adapter.requests();
         assert_eq!(requests.len(), 1);
@@ -156,28 +159,38 @@ async fn independent_sessions_have_live_snapshots_and_cancel_without_blocking_ea
     let br = b.submit(input("right task")).await.unwrap();
     requests(&aa, 1).await;
     requests(&ba, 1).await;
-    assert_eq!(a.snapshot().status, SessionStatus::Running);
-    assert_eq!(b.snapshot().status, SessionStatus::Running);
-    assert_eq!(a.snapshot().cwd, left.path().canonicalize().unwrap());
-    assert_eq!(b.snapshot().cwd, right.path().canonicalize().unwrap());
+    assert_eq!(a.snapshot().session.status, SessionStatus::Busy);
+    assert_eq!(b.snapshot().session.status, SessionStatus::Busy);
+    assert_eq!(
+        a.snapshot().session.cwd,
+        left.path().canonicalize().unwrap().display().to_string()
+    );
+    assert_eq!(
+        b.snapshot().session.cwd,
+        right.path().canonicalize().unwrap().display().to_string()
+    );
     assert_ne!(a.session_id(), b.session_id());
     assert_eq!(runtime.list().await.len(), 2);
     assert!(matches!(
         a.submit(input("busy")).await,
-        Err(RuntimeError::Busy)
+        Err(SessionError::Busy { .. })
     ));
+    let wrong_run = RunId::try_new("run_999999").unwrap();
     assert!(matches!(
-        a.cancel(RunId(ar.0 + 1)).await,
-        Err(RuntimeError::StaleRun { .. })
+        a.cancel(&wrong_run).await,
+        Err(SessionError::StaleRun { .. })
     ));
-    a.cancel(ar).await.unwrap();
-    assert_eq!(a.wait(ar).await.unwrap().outcome, RunOutcome::Cancelled);
-    assert_eq!(b.snapshot().status, SessionStatus::Running);
+    a.cancel(&ar.id).await.unwrap();
+    assert_eq!(a.wait(&ar.id).await.unwrap().status, RunStatus::Cancelled);
+    assert_eq!(b.snapshot().session.status, SessionStatus::Busy);
     right_release.notify_one();
-    assert_eq!(b.wait(br).await.unwrap().text, "b");
+    assert_eq!(
+        b.wait(&br.id).await.unwrap().output_text.as_deref(),
+        Some("b")
+    );
     runtime.shutdown().await.unwrap();
-    assert_eq!(a.snapshot().status, SessionStatus::Closed);
-    assert_eq!(b.snapshot().status, SessionStatus::Closed);
+    assert_eq!(a.snapshot().session.status, SessionStatus::Closed);
+    assert_eq!(b.snapshot().session.status, SessionStatus::Closed);
 }
 
 #[tokio::test]
@@ -193,23 +206,27 @@ async fn steering_is_consumed_in_the_same_run_and_stale_controls_are_rejected() 
     .await;
     let run = session.submit(input("first")).await.unwrap();
     requests(&adapter, 1).await;
-    session.steer(run, input("change direction")).await.unwrap();
+    session
+        .steer(&run.id, input("change direction"))
+        .await
+        .unwrap();
     release.notify_one();
-    let (a, b) = tokio::join!(session.wait(run), session.wait(run));
-    assert_eq!(a.unwrap().text, "revised");
-    assert_eq!(b.unwrap().text, "revised");
+    let (a, b) = tokio::join!(session.wait(&run.id), session.wait(&run.id));
+    assert_eq!(a.unwrap().output_text.as_deref(), Some("revised"));
+    assert_eq!(b.unwrap().output_text.as_deref(), Some("revised"));
     assert_eq!(adapter.calls(), 2);
     let requests = adapter.requests();
     assert!(requests[1].context.messages.iter().any(|message| {
         matches!(message, Message::User(user) if format!("{user:?}").contains("change direction"))
     }));
     assert!(matches!(
-        session.steer(run, input("too late")).await,
-        Err(RuntimeError::StaleRun { expected: None, .. })
+        session.steer(&run.id, input("too late")).await,
+        Err(SessionError::StaleRun { expected: None, .. })
     ));
+    let unknown = RunId::try_new("run_000099").unwrap();
     assert!(matches!(
-        session.wait(RunId(run.0 + 99)).await,
-        Err(RuntimeError::UnknownRun(_))
+        session.wait(&unknown).await,
+        Err(SessionError::UnknownRun(_))
     ));
     runtime.shutdown().await.unwrap();
 }
@@ -227,16 +244,19 @@ async fn cancellation_clears_unconsumed_followups_before_the_next_run() {
     let run = session.submit(input("initial")).await.unwrap();
     requests(&adapter, 1).await;
     session
-        .follow_up(run, input("must not leak into next run"))
+        .follow_up(&run.id, input("must not leak into next run"))
         .await
         .unwrap();
-    session.cancel(run).await.unwrap();
+    session.cancel(&run.id).await.unwrap();
     assert_eq!(
-        session.wait(run).await.unwrap().outcome,
-        RunOutcome::Cancelled
+        session.wait(&run.id).await.unwrap().status,
+        RunStatus::Cancelled
     );
     let next = session.submit(input("new task")).await.unwrap();
-    assert_eq!(session.wait(next).await.unwrap().text, "next");
+    assert_eq!(
+        session.wait(&next.id).await.unwrap().output_text.as_deref(),
+        Some("next")
+    );
     assert_eq!(adapter.calls(), 2);
     assert!(!format!("{:?}", adapter.requests()[1].context.messages).contains("must not leak"));
     runtime.shutdown().await.unwrap();
@@ -268,24 +288,24 @@ async fn slow_observers_can_resynchronize_after_display_lag() {
     let (session, _) = add(&runtime, root.path(), vec![response]).await;
     let mut observer = session.subscribe();
     let run = session.submit(input("many tokens")).await.unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(3), session.wait(run))
+    let result = tokio::time::timeout(Duration::from_secs(3), session.wait(&run.id))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(result.text.len(), 400);
+    assert_eq!(result.output_text.as_deref().unwrap().len(), 400);
     match observer.recv().await {
         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
         Ok(event) => assert!(
-            event.event_seq > 1,
+            event.event_seq > Sequence::new(1),
             "a skipped display interval must be visible in the cursor"
         ),
         Err(error) => panic!("unexpected observer failure: {error}"),
     }
     let snapshot = session.snapshot();
-    assert_eq!(snapshot.status, SessionStatus::Idle);
-    assert_eq!(snapshot.last_run.as_ref(), Some(&result));
-    assert_eq!(snapshot.messages.len(), 2);
-    assert!(snapshot.event_seq > 128);
+    assert_eq!(snapshot.session.status, SessionStatus::Idle);
+    assert_eq!(snapshot.latest_run.as_ref(), Some(&result));
+    assert_eq!(snapshot.items.len(), 2);
+    assert!(snapshot.session.event_seq.unwrap() > Sequence::new(128));
     runtime.shutdown().await.unwrap();
 }
 
@@ -332,11 +352,18 @@ async fn host_shutdown_cancels_and_reaps_started_shell_work() {
         .unwrap()
         .unwrap();
     let snapshot = session.snapshot();
-    assert_eq!(snapshot.status, SessionStatus::Closed);
-    assert_eq!(snapshot.active_run, None);
-    assert_eq!(snapshot.last_run.unwrap().outcome, RunOutcome::Cancelled);
+    assert_eq!(snapshot.session.status, SessionStatus::Closed);
+    assert_eq!(snapshot.session.active_run_id, None);
+    assert_eq!(snapshot.latest_run.unwrap().status, RunStatus::Cancelled);
     assert!(!root.path().join("escaped").exists());
-    assert!(snapshot.messages.iter().any(|message| matches!(message, rpi_agent::AgentMessage::Model(Message::ToolResult(result)) if result.is_error)));
+    assert!(snapshot.items.iter().any(|item| matches!(
+        item,
+        Item::ToolCall {
+            status: ItemStatus::Failed | ItemStatus::Cancelled,
+            is_error: Some(true),
+            ..
+        }
+    )));
 }
 
 #[tokio::test]
@@ -354,16 +381,19 @@ async fn detaching_clients_does_not_cancel_work_and_close_does() {
     requests(&adapter, 1).await;
     drop(session);
     let attached = runtime.session(&id).await.unwrap();
-    assert_eq!(attached.snapshot().active_run, Some(run));
-    let waiter = attached.wait(run);
+    assert_eq!(
+        attached.snapshot().session.active_run_id,
+        Some(run.id.clone())
+    );
+    let waiter = attached.wait(&run.id);
     let close = attached.close();
     let (result, closed) = tokio::join!(waiter, close);
-    assert_eq!(result.unwrap().outcome, RunOutcome::Cancelled);
+    assert_eq!(result.unwrap().status, RunStatus::Cancelled);
     closed.unwrap();
-    assert_eq!(attached.snapshot().status, SessionStatus::Closed);
+    assert_eq!(attached.snapshot().session.status, SessionStatus::Closed);
     assert_eq!(
-        attached.wait(run).await.unwrap().outcome,
-        RunOutcome::Cancelled
+        attached.wait(&run.id).await.unwrap().status,
+        RunStatus::Cancelled
     );
     runtime.shutdown().await.unwrap();
 }
@@ -371,7 +401,7 @@ async fn detaching_clients_does_not_cancel_work_and_close_does() {
 #[tokio::test]
 async fn acceptance_is_durable_and_close_releases_ownership_with_clients_attached() {
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("durable.jsonl");
+    let path = root.path().join("ses_durable.jsonl");
     let runtime = Runtime::new();
     let (client, model, adapter) = client(vec![gated("pending", Arc::new(Notify::new()))]);
     let handle = runtime
@@ -382,7 +412,7 @@ async fn acceptance_is_durable_and_close_releases_ownership_with_clients_attache
         })
         .await
         .unwrap();
-    let run_id = handle.submit(input("durable accepted text")).await.unwrap();
+    let run = handle.submit(input("durable accepted text")).await.unwrap();
     // No event-stream delivery is needed to establish acceptance durability.
     let journal = std::fs::read_to_string(&path).unwrap();
     assert!(journal.contains("durable accepted text"));
@@ -393,10 +423,10 @@ async fn acceptance_is_durable_and_close_releases_ownership_with_clients_attache
     );
     requests(&adapter, 1).await;
     let snapshot = handle.snapshot();
-    assert!(snapshot.record_seq > 0);
-    assert_eq!(snapshot.active_run, Some(run_id));
-    assert_eq!(snapshot.messages.len(), 1);
-    assert!(!handle.tree().await.unwrap().entries.is_empty());
+    assert!(snapshot.session.record_seq > Sequence::ZERO);
+    assert_eq!(snapshot.session.active_run_id, Some(run.id));
+    assert_eq!(snapshot.items.len(), 1);
+    assert!(!handle.tree(false).await.unwrap().nodes.is_empty());
     handle.close().await.unwrap();
     // The handle still owns its final projection, but no longer holds the file lock.
     let reopened = runtime
@@ -411,14 +441,14 @@ async fn acceptance_is_durable_and_close_releases_ownership_with_clients_attache
         .unwrap();
     assert_eq!(reopened.session_id(), handle.session_id());
     assert_eq!(
-        reopened.snapshot().last_run.unwrap().outcome,
-        RunOutcome::Cancelled
+        reopened.snapshot().latest_run.unwrap().status,
+        RunStatus::Cancelled
     );
     runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn navigation_and_compaction_update_the_active_projection_and_preserve_branches() {
+async fn checkout_and_compaction_update_the_active_projection_and_preserve_branches() {
     let root = tempfile::tempdir().unwrap();
     let runtime = Runtime::new();
     let (session, adapter) = add(
@@ -432,31 +462,32 @@ async fn navigation_and_compaction_update_the_active_projection_and_preserve_bra
     )
     .await;
     let first = session.submit(input("first task")).await.unwrap();
-    session.wait(first).await.unwrap();
-    let first_cursor = session.tree().await.unwrap().cursor.unwrap();
+    session.wait(&first.id).await.unwrap();
+    let first_cursor = session.tree(false).await.unwrap().head_item_id.unwrap();
     let second = session.submit(input("second task")).await.unwrap();
-    session.wait(second).await.unwrap();
-    session.branch(first_cursor).await.unwrap();
-    assert_eq!(session.snapshot().messages.len(), 2);
+    session.wait(&second.id).await.unwrap();
+    session.checkout(Some(first_cursor.clone())).await.unwrap();
+    assert_eq!(session.snapshot().items.len(), 2);
     let alternate = session.submit(input("alternate task")).await.unwrap();
-    session.wait(alternate).await.unwrap();
-    let tree = session.tree().await.unwrap();
-    assert_eq!(tree.entries.len(), 6);
+    session.wait(&alternate.id).await.unwrap();
+    let tree = session.tree(false).await.unwrap();
+    assert_eq!(tree.nodes.len(), 6);
     let requested = format!("{:?}", adapter.requests()[2].context.messages);
     assert!(requested.contains("first task"));
     assert!(requested.contains("alternate task"));
     assert!(!requested.contains("second task"));
-    let retained = tree.entries[4].id;
-    let projection = session
-        .compact("completed the first task".into(), retained)
+    let retained = tree.nodes[4].item_id.clone();
+    let (compaction_item, _) = session
+        .compact(Some("completed the first task".into()), Some(retained))
         .await
         .unwrap();
+    assert!(matches!(compaction_item, Item::Compaction { .. }));
+    let projection = session.projection().await.unwrap();
     assert_eq!(projection.messages.len(), 3);
     assert_eq!(projection.sources.len(), projection.messages.len());
-    assert_eq!(session.snapshot().messages, projection.messages);
-    assert_eq!(session.tree().await.unwrap().entries.len(), 7);
-    session.navigate(Some(first_cursor)).await.unwrap();
-    assert_eq!(session.snapshot().messages.len(), 2);
+    assert_eq!(session.tree(false).await.unwrap().nodes.len(), 7);
+    session.checkout(Some(first_cursor)).await.unwrap();
+    assert_eq!(session.snapshot().items.len(), 2);
     runtime.shutdown().await.unwrap();
 }
 
@@ -509,8 +540,8 @@ async fn accepted_hook_environment_changes_persist_into_the_next_run() {
     for task in ["first", "second"] {
         let run = session.submit(input(task)).await.unwrap();
         assert_eq!(
-            session.wait(run).await.unwrap().outcome,
-            RunOutcome::Completed
+            session.wait(&run.id).await.unwrap().status,
+            RunStatus::Completed
         );
     }
     let requests = adapter.requests();
@@ -546,31 +577,31 @@ async fn token_traffic_cannot_starve_cancellation_or_reliable_settlement() {
     let (session, adapter) = add(&runtime, root.path(), vec![response]).await;
     let run = session.submit(input("many tokens")).await.unwrap();
     requests(&adapter, 1).await;
-    tokio::time::timeout(Duration::from_secs(3), session.cancel(run))
+    tokio::time::timeout(Duration::from_secs(3), session.cancel(&run.id))
         .await
         .unwrap()
         .unwrap();
     // Settlement may already have published before this client resumes.
     let snapshot = session.snapshot();
     assert!(
-        snapshot.status == SessionStatus::Cancelling
-            || snapshot.last_run.as_ref().is_some_and(
-                |result| result.run_id == run && result.outcome == RunOutcome::Cancelled
-            )
+        snapshot.session.status == SessionStatus::Cancelling
+            || snapshot.latest_run.as_ref().is_some_and(|result| {
+                result.id == run.id && result.status == RunStatus::Cancelled
+            })
     );
-    let result = tokio::time::timeout(Duration::from_secs(3), session.wait(run))
+    let result = tokio::time::timeout(Duration::from_secs(3), session.wait(&run.id))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(result.outcome, RunOutcome::Cancelled);
-    assert_eq!(session.snapshot().last_run, Some(result));
+    assert_eq!(result.status, RunStatus::Cancelled);
+    assert_eq!(session.snapshot().latest_run, Some(result));
     runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn concurrent_close_and_shutdown_join_before_releasing_the_writer() {
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("joined.jsonl");
+    let path = root.path().join("ses_joined.jsonl");
     let runtime = Runtime::new();
     let (client, model, adapter) = client(vec![gated("pending", Arc::new(Notify::new()))]);
     let options = SessionOptions {
@@ -595,13 +626,13 @@ async fn concurrent_close_and_shutdown_join_before_releasing_the_writer() {
     right.unwrap();
     shutdown.unwrap();
     assert_eq!(
-        session.wait(run).await.unwrap().outcome,
-        RunOutcome::Cancelled
+        session.wait(&run.id).await.unwrap().status,
+        RunStatus::Cancelled
     );
     let next_runtime = Runtime::new();
     let reopened = next_runtime.open_session(options, &path).await.unwrap();
     assert_eq!(reopened.session_id(), session.session_id());
-    assert_eq!(session.snapshot().status, SessionStatus::Closed);
+    assert_eq!(session.snapshot().session.status, SessionStatus::Closed);
     next_runtime.shutdown().await.unwrap();
 }
 

@@ -152,7 +152,7 @@ impl McpConnection {
             closing: CancellationToken::new(),
             timeout: config.timeout,
             name: config.name,
-            identity: crate::session::identity::fresh_id().0,
+            identity: crate::session::identity::fresh_connection_id(),
         };
         let initialized = match connection.request("initialize", json!({"protocolVersion":"2024-11-05", "capabilities":{}, "clientInfo":{"name":"rpi","version":env!("CARGO_PKG_VERSION")}}), cancellation.clone()).await {
             Ok(initialized) => initialized,

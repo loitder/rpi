@@ -1,126 +1,216 @@
-//! Transport-independent tool approval requests and decisions.
-use crate::{EntryId, RunId, SessionId};
-use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+//! Transport-independent tool provenance, approval requests, decisions, and outcomes.
 
-/// Globally unique approval identity; never supplied by a model.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ApprovalId(pub String);
-impl std::fmt::Display for ApprovalId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-/// Trusted registration provenance, independent of model-facing names.
+use crate::{ApprovalId, ItemId, RunId, SessionId, Timestamp};
+use serde::{Deserialize, Serialize};
+
+/// Trusted tool registration provenance, independent of model-facing tool names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ToolOrigin {
-    /// A harness-installed builtin.
+    /// Built-in harness tool.
     Builtin,
-    /// A compiled extension.
+    /// Compiled extension tool.
+    #[serde(rename_all = "camelCase")]
     Extension {
-        /// Extension name.
+        /// Registered extension name.
         name: String,
     },
-    /// A concrete MCP connection and remote tool.
+    /// Remote Model Context Protocol (MCP) tool bound to one live connection.
+    #[serde(rename_all = "camelCase")]
     Mcp {
-        /// Configured server name.
+        /// Configured MCP server name.
         server: String,
-        /// Original remote name.
+        /// Original remote tool name.
         tool: String,
-        /// Identity of this connection, not reusable across reconnects.
+        /// Connection identity; never reused across reconnects.
         connection: String,
     },
-    /// A registration introduced by a hook.
+    /// Dynamically registered tool introduced at runtime.
     Dynamic,
 }
-/// Exact scope proposed by the host for a reusable session grant.
+
+/// High-level approval category classifying the tool action awaiting authorization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ApprovalKind {
+    /// Shell or subprocess command execution.
+    CommandExecution,
+    /// Creating, editing, or modifying files.
+    FileChange,
+    /// Reading or searching files outside default auto-allowed boundaries.
+    FileRead,
+    /// Invoking a remote MCP server tool.
+    McpTool,
+    /// Generic extension or dynamic tool execution.
+    ToolExecution,
+}
+
+/// Decision submitted by an authorized client in response to an [`ApprovalRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    /// Authorize this single immutable tool call only.
+    AllowOnce,
+    /// Authorize the host-proposed [`ApprovalScope`] for the remainder of the live session.
+    AllowSession,
+    /// Reject this tool call and allow the model to continue.
+    Deny,
+    /// Reject this tool call and request cooperative cancellation of the owning run.
+    CancelRun,
+}
+
+/// Terminal outcome of an approval request once settled by a client, policy, timeout, or cancellation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalOutcome {
+    /// Tool execution was authorized.
+    Allowed,
+    /// Tool execution was rejected.
+    Denied,
+    /// Owning run was cancelled before execution.
+    Cancelled,
+    /// Approval timed out or the prior host process stopped before resolution.
+    Expired,
+}
+
+/// Lifecycle status of an [`ApprovalRequest`], covering pending and terminal outcomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    /// Waiting for an authorized client decision.
+    Pending,
+    /// Resolved as allowed.
+    Allowed,
+    /// Resolved as denied.
+    Denied,
+    /// Resolved via run cancellation.
+    Cancelled,
+    /// Resolved via deadline expiration or crash recovery.
+    Expired,
+}
+
+impl ApprovalStatus {
+    /// Returns `true` if this approval has not yet been resolved.
+    #[must_use]
+    pub const fn is_pending(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    /// Converts a resolved status into its terminal [`ApprovalOutcome`], or `None` if pending.
+    #[must_use]
+    pub const fn outcome(self) -> Option<ApprovalOutcome> {
+        match self {
+            Self::Pending => None,
+            Self::Allowed => Some(ApprovalOutcome::Allowed),
+            Self::Denied => Some(ApprovalOutcome::Denied),
+            Self::Cancelled => Some(ApprovalOutcome::Cancelled),
+            Self::Expired => Some(ApprovalOutcome::Expired),
+        }
+    }
+}
+
+impl From<ApprovalOutcome> for ApprovalStatus {
+    fn from(outcome: ApprovalOutcome) -> Self {
+        match outcome {
+            ApprovalOutcome::Allowed => Self::Allowed,
+            ApprovalOutcome::Denied => Self::Denied,
+            ApprovalOutcome::Cancelled => Self::Cancelled,
+            ApprovalOutcome::Expired => Self::Expired,
+        }
+    }
+}
+
+/// Exact scope proposed by the host for a reusable [`ApprovalDecision::AllowSession`] grant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ApprovalScope {
-    /// One exact file or search root for this tool.
+    /// One resolved filesystem path or search root for this tool.
+    #[serde(rename_all = "camelCase")]
     Path {
-        /// Resolved absolute target.
-        path: PathBuf,
+        /// Resolved absolute path string.
+        path: String,
     },
-    /// One complete shell command, without prefix interpretation.
+    /// One exact shell command string without prefix matching.
+    #[serde(rename_all = "camelCase")]
     Command {
-        /// Exact shell source.
+        /// Exact command source.
         command: String,
     },
-    /// Exact arguments for an otherwise unknown tool.
+    /// Exact argument object for a tool without a specialized resource scope.
+    #[serde(rename_all = "camelCase")]
     Arguments {
-        /// Object equality ignores key ordering.
+        /// Exact JSON argument object.
         arguments: serde_json::Map<String, serde_json::Value>,
     },
 }
-/// An immutable call awaiting a trusted host decision.
+
+/// Durable approval request created by the session owner for a single immutable tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
 pub struct ApprovalRequest {
-    /// Unique request identity.
-    pub request_id: ApprovalId,
-    /// Owning session.
+    /// Globally unique approval request identity (`apr_*`).
+    pub id: ApprovalId,
+    /// Owning session identity (`ses_*`).
     pub session_id: SessionId,
-    /// Owning run.
+    /// Owning run identity (`run_*`).
     pub run_id: RunId,
-    /// Committed assistant entry.
-    pub entry_id: EntryId,
-    /// Model-provided call identity within that entry.
+    /// One-based step index within the owning run.
+    pub step_index: usize,
+    /// Associated tool-call item identity (`itm_*`).
+    pub item_id: ItemId,
+    /// Model-provided tool call correlation identifier.
     pub call_id: String,
+    /// High-level approval category.
+    pub kind: ApprovalKind,
     /// Model-facing tool name.
-    pub name: String,
-    /// Trusted provenance.
+    pub tool_name: String,
+    /// Trusted registration provenance.
     pub origin: ToolOrigin,
-    /// Final arguments that will execute.
+    /// Immutable final arguments that will execute if authorized.
     #[serde(default)]
     pub arguments: serde_json::Map<String, serde_json::Value>,
-    /// Canonical session working directory.
-    pub cwd: PathBuf,
-    /// Resolved file/search target when known.
-    pub target: Option<PathBuf>,
-    /// Human-readable explanation of the policy decision.
+    /// Canonical working directory of the owning session.
+    pub cwd: String,
+    /// Resolved target path when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    /// Human-readable explanation of why approval is required.
     pub reason: String,
-    /// Matching explicit rule, if any.
+    /// Identifier of the explicit permission rule that triggered confirmation, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_id: Option<String>,
-    /// Reusable scope; absent for mandatory per-call confirmation.
+    /// Host-proposed reusable scope; absent when mandatory per-call confirmation applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_scope: Option<ApprovalScope>,
-    /// Absolute deadline in Unix milliseconds, if configured.
-    pub expires_at_ms: Option<u128>,
+    /// Exhaustive list of decisions accepted by the server for this request.
+    pub allowed_decisions: Vec<ApprovalDecision>,
+    /// Current approval lifecycle status.
+    pub status: ApprovalStatus,
+    /// UTC timestamp when the request was durably recorded.
+    pub created_at: Timestamp,
+    /// Optional UTC expiration deadline after which the request fails closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
 }
-/// Human/host choices. Cancellation stops the whole run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalDecision {
-    /// Approve this immutable call only.
-    Once,
-    /// Approve the host-proposed scope for this live session.
-    Session,
-    /// Reject this call and let the model adjust.
-    Deny,
-    /// Cancel the owning run.
-    Cancel,
-}
-/// Response from a trusted client; cannot modify arguments or scope.
+
+/// Request body for `POST /v1/approvals/{approvalId}/reply`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApprovalResponse {
-    /// Target request.
-    pub request_id: ApprovalId,
-    /// Selected decision.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalReply {
+    /// Selected decision from [`ApprovalRequest::allowed_decisions`].
     pub decision: ApprovalDecision,
-    /// Optional feedback for a rejected call.
+    /// Optional human-readable explanation (for example why a tool call was denied).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-}
-/// Final approval lifecycle outcome, including host cleanup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalOutcome {
-    /// Execution is authorized.
-    Allowed,
-    /// This call was rejected.
-    Denied,
-    /// The owning run was cancelled.
-    Cancelled,
-    /// Deadline elapsed or the previous process stopped.
-    Expired,
 }

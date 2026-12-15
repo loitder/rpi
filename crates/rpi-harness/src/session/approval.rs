@@ -1,41 +1,47 @@
 //! Owner-only approval state. Durable facts and runtime waiters are separate.
 use super::{
-    identity::{fresh_id, timestamp_ms},
+    identity::{fresh_approval_id, now_utc, timestamp_ms},
     owner::Session,
     record::Fact,
 };
 use crate::{
-    ApprovalChannel, ApprovalMode, ApprovalOptions, PermissionEffect, RuntimeError, SessionError,
+    ApprovalChannel, ApprovalMode, ApprovalOptions, PermissionEffect, SessionError,
     permissions::{self, Registry, Resource},
 };
 use rpi_agent::{RegisteredTool, ToolCallDecision};
 use rpi_ai::ToolCall;
 use rpi_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalResponse,
-    ApprovalScope, DisplayEvent, EntryId, RunId,
+    ApprovalDecision, ApprovalId, ApprovalKind, ApprovalOutcome, ApprovalReply, ApprovalRequest,
+    ApprovalScope, ApprovalStatus, ItemId, RunId, Sequence, ServerEventPayload, Timestamp,
+    ToolOrigin,
 };
 use std::collections::BTreeMap;
 use tokio::time::Instant;
 
-type CallKey = (RunId, EntryId, String);
+type CallKey = (RunId, ItemId, String);
+
 pub(super) struct PendingApproval {
+    pub entry_id: ItemId,
     pub request: ApprovalRequest,
     registration: RegisteredTool,
     resource: Resource,
     reply: crate::execution::Reply<ToolCallDecision>,
     deadline: Option<Instant>,
 }
+
 #[derive(Clone)]
 struct Grant {
     registration: RegisteredTool,
     scope: ApprovalScope,
 }
+
 struct Permit {
     registration: RegisteredTool,
     call: ToolCall,
     resource: Resource,
-    authorization_seq: u64,
+    authorization_seq: Sequence,
 }
+
 #[derive(Default)]
 pub(super) struct Approvals {
     pub options: ApprovalOptions,
@@ -43,8 +49,9 @@ pub(super) struct Approvals {
     pub pending: BTreeMap<ApprovalId, PendingApproval>,
     grants: Vec<Grant>,
     permits: BTreeMap<CallKey, Permit>,
-    responses: BTreeMap<ApprovalId, ApprovalResponse>,
+    resolved: BTreeMap<ApprovalId, (ApprovalDecision, ApprovalRequest)>,
 }
+
 impl Approvals {
     pub fn new(options: ApprovalOptions, registry: Registry) -> Self {
         Self {
@@ -53,16 +60,33 @@ impl Approvals {
             ..Default::default()
         }
     }
+
     pub fn deadline(&self) -> Option<Instant> {
         self.pending.values().filter_map(|p| p.deadline).min()
     }
 }
+
 fn blocked(reason: String) -> ToolCallDecision {
     ToolCallDecision::Block {
         reason,
         terminate: false,
     }
 }
+
+fn approval_kind(tool_name: &str, origin: &ToolOrigin) -> ApprovalKind {
+    match origin {
+        ToolOrigin::Builtin => match tool_name {
+            "bash" => ApprovalKind::CommandExecution,
+            "edit" | "write" => ApprovalKind::FileChange,
+            "read" | "grep" | "find" | "ls" => ApprovalKind::FileRead,
+            _ => ApprovalKind::ToolExecution,
+        },
+        ToolOrigin::Mcp { .. } => ApprovalKind::McpTool,
+        ToolOrigin::Extension { .. } | ToolOrigin::Dynamic => ApprovalKind::ToolExecution,
+        _ => ApprovalKind::ToolExecution,
+    }
+}
+
 impl Session {
     pub(super) async fn authorize(
         &mut self,
@@ -80,11 +104,11 @@ impl Session {
             return;
         }
         let result = self
-            .prepare_authorization(run_id, &call, &registration)
+            .prepare_authorization(&run_id, &call, &registration)
             .await;
         match result {
-            Ok((request, resource, PermissionEffect::Ask)) => {
-                let id = request.request_id.clone();
+            Ok((entry_id, request, resource, PermissionEffect::Ask)) => {
+                let id = request.id.clone();
                 let deadline = self
                     .approvals
                     .options
@@ -92,6 +116,7 @@ impl Session {
                     .map(|timeout| Instant::now() + timeout);
                 let result = self
                     .commit(Fact::ApprovalRequested {
+                        entry_id: entry_id.clone(),
                         request: request.clone(),
                     })
                     .await;
@@ -100,6 +125,7 @@ impl Session {
                         self.approvals.pending.insert(
                             id,
                             PendingApproval {
+                                entry_id,
                                 request: request.clone(),
                                 registration,
                                 resource,
@@ -107,17 +133,27 @@ impl Session {
                                 deadline,
                             },
                         );
-                        self.emit(DisplayEvent::ApprovalRequested(Box::new(request)));
+                        self.publish();
+                        if let Some(run_snap) = self.state.run_snapshot(&run_id, false) {
+                            self.emit(ServerEventPayload::RunRequiresAction {
+                                run: Box::new(run_snap),
+                            });
+                        }
+                        self.emit(ServerEventPayload::ApprovalRequested {
+                            approval: Box::new(request),
+                        });
+                        self.emit_session_updated();
                     }
                     Err(error) => {
                         let _ = reply.send(Err(error));
                     }
                 }
             }
-            Ok((request, resource, effect)) => {
+            Ok((entry_id, request, resource, effect)) => {
                 let allowed = effect == PermissionEffect::Allow;
                 let result = self
                     .decide(
+                        &entry_id,
                         &request,
                         None,
                         if allowed {
@@ -132,7 +168,7 @@ impl Session {
                 let decision = result.map(|seq| {
                     if allowed {
                         self.approvals.permits.insert(
-                            (run_id, request.entry_id, call.id.clone()),
+                            (run_id, entry_id, call.id.clone()),
                             Permit {
                                 registration,
                                 call,
@@ -152,12 +188,13 @@ impl Session {
             }
         }
     }
+
     async fn prepare_authorization(
         &mut self,
-        run_id: RunId,
+        run_id: &RunId,
         call: &ToolCall,
         registration: &RegisteredTool,
-    ) -> Result<(ApprovalRequest, Resource, PermissionEffect), SessionError> {
+    ) -> Result<(ItemId, ApprovalRequest, Resource, PermissionEffect), SessionError> {
         self.check_run(run_id)?;
         if self
             .active
@@ -169,6 +206,11 @@ impl Session {
             ));
         }
         let entry_id = self.state.declared_call(run_id, call)?;
+        let item_id = self
+            .state
+            .tool_item_id(&entry_id, &call.id)
+            .unwrap_or_else(|| entry_id.clone());
+        let step_index = self.state.current_step_index(run_id).unwrap_or(1);
         if !self.environment.context.tools().iter().any(|tool| {
             tool.same_registration(registration) && tool.declaration().name == call.name
         }) {
@@ -208,123 +250,147 @@ impl Session {
             evaluation.reason =
                 "approval required but no approval channel is enabled (or mode is never)".into();
         }
+        let session_scope =
+            (!evaluation.mandatory && resource.resolved).then(|| resource.scope.clone());
+        let mut allowed_decisions = vec![ApprovalDecision::AllowOnce];
+        if session_scope.is_some() {
+            allowed_decisions.push(ApprovalDecision::AllowSession);
+        }
+        allowed_decisions.push(ApprovalDecision::Deny);
+        allowed_decisions.push(ApprovalDecision::CancelRun);
+
+        let created_at = now_utc();
+        let expires_at = self.approvals.options.timeout.map(|timeout| {
+            Timestamp::from_unix_millis(timestamp_ms().saturating_add(timeout.as_millis()))
+        });
+        let kind = approval_kind(&call.name, &origin);
         let request = ApprovalRequest {
-            request_id: ApprovalId(fresh_id().0),
+            id: fresh_approval_id(),
             session_id: self.state.session_id.clone(),
-            run_id,
-            entry_id,
+            run_id: run_id.clone(),
+            step_index,
+            item_id,
             call_id: call.id.clone(),
-            name: call.name.clone(),
+            kind,
+            tool_name: call.name.clone(),
             origin,
             arguments: call.arguments.clone(),
-            cwd: self.settings.cwd.clone(),
-            target: resource.target.clone(),
+            cwd: self.settings.cwd.display().to_string(),
+            target_path: resource.target.as_ref().map(|p| p.display().to_string()),
             reason: evaluation.reason,
             rule_id: evaluation.rule_id,
-            session_scope: (!evaluation.mandatory && resource.resolved)
-                .then(|| resource.scope.clone()),
-            expires_at_ms: self
-                .approvals
-                .options
-                .timeout
-                .map(|timeout| timestamp_ms().saturating_add(timeout.as_millis())),
+            session_scope,
+            allowed_decisions,
+            status: ApprovalStatus::Pending,
+            created_at,
+            expires_at,
         };
-        Ok((request, resource, evaluation.effect))
+        Ok((entry_id, request, resource, evaluation.effect))
     }
+
     async fn decide(
         &mut self,
+        entry_id: &ItemId,
         request: &ApprovalRequest,
-        request_id: Option<ApprovalId>,
+        approval_id: Option<ApprovalId>,
         outcome: ApprovalOutcome,
         reason: String,
         scope: Option<ApprovalScope>,
-    ) -> Result<u64, SessionError> {
+    ) -> Result<Sequence, SessionError> {
         let seq = self
             .commit(Fact::PermissionDecided {
-                run_id: request.run_id,
-                entry_id: request.entry_id,
+                run_id: request.run_id.clone(),
+                entry_id: entry_id.clone(),
+                item_id: request.item_id.clone(),
                 call_id: request.call_id.clone(),
-                request_id: request_id.clone(),
+                approval_id: approval_id.clone(),
                 outcome,
-                reason: reason.clone(),
+                reason,
                 origin: request.origin.clone(),
                 rule_id: request.rule_id.clone(),
                 scope,
             })
             .await?;
-        self.emit(DisplayEvent::PermissionDecided {
-            run_id: request.run_id,
-            entry_id: request.entry_id,
-            call_id: request.call_id.clone(),
-            request_id,
-            outcome,
-            reason,
-        });
+        if let Some(id) = approval_id {
+            let mut resolved = request.clone();
+            resolved.status = ApprovalStatus::from(outcome);
+            self.emit(ServerEventPayload::ApprovalResolved {
+                approval: Box::new(resolved),
+            });
+            let _ = id;
+        }
         Ok(seq)
     }
+
     pub(super) async fn respond_approval(
         &mut self,
-        response: ApprovalResponse,
-    ) -> Result<(), RuntimeError> {
-        if let Some(previous) = self.approvals.responses.get(&response.request_id) {
-            return if previous == &response {
-                Ok(())
+        approval_id: ApprovalId,
+        reply: ApprovalReply,
+    ) -> Result<ApprovalRequest, SessionError> {
+        if let Some((previous_decision, resolved_request)) =
+            self.approvals.resolved.get(&approval_id)
+        {
+            return if *previous_decision == reply.decision {
+                Ok(resolved_request.clone())
             } else {
-                Err(RuntimeError::ApprovalConflict(response.request_id))
+                Err(SessionError::ApprovalConflict(approval_id))
             };
         }
         let pending = self
             .approvals
             .pending
-            .get(&response.request_id)
-            .ok_or_else(|| RuntimeError::UnknownApproval(response.request_id.clone()))?;
+            .get(&approval_id)
+            .ok_or_else(|| SessionError::UnknownApproval(approval_id.clone()))?;
         if pending
             .deadline
             .is_some_and(|deadline| deadline <= Instant::now())
         {
             self.expire_approvals().await;
-            return Err(RuntimeError::UnknownApproval(response.request_id));
+            return Err(SessionError::UnknownApproval(approval_id));
         }
-        self.check_run(pending.request.run_id)?;
+        self.check_run(&pending.request.run_id)?;
         if self
             .active
             .as_ref()
             .is_none_or(|active| active.cancellation.is_cancelled())
         {
-            return Err(RuntimeError::UnknownApproval(response.request_id));
+            return Err(SessionError::UnknownApproval(approval_id));
         }
-        if response.decision == ApprovalDecision::Session && pending.request.session_scope.is_none()
-        {
-            return Err(RuntimeError::InvalidApproval(
-                "session approval is not offered for this request".into(),
-            ));
+        if !pending.request.allowed_decisions.contains(&reply.decision) {
+            return Err(SessionError::InvalidApprovalDecision(format!(
+                "decision `{:?}` is not allowed for approval `{approval_id}`",
+                reply.decision
+            )));
         }
         let pending = self
             .approvals
             .pending
-            .remove(&response.request_id)
+            .remove(&approval_id)
             .expect("checked pending request");
-        let outcome = match response.decision {
-            ApprovalDecision::Once | ApprovalDecision::Session => ApprovalOutcome::Allowed,
+        let outcome = match reply.decision {
+            ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession => {
+                ApprovalOutcome::Allowed
+            }
             ApprovalDecision::Deny => ApprovalOutcome::Denied,
-            ApprovalDecision::Cancel => ApprovalOutcome::Cancelled,
+            ApprovalDecision::CancelRun => ApprovalOutcome::Cancelled,
         };
         if outcome == ApprovalOutcome::Cancelled
             && let Some(active) = &self.active
         {
             active.cancellation.cancel();
         }
-        let reason = response
+        let reason = reply
             .reason
             .clone()
-            .unwrap_or_else(|| format!("client decision: {:?}", response.decision));
-        let scope = (response.decision == ApprovalDecision::Session)
+            .unwrap_or_else(|| format!("client decision: {:?}", reply.decision));
+        let scope = (reply.decision == ApprovalDecision::AllowSession)
             .then(|| pending.request.session_scope.clone())
             .flatten();
         let committed = self
             .decide(
+                &pending.entry_id,
                 &pending.request,
-                Some(response.request_id.clone()),
+                Some(approval_id.clone()),
                 outcome,
                 reason.clone(),
                 scope.clone(),
@@ -341,13 +407,13 @@ impl Session {
                     }
                     let call = ToolCall {
                         id: pending.request.call_id.clone(),
-                        name: pending.request.name.clone(),
+                        name: pending.request.tool_name.clone(),
                         arguments: pending.request.arguments.clone(),
                     };
                     self.approvals.permits.insert(
                         (
-                            pending.request.run_id,
-                            pending.request.entry_id,
+                            pending.request.run_id.clone(),
+                            pending.entry_id.clone(),
                             pending.request.call_id.clone(),
                         ),
                         Permit {
@@ -358,9 +424,11 @@ impl Session {
                         },
                     );
                 }
+                let mut resolved_request = pending.request;
+                resolved_request.status = ApprovalStatus::from(outcome);
                 self.approvals
-                    .responses
-                    .insert(response.request_id.clone(), response);
+                    .resolved
+                    .insert(approval_id, (reply.decision, resolved_request.clone()));
                 let _ = pending
                     .reply
                     .send(Ok(if outcome == ApprovalOutcome::Allowed {
@@ -369,18 +437,20 @@ impl Session {
                         blocked(reason)
                     }));
                 self.publish();
+                self.emit_session_updated();
                 if outcome == ApprovalOutcome::Cancelled {
                     self.clear_approvals(ApprovalOutcome::Cancelled).await;
                 }
-                Ok(())
+                Ok(resolved_request)
             }
             Err(error) => {
                 let message = error.to_string();
                 let _ = pending.reply.send(Err(error));
-                Err(RuntimeError::Session(SessionError::Faulted(message)))
+                Err(SessionError::Faulted(message))
             }
         }
     }
+
     pub(super) async fn expire_approvals(&mut self) {
         let expired: Vec<_> = self
             .approvals
@@ -398,11 +468,13 @@ impl Session {
                 .await;
         }
     }
+
     async fn resolve_without_client(&mut self, id: &ApprovalId, outcome: ApprovalOutcome) {
         if let Some(pending) = self.approvals.pending.remove(id) {
             let reason = format!("approval {outcome:?}; tool was not executed");
             let result = self
                 .decide(
+                    &pending.entry_id,
                     &pending.request,
                     Some(id.clone()),
                     outcome,
@@ -413,8 +485,10 @@ impl Session {
                 .map(|_| blocked(reason));
             let _ = pending.reply.send(result);
             self.publish();
+            self.emit_session_updated();
         }
     }
+
     pub(super) async fn clear_approvals(&mut self, outcome: ApprovalOutcome) {
         let ids: Vec<_> = self.approvals.pending.keys().cloned().collect();
         for id in ids {
@@ -422,13 +496,14 @@ impl Session {
         }
         self.approvals.permits.clear();
     }
+
     pub(super) async fn start_authorized_tool(
         &mut self,
-        run_id: RunId,
+        run_id: &RunId,
         call: ToolCall,
     ) -> Result<(), SessionError> {
         let entry_id = self.state.declared_call(run_id, &call)?;
-        let key = (run_id, entry_id, call.id.clone());
+        let key = (run_id.clone(), entry_id, call.id.clone());
         let permit =
             self.approvals.permits.remove(&key).ok_or_else(|| {
                 SessionError::Invalid("tool start has no execution permit".into())
@@ -466,7 +541,7 @@ impl Session {
             ));
         }
         self.commit(Fact::ToolStarted {
-            run_id,
+            run_id: run_id.clone(),
             call,
             authorization_seq: permit.authorization_seq,
         })

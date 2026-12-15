@@ -25,7 +25,7 @@ pub enum ToolExecutionMode {
 pub struct AgentToolResult {
     /// Model-visible text.
     pub content: String,
-    /// Application-only structured data, retained in events and turn outcomes.
+    /// Application-only structured data, retained in events and step outcomes.
     pub details: Option<serde_json::Value>,
     /// Whether execution or application policy failed.
     pub is_error: bool,

@@ -40,7 +40,7 @@ pub trait ApiAdapter: Send + Sync {
     /// Returns a lazy stream. Start is supplied by AssistantStream.
     fn stream(&self, request: ApiRequest) -> EventStream;
 }
-pub(crate) use anthropic::Anthropic;
+pub(crate) use anthropic::{Anthropic, validate_reasoning as validate_anthropic_reasoning};
 pub(crate) use openai_chat::OpenAiChat;
 
 pub(crate) trait Parser: Send + 'static {

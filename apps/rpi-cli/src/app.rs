@@ -1,11 +1,12 @@
 use crate::{
-    args::{Args, Mode},
+    args::{Args, Mode, SubCommand},
     error::invalid,
+    serve,
     sessions::{SessionSource, Sessions},
     settings,
 };
 use rpi_agent::CancellationToken;
-use rpi_harness::{ResourceCatalog, Runtime, mcp::McpConnection};
+use rpi_harness::{ResourceCatalog, Runtime, SessionStore, mcp::McpConnection};
 use std::{
     collections::BTreeMap,
     io::{self, IsTerminal},
@@ -43,6 +44,9 @@ impl Lifecycle {
 }
 
 pub(crate) async fn run(args: Args) -> anyhow::Result<ExitCode> {
+    if let Some(SubCommand::Serve(serve_args)) = args.command {
+        return serve::run(serve_args).await;
+    }
     if args.tui && (!io::stdin().is_terminal() || !io::stdout().is_terminal()) {
         return Err(invalid("--tui requires a terminal on stdin and stdout").into());
     }
@@ -50,6 +54,7 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<ExitCode> {
     let settings::Loaded {
         client,
         model,
+        request_options,
         mut settings,
         mcp_servers,
     } = settings::load(&args.overrides)?;
@@ -71,6 +76,7 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<ExitCode> {
             .session_dir
             .unwrap_or_else(|| settings.cwd.join(".rpi/sessions"));
         tokio::fs::create_dir_all(&directory).await?;
+        let store = SessionStore::new(directory);
         let resources = ResourceCatalog::discover(&settings).await?;
         let mut sessions = Sessions {
             source: Arc::new(SessionSource {
@@ -87,8 +93,9 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<ExitCode> {
                 },
                 client,
                 model,
+                request_options,
                 settings,
-                directory,
+                store,
                 resources,
             }),
             handles: BTreeMap::new(),

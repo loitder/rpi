@@ -1,6 +1,7 @@
-use clap::{Parser, ValueEnum};
-use rpi_ai::ApiKind;
+use clap::{Parser, Subcommand, ValueEnum};
+use rpi_ai::{ApiKind, ReasoningLevel};
 use rpi_harness::tools::BuiltinTool;
+use rpi_server::ListenAddr;
 use std::path::PathBuf;
 
 /// Local coding sessions with persistent history and interactive control.
@@ -11,6 +12,9 @@ use std::path::PathBuf;
     after_help = "Text entered during a run steers it; /follow-up queues input.\nExit status: 0 completed, 1 failed, 2 invalid arguments, 130 cancelled.\nLocal tools run with your user permissions; cwd is not a sandbox."
 )]
 pub(crate) struct Args {
+    /// Optional subcommand (for example `rpi serve` or `rpi serve openapi`)
+    #[command(subcommand)]
+    pub command: Option<SubCommand>,
     /// Run one task and print its final answer
     #[arg(short = 'p', long = "print", value_parser = nonblank)]
     pub prompt: Option<String>,
@@ -28,9 +32,59 @@ pub(crate) struct Args {
     pub tui: bool,
     #[command(flatten)]
     pub overrides: Overrides,
-    /// Show tool progress on stderr
+    /// Show tool progress, thinking, and per-step usage on stderr
     #[arg(short, long)]
     pub verbose: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum SubCommand {
+    /// Start the unified HTTP REST + SSE control-plane server or export its OpenAPI 3.1 contract
+    Serve(ServeArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct ServeArgs {
+    /// Server utility subcommand (for example `rpi serve openapi`)
+    #[command(subcommand)]
+    pub command: Option<ServeCommand>,
+    /// Listen address (`127.0.0.1:4096` or `unix:///path/to/rpi.sock`)
+    #[arg(long, default_value = "127.0.0.1:4096")]
+    pub listen: ListenAddr,
+    /// JSON configuration (default: `<cwd>/agent.local.json`)
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Default workspace directory (default: current directory)
+    #[arg(long)]
+    pub cwd: Option<PathBuf>,
+    /// Bearer token for `/v1/*` and `/openapi.json` (mandatory on non-loopback TCP; falls back to `RPI_SERVER_TOKEN`)
+    #[arg(long)]
+    pub token: Option<String>,
+    /// Allowed workspace root directories (repeatable or comma-separated)
+    #[arg(long = "allowed-roots", value_delimiter = ',')]
+    pub allowed_roots: Vec<PathBuf>,
+    /// Allowed browser `Origin` headers (repeatable or comma-separated)
+    #[arg(long = "allowed-origins", value_delimiter = ',')]
+    pub allowed_origins: Vec<String>,
+    /// Unload idle sessions with zero active SSE subscribers after N seconds
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub idle_unload_seconds: Option<u64>,
+    /// Session logs directory (default: `<cwd>/.rpi/sessions`)
+    #[arg(long)]
+    pub session_dir: Option<PathBuf>,
+    /// Allow clients to request `auto_approve` permission mode
+    #[arg(long)]
+    pub allow_auto_approve: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ServeCommand {
+    /// Export the OpenAPI 3.1 JSON specification without starting a server
+    Openapi {
+        /// Destination file path (prints pretty JSON to stdout when omitted)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, clap::Args)]
@@ -56,10 +110,13 @@ pub(crate) struct Overrides {
     /// Override maximum response tokens
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub max_tokens: Option<u32>,
-    /// Maximum model requests per task (default: 32)
+    /// Model reasoning effort: low, medium, or high
+    #[arg(long, value_enum)]
+    pub reasoning: Option<Reasoning>,
+    /// Maximum model-inference + tool steps per run (default: 32)
     #[arg(long, value_parser = positive::<usize>)]
-    pub max_requests: Option<usize>,
-    /// Retry transient model failures up to N times (default: 0)
+    pub max_steps: Option<usize>,
+    /// Retry transient model failures up to N times per step (default: 0)
     #[arg(long)]
     pub model_retries: Option<usize>,
     /// Maximum seconds per shell command (default: 120)
@@ -88,6 +145,23 @@ impl From<Api> for ApiKind {
         match api {
             Api::OpenaiChat => Self::OpenAiChat,
             Api::AnthropicMessages => Self::AnthropicMessages,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum Reasoning {
+    Low,
+    Medium,
+    High,
+}
+
+impl From<Reasoning> for ReasoningLevel {
+    fn from(level: Reasoning) -> Self {
+        match level {
+            Reasoning::Low => Self::Low,
+            Reasoning::Medium => Self::Medium,
+            Reasoning::High => Self::High,
         }
     }
 }
@@ -174,6 +248,7 @@ pub(crate) enum Approval {
     Never,
     AutoApprove,
 }
+
 impl From<Approval> for rpi_harness::ApprovalMode {
     fn from(value: Approval) -> Self {
         match value {
@@ -194,16 +269,26 @@ mod tests {
         assert!(
             args.overrides.api.is_none()
                 && args.overrides.max_tokens.is_none()
+                && args.overrides.reasoning.is_none()
                 && args.overrides.model_retries.is_none()
         );
         assert!(
             args.overrides.tools.is_none()
-                && args.overrides.max_requests.is_none()
+                && args.overrides.max_steps.is_none()
                 && args.overrides.bash_timeout.is_none()
         );
-        let args = Args::try_parse_from(["rpi", "--tools=", "--model-retries=0"]).unwrap();
+        let args = Args::try_parse_from([
+            "rpi",
+            "--tools=",
+            "--model-retries=0",
+            "--reasoning=medium",
+            "--max-steps=12",
+        ])
+        .unwrap();
         assert!(args.overrides.tools.unwrap().0.is_empty());
         assert_eq!(args.overrides.model_retries, Some(0));
+        assert!(matches!(args.overrides.reasoning, Some(Reasoning::Medium)));
+        assert_eq!(args.overrides.max_steps, Some(12));
         let args = Args::try_parse_from(["rpi", "--tools", " read, bash,ls "]).unwrap();
         assert_eq!(args.overrides.tools.unwrap().0.len(), 3);
     }
@@ -213,8 +298,8 @@ mod tests {
         for flags in [
             vec!["--max-tokens=0"],
             vec!["--max-tokens=4294967296"],
-            vec!["--max-requests=0"],
-            vec!["--max-requests=-1"],
+            vec!["--max-steps=0"],
+            vec!["--max-steps=-1"],
             vec!["--bash-timeout=0"],
             vec!["--model-retries=-1"],
             vec!["--resume=  "],

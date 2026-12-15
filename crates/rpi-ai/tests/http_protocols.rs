@@ -311,3 +311,152 @@ async fn typed_compatibility_controls_payload_without_endpoint_name_inference() 
     assert_eq!(body["max_completion_tokens"], 32);
     assert_eq!(body["messages"][0]["role"], "developer");
 }
+#[tokio::test]
+async fn openai_reasoning_content_streams_thinking_blocks_and_usage() {
+    let sse_body = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"first \"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"second\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"final answer\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":9,\"completion_tokens_details\":{\"reasoning_tokens\":6}}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let mut mock = mock(200, "text/event-stream; charset=utf-8", sse_body, 13).await;
+    let (client, mut model) = setup(&mock.url, ApiKind::OpenAiChat);
+    model.capabilities.reasoning = true;
+    let mut stream = client
+        .stream(
+            &model,
+            input(),
+            RequestOptions {
+                reasoning: Some(ReasoningLevel::Medium),
+                ..Default::default()
+            },
+            RequestControl::default(),
+        )
+        .unwrap();
+    let mut observed = Vec::new();
+    while let Some(event) = stream.next().await {
+        observed.push(event.unwrap());
+    }
+    let message = stream.finish().await.unwrap();
+    assert!(observed.iter().any(|e| matches!(
+        e,
+        StreamEvent::BlockStart {
+            index: 0,
+            kind: BlockKind::Thinking
+        }
+    )));
+    assert!(observed.iter().any(|e| matches!(
+        e,
+        StreamEvent::BlockDelta {
+            index: 0,
+            delta: ContentDelta::Thinking(text)
+        } if text == "first "
+    )));
+    assert!(observed.iter().any(|e| matches!(
+        e,
+        StreamEvent::BlockEnd {
+            index: 0,
+            block: AssistantContent::Thinking(thinking)
+        } if thinking.text == "first second" && thinking.replay.is_none()
+    )));
+    assert_eq!(message.content.len(), 2);
+    assert_eq!(
+        message.content[0],
+        AssistantContent::Thinking(ThinkingContent {
+            text: "first second".into(),
+            replay: None,
+        })
+    );
+    assert_eq!(
+        message.content[1],
+        AssistantContent::Text("final answer".into())
+    );
+    assert_eq!(message.usage.reasoning_tokens, Some(6));
+    assert_eq!(message.usage.total_tokens(), Some(21));
+    let request = (&mut mock.request).await.unwrap();
+    let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["reasoning_effort"], "medium");
+}
+#[tokio::test]
+async fn anthropic_reasoning_maps_thinking_budget_and_rejects_invalid_constraints() {
+    for (level, expected_budget) in [
+        (ReasoningLevel::Low, 1_024),
+        (ReasoningLevel::Medium, 4_096),
+        (ReasoningLevel::High, 16_384),
+    ] {
+        let mut mock = mock(200, "text/event-stream", &sse(&anthropic_events()), 17).await;
+        let (client, mut model) = setup(&mock.url, ApiKind::AnthropicMessages);
+        model.capabilities.reasoning = true;
+        model.max_output_tokens = Some(expected_budget + 2_048);
+        let message = client
+            .complete(
+                &model,
+                input(),
+                RequestOptions {
+                    reasoning: Some(level),
+                    temperature: Some(1.0),
+                    ..Default::default()
+                },
+                RequestControl::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(message.text(), "你好");
+        let request = (&mut mock.request).await.unwrap();
+        let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": expected_budget})
+        );
+        assert_eq!(body["max_tokens"], expected_budget + 2_048);
+    }
+
+    let (client, mut model) = setup("http://127.0.0.1:1/v1", ApiKind::AnthropicMessages);
+    model.max_output_tokens = Some(32_768);
+    // Model without reasoning capability is rejected synchronously as Unsupported.
+    assert!(matches!(
+        client.stream(
+            &model,
+            input(),
+            RequestOptions {
+                reasoning: Some(ReasoningLevel::Low),
+                ..Default::default()
+            },
+            RequestControl::default(),
+        ),
+        Err(RequestError::Unsupported(_))
+    ));
+
+    model.capabilities.reasoning = true;
+    // max_tokens <= budget_tokens is rejected as Invalid.
+    assert!(matches!(
+        client.stream(
+            &model,
+            input(),
+            RequestOptions {
+                max_tokens: Some(1_024),
+                reasoning: Some(ReasoningLevel::Low),
+                ..Default::default()
+            },
+            RequestControl::default(),
+        ),
+        Err(RequestError::Invalid(_))
+    ));
+    // temperature != 1.0 is rejected as Invalid when Anthropic thinking is enabled.
+    assert!(matches!(
+        client.stream(
+            &model,
+            input(),
+            RequestOptions {
+                max_tokens: Some(4_096),
+                reasoning: Some(ReasoningLevel::Low),
+                temperature: Some(0.5),
+                ..Default::default()
+            },
+            RequestControl::default(),
+        ),
+        Err(RequestError::Invalid(_))
+    ));
+}

@@ -20,7 +20,7 @@ Runtime 注册并持有多个 Session 任务，协调创建、恢复和关闭。
 
 当前 Harness 在每次 Run 开始时，从会话的历史投影、模型配置和工具创建临时 Agent；取消令牌、hook、观察者和提交端点通过 AgentLoopRequest 绑定。Run 结束后释放该 Agent，后续 Run 的历史仍由 Session 重建。实现见 [`execution.rs`](../crates/rpi-harness/src/execution.rs)。
 
-独立使用 rpi-agent 时，调用方可以保留同一个 Agent，多次 prompt 自动复用其内存历史。每次 await prompt 是一个 Run；一个 Run 包含若干 Turn，每个 Turn 是一次模型生成尝试及其可选工具批次。
+独立使用 rpi-agent 时，调用方可以保留同一个 Agent，多次 prompt 自动复用其内存历史。每次 await prompt 是一个 Run；一个 Run 包含若干 Step，每个 Step 是一次模型生成尝试（含步内瞬态重试）及其可选工具批次。
 
 ## 2. crate 分工
 
@@ -40,9 +40,9 @@ Runtime 注册并持有多个 Session 任务，协调创建、恢复和关闭。
 Session 接受输入并返回 RunId
   → 从当前分支构造工作投影
   → 创建 Agent，绑定本次执行依赖
-  → PreparingTurn → Generating → [ExecutingTools] → FinishingTurn
+  → PreparingStep → Generating → [ExecutingTools] → FinishingStep
           ↑                                              │
-          └──────── Next(PreparingTurn(...)) ─────────────┤
+          └──────── Next(PreparingStep(...)) ─────────────┤
                                                          └─ Terminal(result)
   → Session 记录最终结算
   → wait 返回结果
@@ -71,8 +71,8 @@ Session 所有者通过 select 交替处理应用命令、Core future 和提交�
 | 操作 | 行为 |
 | --- | --- |
 | submit | 空闲时启动新 Run；忙时拒绝 |
-| steering | 在安全边界优先进入当前 Run 的后续 Turn |
-| follow-up | 没有 steering 和工具自动续轮时进入当前 Run 的后续 Turn |
+| steering | 在安全边界优先进入当前 Run 的后续 Step |
+| follow-up | 没有 steering 和工具自动续步时进入当前 Run 的后续 Step |
 | cancel | 请求停止，等待已启动工作完成必要收尾 |
 | wait | 等待指定 Run 的最终结算 |
 

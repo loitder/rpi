@@ -12,7 +12,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Padding, Paragraph, Wrap},
 };
-use rpi_protocol::{ApprovalDecision, ApprovalId, ApprovalRequest, ApprovalResponse};
+use rpi_protocol::{ApprovalDecision, ApprovalId, ApprovalReply, ApprovalRequest};
 
 #[derive(Default)]
 pub(super) struct Approvals {
@@ -44,11 +44,13 @@ impl Approvals {
                 Action::Submit(reason) => {
                     self.feedback = None;
                     self.submitting = true;
-                    Action::Approve(ApprovalResponse {
-                        request_id: request.request_id.clone(),
-                        decision: ApprovalDecision::Deny,
-                        reason: Some(reason),
-                    })
+                    Action::Approve(
+                        request.id.clone(),
+                        ApprovalReply {
+                            decision: ApprovalDecision::Deny,
+                            reason: Some(reason),
+                        },
+                    )
                 }
                 Action::ToggleDetails => {
                     self.detailed = !self.detailed;
@@ -109,11 +111,13 @@ impl Approvals {
         }
         if key.code == KeyCode::Esc && key.modifiers.is_empty() && key.kind == KeyEventKind::Press {
             self.submitting = true;
-            return Action::Approve(ApprovalResponse {
-                request_id: request.request_id.clone(),
-                decision: ApprovalDecision::Cancel,
-                reason: None,
-            });
+            return Action::Approve(
+                request.id.clone(),
+                ApprovalReply {
+                    decision: ApprovalDecision::CancelRun,
+                    reason: None,
+                },
+            );
         }
         if !self.reviewable {
             return Action::None;
@@ -143,7 +147,7 @@ impl Approvals {
                 };
                 *decision
             }
-            KeyCode::Esc => ApprovalDecision::Cancel,
+            KeyCode::Esc => ApprovalDecision::CancelRun,
             KeyCode::Char('e') => {
                 self.feedback = Some(Editor::default());
                 self.selected = choices.len() - 1;
@@ -153,17 +157,19 @@ impl Approvals {
         };
         self.submitting = true;
         self.error = None;
-        Action::Approve(ApprovalResponse {
-            request_id: request.request_id.clone(),
-            decision,
-            reason: None,
-        })
+        Action::Approve(
+            request.id.clone(),
+            ApprovalReply {
+                decision,
+                reason: None,
+            },
+        )
     }
 
     fn sync(&mut self, request: &ApprovalRequest) {
-        if self.current.as_ref() != Some(&request.request_id) {
+        if self.current.as_ref() != Some(&request.id) {
             *self = Self {
-                current: Some(request.request_id.clone()),
+                current: Some(request.id.clone()),
                 ..Self::default()
             };
         }
@@ -352,11 +358,12 @@ mod tests {
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
     }
+
     fn decision(action: Action) -> ApprovalDecision {
-        let Action::Approve(response) = action else {
+        let Action::Approve(_, reply) = action else {
             panic!("expected an approval response");
         };
-        response.decision
+        reply.decision
     }
 
     fn render(panel: &mut Approvals, request: &ApprovalRequest) {
@@ -378,14 +385,14 @@ mod tests {
         panel.event(&key(KeyCode::Down), &request);
         assert_eq!(
             decision(panel.event(&key(KeyCode::Enter), &request)),
-            ApprovalDecision::Session
+            ApprovalDecision::AllowSession
         );
         assert_eq!(
             panel.event(&key(KeyCode::Enter), &request),
             Action::None,
             "in-flight decisions cannot be duplicated"
         );
-        request.request_id = ApprovalId("next-request".into());
+        request.id = ApprovalId::try_new("apr_02").unwrap();
         let mut repeat = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         repeat.kind = KeyEventKind::Repeat;
         assert_eq!(panel.event(&Event::Key(repeat), &request), Action::None);
@@ -397,7 +404,7 @@ mod tests {
         render(&mut panel, &request);
         assert_eq!(
             decision(panel.event(&key(KeyCode::Enter), &request)),
-            ApprovalDecision::Once
+            ApprovalDecision::AllowOnce
         );
     }
 
@@ -405,6 +412,9 @@ mod tests {
     fn forced_confirmation_has_no_session_choice_and_escape_stops_run() {
         let mut request = approval::fixture();
         request.session_scope = None;
+        request
+            .allowed_decisions
+            .retain(|d| *d != ApprovalDecision::AllowSession);
         let mut panel = Approvals::default();
         render(&mut panel, &request);
         assert_eq!(
@@ -414,7 +424,7 @@ mod tests {
         panel.failed("try again".into());
         assert_eq!(
             decision(panel.event(&key(KeyCode::Esc), &request)),
-            ApprovalDecision::Cancel
+            ApprovalDecision::CancelRun
         );
     }
 
@@ -425,11 +435,11 @@ mod tests {
         render(&mut panel, &request);
         panel.event(&key(KeyCode::Char('e')), &request);
         panel.event(&Event::Paste("Use cargo check instead".into()), &request);
-        let Action::Approve(response) = panel.event(&key(KeyCode::Enter), &request) else {
+        let Action::Approve(_, reply) = panel.event(&key(KeyCode::Enter), &request) else {
             panic!("feedback must submit a denial");
         };
-        assert_eq!(response.decision, ApprovalDecision::Deny);
-        assert_eq!(response.reason.as_deref(), Some("Use cargo check instead"));
+        assert_eq!(reply.decision, ApprovalDecision::Deny);
+        assert_eq!(reply.reason.as_deref(), Some("Use cargo check instead"));
         panel.failed("retry".into());
         panel.event(&key(KeyCode::Char('e')), &request);
         assert_eq!(panel.event(&key(KeyCode::Esc), &request), Action::Changed);
@@ -451,7 +461,7 @@ mod tests {
         );
         assert_eq!(
             decision(panel.event(&key(KeyCode::Esc), &request)),
-            ApprovalDecision::Cancel
+            ApprovalDecision::CancelRun
         );
     }
 
@@ -477,10 +487,7 @@ mod tests {
                 .collect();
             assert!(text.contains("1. Yes, allow once"));
             assert!(text.contains("3. No, let the agent"));
-            assert!(
-                !text.contains("approval-1"),
-                "internal ids belong in details"
-            );
+            assert!(!text.contains("apr_01"), "internal ids belong in details");
         }
         for _ in 0..30 {
             panel.event(&key(KeyCode::PageDown), &request);

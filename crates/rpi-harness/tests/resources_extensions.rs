@@ -11,7 +11,7 @@ use rpi_ai::{
     stream::AdapterEvent,
 };
 use rpi_harness::{Extension, ResourceCatalog, WorkspaceOptions};
-use rpi_protocol::PromptInput;
+use rpi_protocol::{Input, Item, RunStatus};
 use std::sync::{Arc, Mutex};
 
 fn text_script(text: &str, reason: StopReason) -> Vec<ScriptStep> {
@@ -81,37 +81,27 @@ async fn automatic_compaction_commits_summary_preserves_sources_and_original_tre
     )
     .await;
     session
-        .prompt(
-            PromptInput {
-                text: "first task".into(),
-            },
-            CancellationToken::new(),
-        )
+        .prompt(Input::from("first task"), CancellationToken::new())
         .await
         .unwrap();
     let result = session
-        .prompt(
-            PromptInput {
-                text: "verify next".into(),
-            },
-            CancellationToken::new(),
-        )
+        .prompt(Input::from("verify next"), CancellationToken::new())
         .await
         .unwrap();
-    assert_eq!(
-        result.model_requests, 2,
-        "summary and main request share the run budget"
-    );
+    assert_eq!(result.step_count, 1);
     assert_eq!(adapter.calls(), 3);
     assert!(adapter.requests()[1].context.tools.is_empty());
     assert_eq!(
-        session.tree().entries.len(),
+        session.tree().nodes.len(),
         5,
         "originals, summary and new answer remain stored"
     );
     assert_eq!(session.projection().messages.len(), 3);
     assert_eq!(session.history(), session.projection().messages);
-    assert_eq!(session.projection().sources[0].0, 4);
+    assert!(matches!(
+        session.tree().nodes[3].item.as_ref(),
+        Some(Item::Compaction { .. })
+    ));
     let sent = serde_json::to_string(&adapter.requests()[2].context.messages).unwrap();
     assert!(sent.contains("First task completed"));
     assert!(!sent.contains("details details"));
@@ -132,76 +122,57 @@ async fn incomplete_automatic_summary_does_not_change_authoritative_history() {
     )
     .await;
     session
-        .prompt(
-            PromptInput {
-                text: "first".into(),
-            },
-            CancellationToken::new(),
-        )
+        .prompt(Input::from("first"), CancellationToken::new())
         .await
         .unwrap();
     let error = session
-        .prompt(
-            PromptInput {
-                text: "next".into(),
-            },
-            CancellationToken::new(),
-        )
+        .prompt(Input::from("next"), CancellationToken::new())
         .await
         .unwrap_err();
     assert!(error.to_string().contains("complete summary"));
     assert_eq!(adapter.calls(), 2);
     assert_eq!(
-        session.tree().entries.len(),
+        session.tree().nodes.len(),
         3,
         "only the newly accepted user is appended"
     );
     assert!(
         session
             .tree()
-            .entries
+            .nodes
             .iter()
-            .all(|entry| !matches!(entry.message, AgentMessage::Custom { .. }))
+            .all(|node| !matches!(node.item.as_ref(), Some(Item::Compaction { .. })))
     );
 }
 
 #[tokio::test]
-async fn automatic_summary_cannot_exceed_the_total_model_request_budget() {
+async fn automatic_summary_prepares_step_within_single_step_budget() {
     let root = tempfile::tempdir().unwrap();
     let mut settings = unrestricted_workspace(root.path());
     settings.context_budget = Some(1000);
     settings.auto_compact = true;
-    settings.max_model_requests = 1;
+    settings.max_steps = 1;
     let (mut session, adapter) = session_with_scripts(
         settings,
         vec![
             text_script(&"details ".repeat(400), StopReason::Stop),
-            text_script("must not be requested", StopReason::Stop),
+            text_script("Summarized prior work.", StopReason::Stop),
+            text_script("completed step 1", StopReason::Stop),
         ],
     )
     .await;
     session
-        .prompt(
-            PromptInput {
-                text: "first".into(),
-            },
-            CancellationToken::new(),
-        )
+        .prompt(Input::from("first"), CancellationToken::new())
         .await
         .unwrap();
-    let error = session
-        .prompt(
-            PromptInput {
-                text: "next".into(),
-            },
-            CancellationToken::new(),
-        )
+    let result = session
+        .prompt(Input::from("next"), CancellationToken::new())
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("model request limit"));
-    assert_eq!(adapter.calls(), 1);
-    assert_eq!(session.last_run().unwrap().model_requests, 1);
-    assert_eq!(session.tree().entries.len(), 3);
+        .unwrap();
+    assert_eq!(result.status, RunStatus::Completed);
+    assert_eq!(result.step_count, 1);
+    assert_eq!(adapter.calls(), 3);
+    assert_eq!(session.tree().nodes.len(), 5);
 }
 
 #[tokio::test]
@@ -220,12 +191,7 @@ async fn cancelling_automatic_summary_never_commits_its_draft() {
     )
     .await;
     session
-        .prompt(
-            PromptInput {
-                text: "first".into(),
-            },
-            CancellationToken::new(),
-        )
+        .prompt(Input::from("first"), CancellationToken::new())
         .await
         .unwrap();
     let token = CancellationToken::new();
@@ -236,26 +202,18 @@ async fn cancelling_automatic_summary_never_commits_its_draft() {
         token.cancel();
     };
     let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::join!(
-            session.prompt(
-                PromptInput {
-                    text: "next".into()
-                },
-                token.clone()
-            ),
-            cancel
-        )
+        tokio::join!(session.prompt(Input::from("next"), token.clone()), cancel)
     })
     .await
     .unwrap();
-    assert_eq!(result.unwrap().outcome, rpi_protocol::RunOutcome::Cancelled);
-    assert_eq!(session.tree().entries.len(), 3);
+    assert_eq!(result.unwrap().status, RunStatus::Cancelled);
+    assert_eq!(session.tree().nodes.len(), 3);
     assert!(
         session
             .tree()
-            .entries
+            .nodes
             .iter()
-            .all(|entry| !matches!(entry.message, AgentMessage::Custom { .. }))
+            .all(|node| !matches!(node.item.as_ref(), Some(Item::Compaction { .. })))
     );
 }
 
@@ -358,7 +316,7 @@ async fn extension_hooks_observe_prior_updates_in_registration_order() {
     }
     let (mut session, adapter) = session(settings).await;
     session
-        .prompt(PromptInput { text: "go".into() }, CancellationToken::new())
+        .prompt(Input::from("go"), CancellationToken::new())
         .await
         .unwrap();
     assert!(!seen.lock().unwrap()[0].ends_with("first"));
@@ -384,12 +342,7 @@ async fn context_budget_rejects_before_provider_and_preserves_accepted_input() {
     settings.context_budget = Some(1);
     let (mut session, adapter) = session(settings).await;
     let error = session
-        .prompt(
-            PromptInput {
-                text: "large request".into(),
-            },
-            CancellationToken::new(),
-        )
+        .prompt(Input::from("large request"), CancellationToken::new())
         .await
         .unwrap_err();
     assert!(error.to_string().contains("byte budget"));

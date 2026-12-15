@@ -12,7 +12,7 @@ use rpi_harness::{
     Extension, WorkspaceOptions,
     tools::{BuiltinTool, FindTool, GrepTool},
 };
-use rpi_protocol::{DisplayEvent, PromptInput, RunOutcome};
+use rpi_protocol::{Input, Item, RunStatus, ServerEventPayload};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, time::Duration};
 
@@ -99,12 +99,7 @@ async fn run(settings: WorkspaceOptions, calls: &[(&str, &str, Value)]) -> Searc
     let expected = session.projection().tools.clone();
     let mut events = session.subscribe();
     session
-        .prompt(
-            PromptInput {
-                text: "inspect".into(),
-            },
-            CancellationToken::new(),
-        )
+        .prompt(Input::from("inspect"), CancellationToken::new())
         .await
         .unwrap();
     assert_eq!(adapter.requests()[0].context.tools, expected);
@@ -118,13 +113,14 @@ async fn run(settings: WorkspaceOptions, calls: &[(&str, &str, Value)]) -> Searc
         .collect();
     let mut details = BTreeMap::new();
     while let Ok(event) = events.try_recv() {
-        if let DisplayEvent::ToolSettled {
-            call_id,
-            details: Some(value),
-            ..
-        } = event
+        if let ServerEventPayload::ItemCompleted { item, .. } = event
+            && let Item::ToolCall {
+                call_id,
+                metadata: Some(map),
+                ..
+            } = *item
         {
-            details.insert(call_id, value);
+            details.insert(call_id, Value::Object(map));
         }
     }
     session.close().await.unwrap();
@@ -496,10 +492,7 @@ async fn grep_and_find_reap_their_processes_before_a_cancelled_run_settles() {
             scripted_client(vec![response(&[("slow", name, json!({"pattern":"x"}))])]);
         let session = Fixture::new(client, model, settings).await.unwrap();
         let handle = session.control_handle();
-        let run = handle
-            .submit(PromptInput { text: "go".into() })
-            .await
-            .unwrap();
+        let run = handle.submit(Input::from("go")).await.unwrap();
         let pid = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Ok(pid) = tokio::fs::read_to_string(root.path().join("child.pid")).await {
@@ -510,12 +503,12 @@ async fn grep_and_find_reap_their_processes_before_a_cancelled_run_settles() {
         })
         .await
         .unwrap();
-        handle.cancel(run).await.unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(5), handle.wait(run))
+        handle.cancel(&run.id).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), handle.wait(&run.id))
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(result.outcome, RunOutcome::Cancelled);
+        assert_eq!(result.status, RunStatus::Cancelled);
         assert!(
             !std::process::Command::new("/bin/kill")
                 .args(["-0", &pid])

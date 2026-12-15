@@ -258,19 +258,18 @@ fn validate(
     {
         return Err(invalid("output token limit"));
     }
-    if model.api == ApiKind::AnthropicMessages
-        && options.max_tokens.or(model.max_output_tokens).is_none()
-    {
-        return Err(invalid(
-            "Anthropic requires max_tokens or a model output limit",
+    if options.reasoning.is_some() && !model.capabilities.reasoning {
+        return Err(RequestError::Unsupported(
+            "reasoning effort is not supported by this model".into(),
         ));
     }
-    if options.reasoning.is_some()
-        && (!model.capabilities.reasoning || model.api != ApiKind::OpenAiChat)
-    {
-        return Err(RequestError::Unsupported(
-            "reasoning effort cannot be mapped by this model/adapter".into(),
-        ));
+    if model.api == ApiKind::AnthropicMessages {
+        let Some(max_tokens) = options.max_tokens.or(model.max_output_tokens) else {
+            return Err(invalid(
+                "Anthropic requires max_tokens or a model output limit",
+            ));
+        };
+        crate::api::validate_anthropic_reasoning(max_tokens, options)?;
     }
     if !context.tools.is_empty() && !model.capabilities.tool_calling {
         return Err(RequestError::Unsupported("tool declarations".into()));
