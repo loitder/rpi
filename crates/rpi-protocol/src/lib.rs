@@ -28,16 +28,18 @@ mod usage;
 pub use api::{
     ApprovalStatusFilter, ArchivedFilter, CheckoutRequest, CheckoutResponse, ClearInputsResponse,
     CloseSessionRequest, CloseSessionResponse, CompactSessionRequest, CompactSessionResponse,
-    CreateSessionRequest, EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest,
-    ExpandSkillResponse, ForkSessionRequest, HealthResponse, ModelCapabilitiesDto, ModelInfo,
-    ModelOptionsPatch, OpenSessionRequest, OpenSessionResponse, PermissionEffectDto,
-    PermissionModeDto, PermissionRuleDto, PermissionsConfigDto, PersistenceMode, PublicConfig,
-    ReadyResponse, ReasoningEffort, RecoverySummary, ResourceMatcherDto, ServerInfo,
-    SessionScopeFilter, StartRunRequest, ToolSelectorDto, UpdateSessionRequest,
+    CreateSessionRequest, EffectiveRuleDto, EnqueueInputRequest, EnqueueInputResponse,
+    ExpandSkillRequest, ExpandSkillResponse, ForkSessionRequest, HealthResponse,
+    ModelCapabilitiesDto, ModelInfo, ModelOptionsPatch, OpenSessionRequest, OpenSessionResponse,
+    PermissionEffectDto, PermissionModeDto, PermissionRuleDto, PermissionsConfigDto,
+    PersistenceMode, PublicConfig, ReadyResponse, ReasoningEffort, RecentDecisionDto,
+    RecoverySummary, ResourceMatcherDto, RevokeGrantResponse, ServerInfo, SessionGrantDto,
+    SessionPermissionsView, SessionScopeFilter, StartRunRequest, ToolSelectorDto,
+    UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 pub use approval::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalReply, ApprovalRequest, ApprovalScope,
-    ApprovalStatus, ToolOrigin,
+    ApprovalStatus, RiskLevelDto, ToolOrigin,
 };
 pub use content::{ContentPart, Input, InputDelivery};
 pub use error::{

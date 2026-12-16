@@ -1,5 +1,7 @@
 //! Human-readable approval content shared by the terminal clients.
-use rpi_protocol::{ApprovalDecision, ApprovalRequest, ApprovalScope, ToolOrigin};
+use rpi_protocol::{
+    ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalScope, RiskLevelDto, ToolOrigin,
+};
 use std::path::Path;
 
 pub(crate) fn clean(text: &str) -> String {
@@ -14,21 +16,50 @@ pub(crate) fn clean(text: &str) -> String {
 }
 
 pub(crate) fn title(request: &ApprovalRequest) -> String {
-    let action = match (&request.origin, request.tool_name.as_str()) {
-        (ToolOrigin::Builtin, "bash") => "Run shell command".into(),
-        (ToolOrigin::Builtin, "write") => "Write file".into(),
-        (ToolOrigin::Builtin, "edit") => "Edit file".into(),
-        (ToolOrigin::Builtin, "read") => "Read file".into(),
-        (ToolOrigin::Builtin, "ls" | "find" | "grep") => {
-            format!("Search with {}", request.tool_name)
-        }
-        (ToolOrigin::Mcp { server, tool, .. }, _) => format!("Call {server} / {tool}"),
-        (ToolOrigin::Extension { name }, _) => {
-            format!("Call {} · extension {name}", request.tool_name)
-        }
-        _ => format!("Call {}", request.tool_name),
+    let base = match request.kind {
+        ApprovalKind::SandboxEscalation => "Sandbox escalation requested".into(),
+        ApprovalKind::WorkspaceTrust => "Trust workspace policy".into(),
+        _ => match (&request.origin, request.tool_name.as_str()) {
+            (ToolOrigin::Builtin, "bash") => "Run shell command".into(),
+            (ToolOrigin::Builtin, "write") => "Write file".into(),
+            (ToolOrigin::Builtin, "edit") => "Edit file".into(),
+            (ToolOrigin::Builtin, "read") => "Read file".into(),
+            (ToolOrigin::Builtin, "ls" | "find" | "grep") => {
+                format!("Search with {}", request.tool_name)
+            }
+            (ToolOrigin::Mcp { server, tool, .. }, _) => format!("Call {server} / {tool}"),
+            (ToolOrigin::Extension { name }, _) => {
+                format!("Call {} · extension {name}", request.tool_name)
+            }
+            _ => format!("Call {}", request.tool_name),
+        },
     };
-    clean(&action)
+    let mut parts = Vec::new();
+    if let Some(label) = &request.agent_label
+        && !label.trim().is_empty()
+    {
+        parts.push(label.trim().to_owned());
+    }
+    parts.push(base);
+    if let Some(level) = request.risk_level {
+        let level_label = match level {
+            RiskLevelDto::Low => "LOW",
+            RiskLevelDto::Medium => "MEDIUM",
+            RiskLevelDto::High => "HIGH",
+            RiskLevelDto::Critical => "CRITICAL",
+        };
+        if request.risk_badges.is_empty() {
+            parts.push(format!("[{level_label}]"));
+        } else {
+            parts.push(format!(
+                "[{level_label} · {}]",
+                request.risk_badges.join(", ")
+            ));
+        }
+    } else if !request.risk_badges.is_empty() {
+        parts.push(format!("[{}]", request.risk_badges.join(", ")));
+    }
+    clean(&parts.join(" "))
 }
 
 pub(crate) fn location(request: &ApprovalRequest) -> String {
@@ -109,6 +140,12 @@ pub(crate) fn choices(request: &ApprovalRequest) -> Vec<(ApprovalDecision, &'sta
                 "Yes, allow this tool on this exact path for this session"
             }
             ApprovalScope::Command { .. } => "Yes, allow this exact command for this session",
+            ApprovalScope::CommandPrefix { .. } => {
+                "Yes, allow this command prefix for this session"
+            }
+            ApprovalScope::Directory { .. } => {
+                "Yes, allow editing files in this directory for this session"
+            }
             ApprovalScope::Arguments { .. } => {
                 "Yes, allow this tool with these exact arguments for this session"
             }
@@ -116,10 +153,28 @@ pub(crate) fn choices(request: &ApprovalRequest) -> Vec<(ApprovalDecision, &'sta
         };
         choices.push((ApprovalDecision::AllowSession, label));
     }
+    if request
+        .allowed_decisions
+        .contains(&ApprovalDecision::AllowAlways)
+    {
+        choices.push((
+            ApprovalDecision::AllowAlways,
+            "Yes, always allow (save to .rpi/policy.local.toml)",
+        ));
+    }
     choices.push((
         ApprovalDecision::Deny,
         "No, let the agent try another approach",
     ));
+    if request
+        .allowed_decisions
+        .contains(&ApprovalDecision::DenyAlways)
+    {
+        choices.push((
+            ApprovalDecision::DenyAlways,
+            "No, always deny (save to .rpi/policy.local.toml)",
+        ));
+    }
     choices
 }
 

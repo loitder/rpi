@@ -359,3 +359,92 @@ time.sleep(30)
             .is_some()
     );
 }
+
+#[tokio::test]
+async fn tools_list_parses_mcp_annotations_with_conservative_defaults() {
+    const ANNOTATED_SERVER: &str = r#"
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if 'id' not in request:
+        continue
+    if request['method'] == 'initialize':
+        result = {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'ann', 'version': '1'}}
+    elif request['method'] == 'tools/list':
+        result = {'tools': [
+            {
+                'name': 'no_annotations',
+                'description': 'omits annotations entirely',
+                'inputSchema': {'type': 'object'}
+            },
+            {
+                'name': 'read_only_safe',
+                'description': 'explicit safe read-only annotations',
+                'inputSchema': {'type': 'object'},
+                'annotations': {
+                    'readOnlyHint': True,
+                    'destructiveHint': False,
+                    'idempotentHint': True,
+                    'openWorldHint': False
+                }
+            },
+            {
+                'name': 'partial_hints',
+                'description': 'only sets readOnlyHint',
+                'inputSchema': {'type': 'object'},
+                'annotations': {
+                    'readOnlyHint': True
+                }
+            }
+        ]}
+    else:
+        result = {}
+    print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}), flush=True)
+"#;
+
+    let (connection, _dir) = scripted_fixture(ANNOTATED_SERVER).await;
+    let extension = connection
+        .extension(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(extension.mcp_annotations.len(), 3);
+
+    // 1. Omitted `annotations` -> strict conservative defaults.
+    let no_ann = extension
+        .mcp_annotations
+        .iter()
+        .find(|(t, _)| t.declaration().name == "boundary_no_annotations")
+        .map(|(_, ann)| *ann)
+        .expect("missing annotation entry for no_annotations");
+    assert_eq!(no_ann, rpi_policy::McpAnnotations::default());
+    assert!(!no_ann.read_only_hint);
+    assert!(no_ann.destructive_hint);
+    assert!(!no_ann.idempotent_hint);
+    assert!(no_ann.open_world_hint);
+
+    // 2. Explicit annotations preserved accurately.
+    let ro_ann = extension
+        .mcp_annotations
+        .iter()
+        .find(|(t, _)| t.declaration().name == "boundary_read_only_safe")
+        .map(|(_, ann)| *ann)
+        .expect("missing annotation entry for read_only_safe");
+    assert!(ro_ann.read_only_hint);
+    assert!(!ro_ann.destructive_hint);
+    assert!(ro_ann.idempotent_hint);
+    assert!(!ro_ann.open_world_hint);
+
+    // 3. Partial annotations keep conservative defaults for omitted fields.
+    let partial_ann = extension
+        .mcp_annotations
+        .iter()
+        .find(|(t, _)| t.declaration().name == "boundary_partial_hints")
+        .map(|(_, ann)| *ann)
+        .expect("missing annotation entry for partial_hints");
+    assert!(partial_ann.read_only_hint);
+    assert!(partial_ann.destructive_hint);
+    assert!(!partial_ann.idempotent_hint);
+    assert!(partial_ann.open_world_hint);
+
+    connection.close().await.unwrap();
+}

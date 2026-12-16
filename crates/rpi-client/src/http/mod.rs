@@ -24,8 +24,9 @@ use rpi_protocol::{
     CloseSessionResponse, CompactSessionRequest, CompactSessionResponse, CreateSessionRequest,
     EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest, ExpandSkillResponse,
     ForkSessionRequest, HealthResponse, Item, ListPage, ModelInfo, OpenSessionRequest,
-    OpenSessionResponse, PublicConfig, ReadyResponse, Run, RunId, ServerInfo, Session, SessionId,
-    SessionResources, SessionScopeFilter, SessionTreeView, SortOrder, StartRunRequest, StepSummary,
+    OpenSessionResponse, PublicConfig, ReadyResponse, RevokeGrantResponse, Run, RunId, ServerInfo,
+    Session, SessionId, SessionPermissionsView, SessionResources, SessionScopeFilter,
+    SessionTreeView, SortOrder, StartRunRequest, StepSummary, UpdateSessionPermissionsRequest,
     UpdateSessionRequest,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -302,6 +303,53 @@ impl RpiClient for HttpClient {
             let path = format!("/v1/sessions/{session_id}/skills/{encoded_name}/expand");
             let body = Self::serialize_body(&req)?;
             self.request_json(Method::POST, &path, &[], &[], Some(body))
+                .await
+        })
+    }
+
+    fn get_session_permissions<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<SessionPermissionsView, ClientError>> {
+        Box::pin(async move {
+            let path = format!("/v1/sessions/{session_id}/permissions");
+            self.request_json(Method::GET, &path, &[], &[], None).await
+        })
+    }
+
+    fn update_session_permissions<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        req: UpdateSessionPermissionsRequest,
+    ) -> BoxFuture<'a, Result<SessionPermissionsView, ClientError>> {
+        Box::pin(async move {
+            let path = format!("/v1/sessions/{session_id}/permissions");
+            let body = Self::serialize_body(&req)?;
+            self.request_json(Method::PATCH, &path, &[], &[], Some(body))
+                .await
+        })
+    }
+
+    fn revoke_session_grant<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        grant_id: &'a str,
+    ) -> BoxFuture<'a, Result<RevokeGrantResponse, ClientError>> {
+        Box::pin(async move {
+            let encoded_grant = HttpTransport::encode_path_segment(grant_id);
+            let path = format!("/v1/sessions/{session_id}/permissions/grants/{encoded_grant}");
+            self.request_json(Method::DELETE, &path, &[], &[], None)
+                .await
+        })
+    }
+
+    fn clear_session_grants<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<RevokeGrantResponse, ClientError>> {
+        Box::pin(async move {
+            let path = format!("/v1/sessions/{session_id}/permissions/grants");
+            self.request_json(Method::DELETE, &path, &[], &[], None)
                 .await
         })
     }

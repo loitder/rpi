@@ -599,3 +599,227 @@ finally:
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn policy_check_offline_diagnostics_json_and_human_output() {
+    let root = tempfile::tempdir().unwrap();
+    let rules_file = root.path().join("custom.toml");
+    std::fs::create_dir_all(root.path().join(".rpi")).unwrap();
+    std::fs::write(
+        root.path().join(".rpi/policy.toml"),
+        r#"
+version = 1
+
+[[rules]]
+id = "shared-allow-all"
+effect = "allow"
+tool = "*"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &rules_file,
+        r#"
+version = 1
+
+[[rules]]
+id = "allow-git-status"
+effect = "allow"
+priority = 100
+tool = "shell_exec"
+command_prefix = [["git", "status"]]
+
+[[rules]]
+id = "deny-env-read"
+effect = "deny"
+priority = 1000
+tool = "file_read"
+path_glob = ["**/.env"]
+reason = "Secrets forbidden"
+"#,
+    )
+    .unwrap();
+
+    // 1. Compound shell bypass with `--json`: `git status && rm -rf /` must NOT be allowed.
+    let out_bypass = binary()
+        .args([
+            "policy",
+            "check",
+            "-C",
+            root.path().to_str().unwrap(),
+            "--rules",
+            rules_file.to_str().unwrap(),
+            "--mode",
+            "default",
+            "--cmd",
+            "git status && rm -rf /",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_bypass.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_bypass.stderr)
+    );
+    let eval: Value = serde_json::from_slice(&out_bypass.stdout).unwrap();
+    assert_eq!(eval["decision"], "ask");
+    assert_eq!(eval["sub_results"].as_array().unwrap().len(), 2);
+    assert_eq!(eval["sub_results"][0]["decision"], "allow");
+    assert_eq!(eval["sub_results"][1]["decision"], "ask");
+    // Untrusted by default -> `shared-allow-all` from `.rpi/policy.toml` must be in ignored_rules!
+    assert!(
+        eval["trace"]["ignored_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["rule_id"] == "shared-allow-all")
+    );
+
+    // 2. Explicit `--tool read --path .env` hits deny rule in human output.
+    let out_deny = binary()
+        .args([
+            "policy",
+            "check",
+            "-C",
+            root.path().to_str().unwrap(),
+            "--rules",
+            rules_file.to_str().unwrap(),
+            "--tool",
+            "read",
+            "--path",
+            ".env",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_deny.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_deny.stderr)
+    );
+    let human = String::from_utf8_lossy(&out_deny.stdout);
+    assert!(human.contains("Decision:       deny"), "{human}");
+    assert!(human.contains("deny-env-read"), "{human}");
+
+    // 3. `--trust` enables `.rpi/policy.toml` allows.
+    let out_trusted = binary()
+        .args([
+            "policy",
+            "check",
+            "-C",
+            root.path().to_str().unwrap(),
+            "--trust",
+            "--cmd",
+            "echo hello",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_trusted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_trusted.stderr)
+    );
+    let trusted_eval: Value = serde_json::from_slice(&out_trusted.stdout).unwrap();
+    assert_eq!(trusted_eval["decision"], "allow");
+    assert_eq!(trusted_eval["matched_rule"]["rule_id"], "shared-allow-all");
+
+    // 4. Missing `--tool` and `--cmd` exits with code 2.
+    let out_invalid = binary()
+        .args(["policy", "check", "-C", root.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out_invalid.status.code(), Some(2));
+}
+
+#[test]
+fn policy_inspect_cli_detects_shadowed_rules_and_supports_json_output() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join(".rpi")).unwrap();
+
+    // Shared policy defines an `allow` rule for `rm -f tmp.txt`.
+    std::fs::write(
+        root.path().join(".rpi/policy.toml"),
+        r#"
+version = 1
+
+[[rules]]
+id = "shared-allow-rm-tmp"
+effect = "allow"
+priority = 10
+tool = "shell_exec"
+command_prefix = [["rm", "-f", "tmp.txt"]]
+"#,
+    )
+    .unwrap();
+
+    // Runtime CLI rules file defines a higher-precedence `deny` rule for all `rm`.
+    let rules_file = root.path().join("cli-deny.toml");
+    std::fs::write(
+        &rules_file,
+        r#"
+version = 1
+
+[[rules]]
+id = "cli-deny-rm"
+effect = "deny"
+priority = 100
+tool = "shell_exec"
+command_prefix = [["rm"]]
+"#,
+    )
+    .unwrap();
+
+    // 1. Trusted mode JSON output detects the shadowed allow rule cleanly.
+    let out_json = binary()
+        .args([
+            "policy",
+            "inspect",
+            "-C",
+            root.path().to_str().unwrap(),
+            "--trust",
+            "--rules",
+            rules_file.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_json.stderr)
+    );
+    let view: Value = serde_json::from_slice(&out_json.stdout).unwrap();
+    assert_eq!(view["workspace_trust"], "trusted");
+    let warnings = view["shadowed_warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| {
+            w["shadowed"]["rule_id"] == "shared-allow-rm-tmp"
+                && w["shadowed_by"]["rule_id"] == "cli-deny-rm"
+        }),
+        "expected shadowed warning in JSON: {view}"
+    );
+
+    // 2. Human-readable output prints conflict warning clearly.
+    let out_human = binary()
+        .args([
+            "policy",
+            "inspect",
+            "-C",
+            root.path().to_str().unwrap(),
+            "--trust",
+            "--rules",
+            rules_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_human.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_human.stderr)
+    );
+    let human = String::from_utf8_lossy(&out_human.stdout);
+    assert!(human.contains("Shadowed Rule Warnings"), "{human}");
+    assert!(human.contains("shared-allow-rm-tmp"), "{human}");
+    assert!(human.contains("cli-deny-rm"), "{human}");
+}

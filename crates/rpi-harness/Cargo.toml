@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 rpi-ai = { path = "../rpi-ai" }
 rpi-agent = { path = "../rpi-agent" }
+rpi-policy = { path = "../rpi-policy" }
 rpi-protocol = { path = "../rpi-protocol" }
 serde.workspace = true
 serde_json.workspace = true

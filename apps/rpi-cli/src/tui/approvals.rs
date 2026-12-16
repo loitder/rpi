@@ -140,7 +140,7 @@ impl Approvals {
         }
         let decision = match key.code {
             KeyCode::Enter => choices[self.selected].0,
-            KeyCode::Char(number @ '1'..='3') => {
+            KeyCode::Char(number @ '1'..='5') => {
                 let index = number as usize - '1' as usize;
                 let Some((decision, _)) = choices.get(index) else {
                     return Action::None;
@@ -150,7 +150,10 @@ impl Approvals {
             KeyCode::Esc => ApprovalDecision::CancelRun,
             KeyCode::Char('e') => {
                 self.feedback = Some(Editor::default());
-                self.selected = choices.len() - 1;
+                self.selected = choices
+                    .iter()
+                    .position(|(d, _)| *d == ApprovalDecision::Deny)
+                    .unwrap_or(choices.len() - 1);
                 return Action::Changed;
             }
             _ => return Action::None,
@@ -329,12 +332,13 @@ impl Approvals {
         } else {
             String::new()
         };
+        let choice_count = approval::choices(request).len();
         frame.render_widget(
             Paragraph::new(vec![
                 Line::from(vec![Span::raw(if self.feedback.is_some() {
-                    "Enter send feedback & deny · Esc back · Ctrl+C stop"
+                    "Enter send feedback & deny · Esc back · Ctrl+C stop".into()
                 } else {
-                    "↑/↓ select · Enter confirm · 1–3 choose · Esc stop"
+                    format!("↑/↓ select · Enter confirm · 1–{choice_count} choose · Esc stop")
                 })]),
                 Line::styled(
                     format!(
@@ -504,5 +508,39 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(text.contains("LAST LINE"));
+    }
+
+    #[test]
+    fn allow_always_deny_always_and_risk_badges_render_and_select_with_keys_1_to_5() {
+        let mut request = approval::fixture();
+        request.allowed_decisions = vec![
+            ApprovalDecision::AllowOnce,
+            ApprovalDecision::AllowSession,
+            ApprovalDecision::AllowAlways,
+            ApprovalDecision::Deny,
+            ApprovalDecision::DenyAlways,
+            ApprovalDecision::CancelRun,
+        ];
+        request.risk_level = Some(rpi_protocol::RiskLevelDto::High);
+        request.risk_badges = vec!["sensitive_path".into()];
+        request.agent_label = Some("[Subagent: reviewer]".into());
+
+        let title = approval::title(&request);
+        assert!(title.contains("[Subagent: reviewer]"));
+        assert!(title.contains("[HIGH · sensitive_path]"));
+
+        let mut panel = Approvals::default();
+        render(&mut panel, &request);
+        assert_eq!(
+            decision(panel.event(&key(KeyCode::Char('3')), &request)),
+            ApprovalDecision::AllowAlways
+        );
+
+        request.id = ApprovalId::try_new("apr_05").unwrap();
+        render(&mut panel, &request);
+        assert_eq!(
+            decision(panel.event(&key(KeyCode::Char('5')), &request)),
+            ApprovalDecision::DenyAlways
+        );
     }
 }

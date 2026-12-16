@@ -12,11 +12,11 @@ use rpi_protocol::{
     OpenSessionRequest, OpenSessionResponse, ParseIdError, ParseSequenceError, ParseTimestampError,
     PermissionEffectDto, PermissionModeDto, PermissionRuleDto, PermissionsConfigDto,
     PersistenceMode, PublicConfig, ReadyResponse, ReasoningEffort, RecoverySummary, RequiredAction,
-    ResourceEntry, ResourceMatcherDto, ResyncReason, Run, RunId, RunStatus, Sequence, ServerEvent,
-    ServerEventPayload, ServerInfo, Session, SessionCloseReason, SessionId, SessionModelRef,
-    SessionResources, SessionScopeFilter, SessionStatus, SessionTreeNode, SessionTreeView,
-    SortOrder, StartRunRequest, StepFinishReason, StepStatus, StepSummary, Timestamp,
-    ToolDeclaration, ToolOrigin, ToolSelectorDto, UpdateSessionRequest, Usage,
+    ResourceEntry, ResourceMatcherDto, ResyncReason, RiskLevelDto, Run, RunId, RunStatus, Sequence,
+    ServerEvent, ServerEventPayload, ServerInfo, Session, SessionCloseReason, SessionId,
+    SessionModelRef, SessionResources, SessionScopeFilter, SessionStatus, SessionTreeNode,
+    SessionTreeView, SortOrder, StartRunRequest, StepFinishReason, StepStatus, StepSummary,
+    Timestamp, ToolDeclaration, ToolOrigin, ToolSelectorDto, UpdateSessionRequest, Usage,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -82,6 +82,9 @@ fn sample_approval() -> ApprovalRequest {
         status: ApprovalStatus::Pending,
         created_at: ts(),
         expires_at: Some(Timestamp::parse("2026-12-15T10:05:00.000Z").expect("valid expiry")),
+        risk_level: None,
+        risk_badges: Vec::new(),
+        agent_label: None,
     }
 }
 
@@ -1492,6 +1495,7 @@ fn openapi_feature_generates_valid_openapi_3_1_document_for_all_types() {
         ApprovalScope,
         ApprovalRequest,
         ApprovalReply,
+        RiskLevelDto,
         ResyncReason,
         SessionCloseReason,
         ServerEvent,

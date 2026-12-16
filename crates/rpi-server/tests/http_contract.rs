@@ -713,6 +713,7 @@ async fn scenario_3_races_busy_stale_run_approval_conflict_and_mandatory_ask() {
             }],
         },
         allow_auto_approve: true,
+        ..PolicyCeiling::default()
     };
 
     let server = RunningServer::start(cfg, scripted_registry(vec![step1, step2])).await;
@@ -1399,6 +1400,7 @@ async fn scenario_6_security_auth_origin_policy_ceiling_unix_socket_and_openapi(
     cfg.policy_ceiling = PolicyCeiling {
         permissions: rpi_harness::PermissionOptions::default(),
         allow_auto_approve: false,
+        ..PolicyCeiling::default()
     };
 
     let server = RunningServer::start(cfg, scripted_registry(vec![])).await;

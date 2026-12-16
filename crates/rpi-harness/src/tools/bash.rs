@@ -1,8 +1,10 @@
 use super::{CapturedOutput, OutputCapture};
 use crate::error::tool_failure;
 use rpi_agent::{
-    AgentToolResult, BoxFuture, Tool, ToolContext, ToolError, ToolExecutionMode, ToolUpdateSink,
+    AgentToolResult, BoxFuture, CancellationToken, Tool, ToolContext, ToolError, ToolExecutionMode,
+    ToolUpdateSink,
 };
+use rpi_policy::{SandboxMode, SandboxProfile, SandboxRuntime, ShellExecSpec};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
@@ -10,6 +12,7 @@ use std::{
     num::NonZeroU64,
     path::PathBuf,
     process::{ExitStatus, Stdio},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -36,6 +39,7 @@ pub struct BashTool {
     cwd: PathBuf,
     max_output_bytes: usize,
     timeout: Duration,
+    sandbox: Option<(SandboxProfile, Arc<dyn SandboxRuntime>)>,
 }
 impl BashTool {
     /// Sets cwd, combined stdout/stderr preview bytes and maximum command time.
@@ -45,6 +49,23 @@ impl BashTool {
             cwd,
             max_output_bytes,
             timeout,
+            sandbox: None,
+        }
+    }
+
+    /// Creates a [`BashTool`] executing commands through an OS [`SandboxRuntime`] under `profile`.
+    pub fn with_sandbox(
+        cwd: PathBuf,
+        max_output_bytes: usize,
+        timeout: Duration,
+        profile: SandboxProfile,
+        runtime: Arc<dyn SandboxRuntime>,
+    ) -> Self {
+        Self {
+            cwd,
+            max_output_bytes,
+            timeout,
+            sandbox: Some((profile, runtime)),
         }
     }
 }
@@ -74,6 +95,22 @@ impl Tool for BashTool {
                 .map(|v| Duration::from_secs(v.get()))
                 .unwrap_or(self.timeout)
                 .min(self.timeout);
+
+            if let Some((profile, runtime)) = &self.sandbox
+                && profile.mode != SandboxMode::Unrestricted
+            {
+                return self
+                    .execute_sandboxed(
+                        command,
+                        timeout,
+                        profile,
+                        runtime,
+                        &cx.cancellation,
+                        Some(&cx.on_update),
+                    )
+                    .await;
+            }
+
             let mut process = Command::new("bash");
             process
                 .args(["--noprofile", "--norc", "-c", command])
@@ -175,6 +212,110 @@ impl Tool for BashTool {
     }
 }
 
+impl BashTool {
+    async fn execute_sandboxed(
+        &self,
+        command: &str,
+        timeout: Duration,
+        profile: &SandboxProfile,
+        runtime: &Arc<dyn SandboxRuntime>,
+        cancellation: &CancellationToken,
+        on_update: Option<&ToolUpdateSink>,
+    ) -> Result<AgentToolResult, ToolError> {
+        let spec = ShellExecSpec::new(command, &self.cwd)
+            .with_timeout(timeout)
+            .with_max_output_bytes(self.max_output_bytes);
+
+        let exec_outcome = tokio::select! {
+            res = runtime.execute(&spec, profile) => Some(res),
+            _ = cancellation.cancelled() => None,
+        };
+
+        let Some(exec_res) = exec_outcome else {
+            return Ok(AgentToolResult {
+                content: "bash cancelled; exit code: None\nstdout:\n\nstderr:\n".to_owned(),
+                details: Some(json!({
+                    "exit_code": null,
+                    "cancelled": true,
+                    "timed_out": false,
+                    "stdout_bytes": 0,
+                    "stderr_bytes": 0,
+                    "stdout_artifact": null,
+                    "stderr_artifact": null,
+                    "sandbox_violation": null,
+                })),
+                is_error: true,
+                terminate: false,
+            });
+        };
+
+        let output = exec_res.map_err(|err| ToolError::new(format!("sandboxed bash: {err}")))?;
+        let per_stream_limit = self.max_output_bytes / 2;
+
+        let mut stdout_cap = OutputCapture::new(per_stream_limit);
+        if !output.stdout.is_empty() {
+            stdout_cap.push(&output.stdout).await?;
+            if let Some(sink) = on_update {
+                let _ = sink
+                    .send(json!({
+                        "stream": "stdout",
+                        "text": String::from_utf8_lossy(&output.stdout),
+                    }))
+                    .await;
+            }
+        }
+        let stdout = stdout_cap.finish().await?;
+
+        let mut stderr_cap = OutputCapture::new(per_stream_limit);
+        if !output.stderr.is_empty() {
+            stderr_cap.push(&output.stderr).await?;
+            if let Some(sink) = on_update {
+                let _ = sink
+                    .send(json!({
+                        "stream": "stderr",
+                        "text": String::from_utf8_lossy(&output.stderr),
+                    }))
+                    .await;
+            }
+        }
+        let stderr = stderr_cap.finish().await?;
+
+        let state = if output.cancelled {
+            "cancelled"
+        } else if output.timed_out {
+            "timed out"
+        } else {
+            "exited"
+        };
+        let exit_code_opt = if output.cancelled || output.timed_out {
+            None
+        } else {
+            Some(output.exit_code)
+        };
+
+        Ok(AgentToolResult {
+            content: format!(
+                "bash {state}; exit code: {:?}\nstdout:\n{}\nstderr:\n{}",
+                exit_code_opt,
+                stdout.display(),
+                stderr.display()
+            ),
+            details: Some(json!({
+                "exit_code": exit_code_opt,
+                "cancelled": output.cancelled,
+                "timed_out": output.timed_out,
+                "stdout_bytes": stdout.bytes(),
+                "stderr_bytes": stderr.bytes(),
+                "stdout_artifact": stdout.artifact(),
+                "stderr_artifact": stderr.artifact(),
+                "sandbox_violation": output.violation,
+            })),
+            is_error: output.cancelled || output.timed_out || output.exit_code != 0,
+            terminate: false,
+        })
+    }
+}
+
 async fn capture(
     mut reader: impl AsyncRead + Unpin,
     limit: usize,
@@ -218,5 +359,81 @@ async fn kill_pid(pid: u32) -> Result<(), ToolError> {
         Err(ToolError::new(
             "bash cancellation requires Unix process groups",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rpi_agent::CancellationToken;
+    use rpi_policy::{
+        SandboxAvailability, SandboxCapability, SandboxError, SandboxExecOutput, SandboxFuture,
+        SandboxProfileBuilder, SandboxViolation,
+    };
+
+    #[derive(Debug)]
+    struct ViolationStubRuntime;
+
+    impl SandboxRuntime for ViolationStubRuntime {
+        fn probe_capabilities(&self) -> SandboxAvailability {
+            SandboxAvailability::Full {
+                backend: "stub".to_owned(),
+                notes: vec![],
+            }
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _cmd: &'a ShellExecSpec,
+            _profile: &'a SandboxProfile,
+        ) -> SandboxFuture<'a, Result<SandboxExecOutput, SandboxError>> {
+            Box::pin(async move {
+                Ok(SandboxExecOutput {
+                    exit_code: 7,
+                    stdout: Vec::new(),
+                    stderr: b"curl: (7) Network is unreachable\n".to_vec(),
+                    timed_out: false,
+                    cancelled: false,
+                    violation: Some(SandboxViolation {
+                        capability: SandboxCapability::NetworkAccess,
+                        reason: "outbound network blocked".to_owned(),
+                        raw_evidence: "Network is unreachable".to_owned(),
+                    }),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn bash_tool_with_sandbox_surfaces_sandbox_violation_in_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = SandboxProfileBuilder::new(SandboxMode::default(), dir.path()).build();
+        let runtime: Arc<dyn SandboxRuntime> = Arc::new(ViolationStubRuntime);
+        let tool = BashTool::with_sandbox(
+            dir.path().to_path_buf(),
+            16 * 1024,
+            Duration::from_secs(10),
+            profile.clone(),
+            Arc::clone(&runtime),
+        );
+        let cancel = CancellationToken::new();
+        let result = tool
+            .execute_sandboxed(
+                "curl https://example.com",
+                Duration::from_secs(10),
+                &profile,
+                &runtime,
+                &cancel,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error);
+        let details = result.details.expect("must return details");
+        assert_eq!(details["exit_code"], 7);
+        assert_eq!(
+            details["sandbox_violation"]["capability"]["kind"],
+            "network_access"
+        );
     }
 }

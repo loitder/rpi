@@ -14,6 +14,8 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct Extension {
     pub(crate) origins: Vec<(RegisteredTool, rpi_protocol::ToolOrigin)>,
+    /// Advisory MCP annotations parsed from `tools/list` for registered MCP tools.
+    pub mcp_annotations: Vec<(RegisteredTool, rpi_policy::McpAnnotations)>,
     /// Human-readable source name used by applications to identify this extension.
     pub name: String,
     /// Additional tools registered when the session opens.
@@ -27,6 +29,7 @@ impl Extension {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             origins: Vec::new(),
+            mcp_annotations: Vec::new(),
             name: name.into(),
             tools: Vec::new(),
             hooks: None,

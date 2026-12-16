@@ -1,14 +1,19 @@
 use crate::WorkspaceOptions;
 use rpi_agent::RegisteredTool;
+use rpi_policy::McpAnnotations;
 use rpi_protocol::ToolOrigin;
 
 #[derive(Debug, Default)]
-pub(crate) struct Registry(Vec<(RegisteredTool, ToolOrigin)>);
+pub(crate) struct Registry {
+    origins: Vec<(RegisteredTool, ToolOrigin)>,
+    mcp_annotations: Vec<(RegisteredTool, McpAnnotations)>,
+}
+
 impl Registry {
     pub fn new(settings: &WorkspaceOptions, tools: &[RegisteredTool]) -> Self {
         let mut result = Self::default();
         for (tool, _) in tools.iter().zip(&settings.builtin_tools) {
-            result.0.push((tool.clone(), ToolOrigin::Builtin));
+            result.origins.push((tool.clone(), ToolOrigin::Builtin));
         }
         for extension in &settings.extensions {
             for tool in &extension.tools {
@@ -20,17 +25,33 @@ impl Registry {
                     .unwrap_or_else(|| ToolOrigin::Extension {
                         name: extension.name.clone(),
                     });
-                result.0.push((tool.clone(), origin));
+                result.origins.push((tool.clone(), origin));
+
+                if let Some((_, annotations)) = extension
+                    .mcp_annotations
+                    .iter()
+                    .find(|(handle, _)| handle.same_registration(tool))
+                {
+                    result.mcp_annotations.push((tool.clone(), *annotations));
+                }
             }
         }
         result
     }
+
     pub fn origin(&self, tool: &RegisteredTool) -> ToolOrigin {
-        self.0
+        self.origins
             .iter()
             .find(|(registered, _)| registered.same_registration(tool))
             .map(|(_, origin)| origin.clone())
             .unwrap_or(ToolOrigin::Dynamic)
+    }
+
+    pub fn mcp_annotations(&self, tool: &RegisteredTool) -> Option<McpAnnotations> {
+        self.mcp_annotations
+            .iter()
+            .find(|(registered, _)| registered.same_registration(tool))
+            .map(|(_, annotations)| *annotations)
     }
 }
 

@@ -1,6 +1,6 @@
 use rpi_ai::{Client, Model, ReasoningLevel, RequestOptions};
 use rpi_protocol::{ModelOptionsPatch, ReasoningEffort, SessionId};
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, fmt, path::PathBuf, sync::Arc, time::Duration};
 
 /// Initial session configuration, validated together when the runtime creates or opens it.
 ///
@@ -115,7 +115,7 @@ pub enum SessionPersistence {
 }
 
 /// Local workspace and per-run execution limits; no global process cwd is changed.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WorkspaceOptions {
     /// Immutable tool permission policy; defaults to workspace reads only.
     pub permissions: crate::PermissionOptions,
@@ -146,6 +146,42 @@ pub struct WorkspaceOptions {
     /// Generate and durably append summaries when the byte budget is exceeded.
     /// Requires `context_budget`; disabled by default.
     pub auto_compact: bool,
+    /// Optional pre-loaded multi-tier policy snapshot (`rpi-policy`).
+    pub policy_snapshot: Option<rpi_policy::PolicySnapshot>,
+    /// Workspace trust state gating `.rpi/policy.toml` allow rules and hooks.
+    pub workspace_trust: rpi_policy::WorkspaceTrust,
+    /// Optional monotonically-restricted subagent scope attached when spawning a child session.
+    pub subagent_scope: Option<rpi_policy::SubagentPolicyScope>,
+    /// OS-level sandbox mode applied to built-in shell execution (defaults to `Unrestricted`).
+    pub sandbox_mode: rpi_policy::SandboxMode,
+    /// Optional custom OS [`rpi_policy::SandboxRuntime`] backend (defaults to platform backend when `sandbox_mode != Unrestricted`).
+    pub sandbox_runtime: Option<Arc<dyn rpi_policy::SandboxRuntime>>,
+    /// Optional AI safety classifier (Guardian) backing `ApprovalMode::Auto`.
+    pub guardian: Option<Arc<dyn rpi_policy::SafetyClassifier>>,
+}
+
+impl fmt::Debug for WorkspaceOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceOptions")
+            .field("permissions", &self.permissions)
+            .field("cwd", &self.cwd)
+            .field("max_steps", &self.max_steps)
+            .field("model_retries", &self.model_retries)
+            .field("bash_timeout", &self.bash_timeout)
+            .field("max_output_bytes", &self.max_output_bytes)
+            .field("builtin_tools", &self.builtin_tools)
+            .field("extensions", &self.extensions)
+            .field("skill_directories", &self.skill_directories)
+            .field("context_budget", &self.context_budget)
+            .field("auto_compact", &self.auto_compact)
+            .field("policy_snapshot", &self.policy_snapshot)
+            .field("workspace_trust", &self.workspace_trust)
+            .field("subagent_scope", &self.subagent_scope)
+            .field("sandbox_mode", &self.sandbox_mode)
+            .field("has_sandbox_runtime", &self.sandbox_runtime.is_some())
+            .field("has_guardian", &self.guardian.is_some())
+            .finish()
+    }
 }
 
 impl WorkspaceOptions {
@@ -163,6 +199,12 @@ impl WorkspaceOptions {
             skill_directories: Vec::new(),
             context_budget: None,
             auto_compact: false,
+            policy_snapshot: None,
+            workspace_trust: rpi_policy::WorkspaceTrust::Untrusted,
+            subagent_scope: None,
+            sandbox_mode: rpi_policy::SandboxMode::Unrestricted,
+            sandbox_runtime: None,
+            guardian: None,
         }
     }
 }

@@ -523,6 +523,7 @@ impl ConfigFile {
         server_config.policy_ceiling = PolicyCeiling {
             permissions: PermissionOptions::from_dto(&self.defaults.permissions),
             allow_auto_approve,
+            ..PolicyCeiling::default()
         };
         if let Some(tools) = self.defaults.builtin_tools {
             server_config.default_builtin_tools = tools;

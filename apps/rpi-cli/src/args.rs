@@ -11,7 +11,7 @@ use std::path::PathBuf;
     after_help = "Exit status: 0 completed, 1 failed, 2 invalid arguments, 130 cancelled.\nLocal tools run with your user permissions; cwd is not a sandbox."
 )]
 pub(crate) struct Args {
-    /// Optional subcommand (`run`, `attach`, `serve`, `session`)
+    /// Optional subcommand (`run`, `attach`, `serve`, `session`, `policy`)
     #[command(subcommand)]
     pub command: Option<SubCommand>,
     /// Connection and local host options (used by default TUI mode)
@@ -33,6 +33,8 @@ pub(crate) enum SubCommand {
     Serve(ServeArgs),
     /// Manage persisted and loaded sessions via the control plane
     Session(SessionSubcommand),
+    /// Inspect and dry-run permission policies offline
+    Policy(PolicySubcommand),
 }
 
 /// Connection and local embedded-host options shared by `rpi`, `rpi run`, and `rpi session`.
@@ -79,7 +81,7 @@ pub(crate) struct SessionArgs {
     /// Maximum model-inference + tool steps per run
     #[arg(long, value_parser = positive::<usize>)]
     pub max_steps: Option<usize>,
-    /// Tool approval policy: ask, never, or auto-approve
+    /// Tool approval policy: plan, default, ask, accept-edits, auto, dont-ask, never, bypass-permissions, or auto-approve
     #[arg(long, value_enum)]
     pub approval: Option<Approval>,
 }
@@ -226,6 +228,131 @@ pub(crate) enum SessionAction {
     },
 }
 
+/// Arguments for `rpi policy`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct PolicySubcommand {
+    #[command(subcommand)]
+    pub action: PolicyAction,
+}
+
+/// Offline policy diagnostic subcommands under `rpi policy`.
+#[derive(Debug, Subcommand)]
+pub(crate) enum PolicyAction {
+    /// Dry-run a tool call against the policy engine and print the decision trace
+    Check(PolicyCheckArgs),
+    /// Inspect merged 5-tier policy configuration, effective rules, and shadowed-rule conflicts
+    Inspect(PolicyInspectArgs),
+}
+
+/// Arguments for `rpi policy inspect`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct PolicyInspectArgs {
+    /// Permission mode override (`plan`, `default`, `accept-edits`, `auto`, `dont-ask`, `bypass-permissions`)
+    #[arg(long, value_enum)]
+    pub mode: Option<PolicyModeArg>,
+    /// Sandbox mode override (`read-only`, `workspace-write`, `unrestricted`)
+    #[arg(long, value_enum)]
+    pub sandbox: Option<SandboxModeArg>,
+    /// Treat workspace as explicitly trusted (enables `.rpi/policy.toml` allows)
+    #[arg(long, conflicts_with = "untrusted")]
+    pub trust: bool,
+    /// Treat workspace as untrusted (default; strips `.rpi/policy.toml` allows)
+    #[arg(long, conflicts_with = "trust")]
+    pub untrusted: bool,
+    /// Workspace root and working directory (defaults to current directory)
+    #[arg(short = 'C', long)]
+    pub cwd: Option<PathBuf>,
+    /// Optional extra TOML policy rules file loaded at runtime CLI tier
+    #[arg(long, value_name = "FILE")]
+    pub rules: Option<PathBuf>,
+    /// Emit full structured `PermissionsDiagnosticView` JSON on stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `rpi policy check`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct PolicyCheckArgs {
+    /// Permission mode override (`plan`, `default`, `accept-edits`, `auto`, `dont-ask`, `bypass-permissions`)
+    #[arg(long, value_enum)]
+    pub mode: Option<PolicyModeArg>,
+    /// Sandbox mode override (`read-only`, `workspace-write`, `unrestricted`)
+    #[arg(long, value_enum)]
+    pub sandbox: Option<SandboxModeArg>,
+    /// Simulate an actively enforced network-isolated OS sandbox (for testing `auto_allow_bash_if_sandboxed`)
+    #[arg(long)]
+    pub sandbox_active: bool,
+    /// Treat workspace as explicitly trusted (enables `.rpi/policy.toml` allows)
+    #[arg(long, conflicts_with = "untrusted")]
+    pub trust: bool,
+    /// Treat workspace as untrusted (default; strips `.rpi/policy.toml` allows)
+    #[arg(long, conflicts_with = "trust")]
+    pub untrusted: bool,
+    /// Tool name to evaluate (e.g. `read`, `write`, `bash`, `network_fetch`, `mcp`)
+    #[arg(long, value_parser = nonblank)]
+    pub tool: Option<String>,
+    /// Raw JSON object string for tool arguments
+    #[arg(long, value_name = "JSON")]
+    pub args: Option<String>,
+    /// Shorthand for `--tool bash --args '{"command":...}'`
+    #[arg(long, value_name = "COMMAND")]
+    pub cmd: Option<String>,
+    /// Shorthand file path argument (paired with `--tool read` / `write` / `edit`)
+    #[arg(long, value_name = "PATH")]
+    pub path: Option<String>,
+    /// Workspace root and working directory (defaults to current directory)
+    #[arg(short = 'C', long)]
+    pub cwd: Option<PathBuf>,
+    /// Optional extra TOML policy rules file loaded at runtime CLI tier
+    #[arg(long, value_name = "FILE")]
+    pub rules: Option<PathBuf>,
+    /// Emit full structured `EvaluationResult` JSON on stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// CLI selector for [`rpi_policy::PermissionMode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum PolicyModeArg {
+    Plan,
+    Default,
+    AcceptEdits,
+    Auto,
+    DontAsk,
+    BypassPermissions,
+}
+
+impl From<PolicyModeArg> for rpi_policy::PermissionMode {
+    fn from(value: PolicyModeArg) -> Self {
+        match value {
+            PolicyModeArg::Plan => Self::Plan,
+            PolicyModeArg::Default => Self::Default,
+            PolicyModeArg::AcceptEdits => Self::AcceptEdits,
+            PolicyModeArg::Auto => Self::Auto,
+            PolicyModeArg::DontAsk => Self::DontAsk,
+            PolicyModeArg::BypassPermissions => Self::BypassPermissions,
+        }
+    }
+}
+
+/// CLI selector for [`rpi_policy::SandboxMode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum SandboxModeArg {
+    ReadOnly,
+    WorkspaceWrite,
+    Unrestricted,
+}
+
+impl From<SandboxModeArg> for rpi_policy::SandboxMode {
+    fn from(value: SandboxModeArg) -> Self {
+        match value {
+            SandboxModeArg::ReadOnly => Self::ReadOnly,
+            SandboxModeArg::WorkspaceWrite => Self::default(),
+            SandboxModeArg::Unrestricted => Self::Unrestricted,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Reasoning {
     Low,
@@ -245,16 +372,28 @@ impl From<Reasoning> for ReasoningEffort {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Approval {
+    Plan,
+    Default,
     Ask,
+    AcceptEdits,
+    Auto,
+    DontAsk,
     Never,
+    BypassPermissions,
     AutoApprove,
 }
 
 impl From<Approval> for PermissionModeDto {
     fn from(value: Approval) -> Self {
         match value {
+            Approval::Plan => Self::Plan,
+            Approval::Default => Self::Default,
             Approval::Ask => Self::Ask,
+            Approval::AcceptEdits => Self::AcceptEdits,
+            Approval::Auto => Self::Auto,
+            Approval::DontAsk => Self::DontAsk,
             Approval::Never => Self::Never,
+            Approval::BypassPermissions => Self::BypassPermissions,
             Approval::AutoApprove => Self::AutoApprove,
         }
     }

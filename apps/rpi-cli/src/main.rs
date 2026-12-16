@@ -6,6 +6,7 @@ mod command;
 mod connect;
 mod error;
 mod output;
+mod policy_cmd;
 mod run;
 mod serve;
 mod session_cmd;

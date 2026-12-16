@@ -1,9 +1,10 @@
-use crate::{ContextProjection, ItemQuery, PromptSnapshot, SessionError};
+use crate::{ApprovalMode, ContextProjection, ItemQuery, PromptSnapshot, SessionError};
 use rpi_ai::{Client, Model, RequestOptions};
 use rpi_protocol::{
     ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ExpandSkillResponse, Input,
     InputDelivery, Item, ItemId, ListPage, Run, RunId, Sequence, Session, SessionCloseReason,
-    SessionResources, SessionTreeView, SortOrder, StepSummary, UpdateSessionRequest,
+    SessionPermissionsView, SessionResources, SessionTreeView, SortOrder, StepSummary,
+    UpdateSessionRequest,
 };
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -96,6 +97,20 @@ pub(crate) enum Command {
     Options {
         options: RequestOptions,
         reply: Reply<()>,
+    },
+    SetPermissionMode {
+        mode: ApprovalMode,
+        reply: Reply<ApprovalMode>,
+    },
+    PermissionsView {
+        reply: Reply<SessionPermissionsView>,
+    },
+    RevokeGrant {
+        grant_id: String,
+        reply: Reply<bool>,
+    },
+    ClearGrants {
+        reply: Reply<usize>,
     },
     UpdateMetadata {
         patch: UpdateSessionRequest,

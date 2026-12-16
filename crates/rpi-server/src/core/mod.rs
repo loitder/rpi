@@ -30,10 +30,11 @@ use rpi_protocol::{
     CloseSessionResponse, CompactSessionRequest, CompactSessionResponse, CreateSessionRequest,
     EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest, ExpandSkillResponse,
     ForkSessionRequest, HealthResponse, InputDelivery, Item, ListPage, ModelInfo,
-    OpenSessionRequest, OpenSessionResponse, PersistenceMode, PublicConfig, ReadyResponse,
-    ResourceEntry, Run, RunId, ServerInfo, Session, SessionCloseReason, SessionId,
-    SessionResources, SessionScopeFilter, SessionStatus, SessionTreeView, SortOrder,
-    StartRunRequest, StepSummary, UpdateSessionRequest,
+    OpenSessionRequest, OpenSessionResponse, PermissionsConfigDto, PersistenceMode, PublicConfig,
+    ReadyResponse, ResourceEntry, RevokeGrantResponse, Run, RunId, ServerInfo, Session,
+    SessionCloseReason, SessionId, SessionPermissionsView, SessionResources, SessionScopeFilter,
+    SessionStatus, SessionTreeView, SortOrder, StartRunRequest, StepSummary,
+    UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -593,6 +594,110 @@ impl ServerCore {
             .update_session(req, model_switch)
             .await
             .map_err(ServerError::from)
+    }
+
+    /// Queries the live `/permissions` diagnostic view for a loaded session
+    /// (`GET /v1/sessions/{sessionId}/permissions`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`] or [`ServerError::InvalidParameter`] if the
+    /// session does not exist or is not currently loaded.
+    pub async fn get_session_permissions(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<SessionPermissionsView, ServerError> {
+        let handle = self.require_loaded_handle(session_id).await?;
+        self.events.touch_activity(session_id);
+        handle.permissions_view().await.map_err(ServerError::from)
+    }
+
+    /// Updates a loaded session's permission mode while enforcing the server [`crate::config::PolicyCeiling`]
+    /// and Managed governance locks (`PATCH /v1/sessions/{sessionId}/permissions`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::PolicyCeilingExceeded`] if the requested mode exceeds the server
+    /// policy ceiling or governance lock, or [`ServerError::SessionNotFound`] /
+    /// [`ServerError::InvalidParameter`] for unknown or unloaded sessions.
+    pub async fn update_session_permissions(
+        &self,
+        session_id: &SessionId,
+        req: UpdateSessionPermissionsRequest,
+    ) -> Result<SessionPermissionsView, ServerError> {
+        self.ensure_accepting()?;
+        let handle = self.require_loaded_handle(session_id).await?;
+        if let Some(mode_dto) = req.mode {
+            let resolved = self
+                .config
+                .policy_ceiling
+                .resolve(Some(&PermissionsConfigDto {
+                    mode: mode_dto,
+                    rules: Vec::new(),
+                }))?;
+            handle
+                .set_permission_mode(resolved.mode)
+                .await
+                .map_err(|err| match err {
+                    rpi_harness::SessionError::Invalid(msg)
+                        if msg.contains("governance") || msg.contains("escalate") =>
+                    {
+                        ServerError::PolicyCeilingExceeded(msg)
+                    }
+                    other => ServerError::from(other),
+                })?;
+        }
+        self.events.touch_activity(session_id);
+        handle.permissions_view().await.map_err(ServerError::from)
+    }
+
+    /// Revokes one live session approval grant by ID
+    /// (`DELETE /v1/sessions/{sessionId}/permissions/grants/{grantId}`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::InvalidParameter`] for a blank grant ID or unloaded session, or
+    /// [`ServerError::SessionNotFound`] if the session does not exist.
+    pub async fn revoke_session_grant(
+        &self,
+        session_id: &SessionId,
+        grant_id: &str,
+    ) -> Result<RevokeGrantResponse, ServerError> {
+        self.ensure_accepting()?;
+        let trimmed = grant_id.trim();
+        if trimmed.is_empty() {
+            return Err(ServerError::invalid_param(
+                Some("grantId"),
+                "grantId must not be blank",
+            ));
+        }
+        let handle = self.require_loaded_handle(session_id).await?;
+        let removed = handle
+            .revoke_grant(trimmed)
+            .await
+            .map_err(ServerError::from)?;
+        self.events.touch_activity(session_id);
+        Ok(RevokeGrantResponse {
+            session_id: session_id.clone(),
+            revoked_count: usize::from(removed),
+        })
+    }
+
+    /// Clears all live session approval grants for a loaded session
+    /// (`DELETE /v1/sessions/{sessionId}/permissions/grants`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`] or [`ServerError::InvalidParameter`] if the
+    /// session does not exist or is not currently loaded.
+    pub async fn clear_session_grants(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<RevokeGrantResponse, ServerError> {
+        self.ensure_accepting()?;
+        let handle = self.require_loaded_handle(session_id).await?;
+        let revoked_count = handle.clear_grants().await.map_err(ServerError::from)?;
+        self.events.touch_activity(session_id);
+        Ok(RevokeGrantResponse {
+            session_id: session_id.clone(),
+            revoked_count,
+        })
     }
 
     /// Loads or recovers a persisted session into memory, idempotently returning an already loaded session.

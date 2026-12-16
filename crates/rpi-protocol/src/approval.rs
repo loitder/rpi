@@ -31,6 +31,21 @@ pub enum ToolOrigin {
     Dynamic,
 }
 
+/// Ascending risk severity level surfaced on an [`ApprovalRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RiskLevelDto {
+    /// Benign read-only or low-impact workspace operation.
+    Low,
+    /// Mutating workspace operation or bounded external inspection.
+    Medium,
+    /// Sensitive file access, external write, shell execution, or untrusted MCP call.
+    High,
+    /// Policy-denied red-line violation, credential risk, or unresolved symlink escape.
+    Critical,
+}
+
 /// High-level approval category classifying the tool action awaiting authorization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -47,6 +62,10 @@ pub enum ApprovalKind {
     McpTool,
     /// Generic extension or dynamic tool execution.
     ToolExecution,
+    /// Request to temporarily relax OS sandbox capability for a single re-execution.
+    SandboxEscalation,
+    /// First-time confirmation to trust repository-shared policy configuration and hooks.
+    WorkspaceTrust,
 }
 
 /// Decision submitted by an authorized client in response to an [`ApprovalRequest`].
@@ -58,8 +77,12 @@ pub enum ApprovalDecision {
     AllowOnce,
     /// Authorize the host-proposed [`ApprovalScope`] for the remainder of the live session.
     AllowSession,
+    /// Authorize and persist a safe allow rule to local policy configuration.
+    AllowAlways,
     /// Reject this tool call and allow the model to continue.
     Deny,
+    /// Reject this tool call and persist a deny rule to local policy configuration.
+    DenyAlways,
     /// Reject this tool call and request cooperative cancellation of the owning run.
     CancelRun,
 }
@@ -151,6 +174,18 @@ pub enum ApprovalScope {
         /// Exact JSON argument object.
         arguments: serde_json::Map<String, serde_json::Value>,
     },
+    /// Safe static command token prefix (for example `["cargo", "test"]`).
+    #[serde(rename_all = "camelCase")]
+    CommandPrefix {
+        /// Ordered static command prefix tokens.
+        prefix: Vec<String>,
+    },
+    /// Directory subtree path scope (for example `src/**`).
+    #[serde(rename_all = "camelCase")]
+    Directory {
+        /// Canonical directory or glob path.
+        path: String,
+    },
 }
 
 /// Durable approval request created by the session owner for a single immutable tool call.
@@ -201,6 +236,15 @@ pub struct ApprovalRequest {
     /// Optional UTC expiration deadline after which the request fails closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<Timestamp>,
+    /// Assessed risk severity for UI badges and audit diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_level: Option<RiskLevelDto>,
+    /// Structured risk warning badges (for example `"sensitive_path"`, `"outside_workspace"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risk_badges: Vec<String>,
+    /// Optional source agent label when triggered by a foreground subagent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_label: Option<String>,
 }
 
 /// Request body for `POST /v1/approvals/{approvalId}/reply`.

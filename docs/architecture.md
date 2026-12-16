@@ -87,7 +87,8 @@ flowchart TB
 | Crate | 核心职责 | 核心接口与类型 | 使用文档 |
 | --- | --- | --- | --- |
 | `rpi-ai` | 单次模型请求（OpenAI Chat / Anthropic Messages）、有界 SSE 解析、Thinking 与 Usage 归一化、跨模型消息转换 | `Client`、`Model`、`ApiKind`、`RequestOptions`、`RequestControl`、`AssistantStream`、`Usage` | [rpi-ai README](../crates/rpi-ai/README.md) |
-| `rpi-protocol` | 全仓共享领域模型与线协议契约；零运行时/HTTP 依赖，可选 `openapi` feature | `Session`、`Run`、`StepSummary`、`Item`、`ApprovalRequest`、`ServerEvent`、`ListPage`、`ApiErrorBody` | [rpi-protocol README](../crates/rpi-protocol/README.md) |
+| `rpi-protocol` | 全仓共享领域模型与线协议契约；零运行时/HTTP 依赖，可选 `openapi` feature | `Session`、`Run`、`StepSummary`、`Item`、`ApprovalRequest`、`SessionPermissionsView`、`ServerEvent`、`ListPage`、`ApiErrorBody` | [rpi-protocol README](../crates/rpi-protocol/README.md) |
+| `rpi-policy` | 零 UI 依赖的权限策略与安全隔离内核：5 级 TOML 配置、路径/Shell AST 解析、并发审批与 ACP、OS 沙箱、Hook、AI Guardian 与脱敏审计 | `PolicySnapshot`、`DefaultActionNormalizer`、`DefaultPolicyEngine`、`ApprovalBroker`、`ToolGuard`、`SandboxRuntime`、`HookExecutor`、`SafetyClassifier`、`JsonlAuditLogger` | [rpi-policy README](../crates/rpi-policy/README.md) |
 | `rpi-agent` | 内存态 `Run → Step` 四阶段循环、工具 Schema 校验与调度、Hooks、`steer`/`follow_up` 队列、提交屏障 | `Agent`、`AgentOptions`、`AgentLoopRequest`、`Tool`、`DynamicTool`、`AgentHooks`、`ExecutionSink`、`EventSink`、`AgentHandle` | [rpi-agent README](../crates/rpi-agent/README.md) |
 | `rpi-harness` | `Runtime` 多会话宿主、JSONL Schema v3 持久化与恢复、对话树、无锁只读 `SessionStore`（含 `fork`）、权限审批屏障、`AGENTS.md` + `Skill`、内置与 MCP 工具 | `Runtime`、`SessionHandle`、`SessionStore`、`SessionOptions`、`WorkspaceOptions`、`ApprovalChannel`、`Extension`、`Skill`、`McpConnection` | [rpi-harness README](../crates/rpi-harness/README.md) |
 | `rpi-server` | 传输无关 `ServerCore` + `bootstrap`（唯一 `rpi.json` 加载器与 `ServerHost`）+ `http`（REST / SSE / Unix Socket / OpenAPI 3.1） | `ServerCore`、`ServerHost`、`ConfigFile`、`BootstrapOverrides`、`HttpServer`、`PolicyCeiling`、`ModelRegistry` | [rpi-server README](../crates/rpi-server/README.md) |
@@ -132,7 +133,7 @@ RpiClient (LocalClient / HttpClient) 提交 StartRunRequest
 
 ## 5. 工具权限与审批契约
 
-工具调用由模型提出，执行权完全归属于宿主，权限求值与审批屏障分为三层：`rpi-harness::permissions`（规则求值与路径解析）、Session Owner（持久化与审批屏障）、`rpi-server`（`PolicyCeiling` 与 `/v1/approvals`）。
+工具调用由模型提出，执行权完全归属于宿主，权限求值与审批屏障分为四层：`rpi-policy`（5 级 TOML 策略、路径/Shell AST 规范化、并发审批队列、OS 沙箱、Hook、Guardian 与脱敏审计）、`rpi-harness::permissions`（工具注册来源与 MCP Annotations 治理）、Session Owner（持久化与审批屏障）、`rpi-server`（`PolicyCeiling`、`/v1/approvals` 与 `/v1/sessions/{id}/permissions`）。详细技术方案见 [权限与审批体系](permission-approval/README.md)。
 
 - **默认策略与模式（`permissions.mode`）**：
   - 默认自动允许工作区（`cwd`）内的内置只读工具（`read` / `grep` / `find` / `ls`）；写入、编辑、`bash`、工作区外路径、扩展、MCP 与动态工具默认需要审批。

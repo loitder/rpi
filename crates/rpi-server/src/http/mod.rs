@@ -14,7 +14,7 @@ use axum::{
     Router,
     http::Uri,
     middleware as axum_mw,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use std::{
     future::Future,
@@ -67,6 +67,19 @@ pub fn build_router(core: Arc<ServerCore>) -> Router {
         .route(
             "/v1/sessions/{sessionId}/skills/{name}/expand",
             post(routes::sessions::expand_skill),
+        )
+        .route(
+            "/v1/sessions/{sessionId}/permissions",
+            get(routes::sessions::get_session_permissions)
+                .patch(routes::sessions::update_session_permissions),
+        )
+        .route(
+            "/v1/sessions/{sessionId}/permissions/grants",
+            delete(routes::sessions::clear_session_grants),
+        )
+        .route(
+            "/v1/sessions/{sessionId}/permissions/grants/{grantId}",
+            delete(routes::sessions::revoke_session_grant),
         )
         // Items, compaction & tree
         .route(

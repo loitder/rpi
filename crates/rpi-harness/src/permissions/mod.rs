@@ -1,8 +1,10 @@
 //! Tool permission policy, separate from approval transport and OS isolation.
+mod guardian;
 mod policy;
 mod registry;
 mod resource;
-pub(crate) use policy::evaluate;
+pub use guardian::ModelSafetyClassifier;
+pub(crate) use policy::{Evaluation, evaluate};
 pub(crate) use registry::Registry;
 pub(crate) use resource::Resource;
 use rpi_protocol::{
@@ -16,13 +18,25 @@ use std::{path::PathBuf, time::Duration};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ApprovalMode {
+    /// Read-only exploration mode; denies writes, mutating shell, and non-read-only MCP calls.
+    Plan,
+    /// Standard interactive security mode (canonical alias for [`Self::Ask`]).
+    Default,
     /// Ask a configured host channel, otherwise reject.
     #[default]
     Ask,
+    /// Auto-allow non-sensitive in-workspace file edits; still ask for shell and external paths.
+    AcceptEdits,
+    /// Classifier-assisted mode evaluating unmatched actions via AI safety classifier.
+    Auto,
+    /// Headless fail-closed mode (canonical alias for [`Self::Never`]).
+    DontAsk,
     /// Reject unresolved calls without asking.
     Never,
     /// Explicitly allow defaults; mandatory ask and deny rules still apply.
     AutoApprove,
+    /// Full-allow mode for isolated environments; still bound by explicit `deny` and Managed locks.
+    BypassPermissions,
 }
 
 impl ApprovalMode {
@@ -30,9 +44,15 @@ impl ApprovalMode {
     #[must_use]
     pub const fn from_dto(dto: PermissionModeDto) -> Self {
         match dto {
+            PermissionModeDto::Plan => Self::Plan,
+            PermissionModeDto::Default => Self::Default,
             PermissionModeDto::Ask => Self::Ask,
+            PermissionModeDto::AcceptEdits => Self::AcceptEdits,
+            PermissionModeDto::Auto => Self::Auto,
+            PermissionModeDto::DontAsk => Self::DontAsk,
             PermissionModeDto::Never => Self::Never,
             PermissionModeDto::AutoApprove => Self::AutoApprove,
+            PermissionModeDto::BypassPermissions => Self::BypassPermissions,
         }
     }
 
@@ -40,10 +60,62 @@ impl ApprovalMode {
     #[must_use]
     pub const fn to_dto(self) -> PermissionModeDto {
         match self {
+            Self::Plan => PermissionModeDto::Plan,
+            Self::Default => PermissionModeDto::Default,
             Self::Ask => PermissionModeDto::Ask,
+            Self::AcceptEdits => PermissionModeDto::AcceptEdits,
+            Self::Auto => PermissionModeDto::Auto,
+            Self::DontAsk => PermissionModeDto::DontAsk,
             Self::Never => PermissionModeDto::Never,
             Self::AutoApprove => PermissionModeDto::AutoApprove,
+            Self::BypassPermissions => PermissionModeDto::BypassPermissions,
         }
+    }
+
+    /// Converts this mode into the canonical [`rpi_policy::PermissionMode`].
+    #[must_use]
+    pub const fn to_policy_mode(self) -> rpi_policy::PermissionMode {
+        match self {
+            Self::Plan => rpi_policy::PermissionMode::Plan,
+            Self::Default | Self::Ask => rpi_policy::PermissionMode::Default,
+            Self::AcceptEdits => rpi_policy::PermissionMode::AcceptEdits,
+            Self::Auto => rpi_policy::PermissionMode::Auto,
+            Self::DontAsk | Self::Never => rpi_policy::PermissionMode::DontAsk,
+            Self::AutoApprove | Self::BypassPermissions => {
+                rpi_policy::PermissionMode::BypassPermissions
+            }
+        }
+    }
+
+    /// Converts a canonical [`rpi_policy::PermissionMode`] into an [`ApprovalMode`].
+    #[must_use]
+    pub const fn from_policy_mode(mode: rpi_policy::PermissionMode) -> Self {
+        match mode {
+            rpi_policy::PermissionMode::Plan => Self::Plan,
+            rpi_policy::PermissionMode::Default => Self::Default,
+            rpi_policy::PermissionMode::AcceptEdits => Self::AcceptEdits,
+            rpi_policy::PermissionMode::Auto => Self::Auto,
+            rpi_policy::PermissionMode::DontAsk => Self::DontAsk,
+            rpi_policy::PermissionMode::BypassPermissions => Self::BypassPermissions,
+        }
+    }
+
+    /// Returns the monotonic strictness rank (higher is stricter).
+    #[must_use]
+    pub const fn strictness_rank(self) -> u8 {
+        self.to_policy_mode().strictness_rank()
+    }
+
+    /// Returns `true` if unresolved `Ask` decisions fail closed without prompting.
+    #[must_use]
+    pub const fn is_fail_closed(self) -> bool {
+        matches!(self, Self::Never | Self::DontAsk)
+    }
+
+    /// Returns `true` if this mode grants broad bypass/auto-approve privileges.
+    #[must_use]
+    pub const fn is_bypass(self) -> bool {
+        matches!(self, Self::AutoApprove | Self::BypassPermissions)
     }
 }
 

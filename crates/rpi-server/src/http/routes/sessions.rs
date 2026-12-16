@@ -11,8 +11,9 @@ use rpi_protocol::{
     ApiErrorEnvelope, ArchivedFilter, CheckoutRequest, CheckoutResponse, CloseSessionRequest,
     CloseSessionResponse, CompactSessionRequest, CompactSessionResponse, CreateSessionRequest,
     ExpandSkillRequest, ExpandSkillResponse, ForkSessionRequest, Item, ListPage,
-    OpenSessionRequest, OpenSessionResponse, RunId, Session, SessionId, SessionResources,
-    SessionScopeFilter, SessionTreeView, SortOrder, UpdateSessionRequest,
+    OpenSessionRequest, OpenSessionResponse, RevokeGrantResponse, RunId, Session, SessionId,
+    SessionPermissionsView, SessionResources, SessionScopeFilter, SessionTreeView, SortOrder,
+    UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -393,4 +394,102 @@ pub(crate) async fn checkout_session(
     ApiJson(req): ApiJson<CheckoutRequest>,
 ) -> Result<Json<CheckoutResponse>, ServerError> {
     Ok(Json(core.checkout_session(&session_id, req).await?))
+}
+
+/// Inspects live session permissions, effective rules, grants, and recent decisions
+/// (`GET /v1/sessions/{sessionId}/permissions`).
+#[utoipa::path(
+    get,
+    path = "/v1/sessions/{sessionId}/permissions",
+    tag = "sessions",
+    params(
+        ("sessionId" = SessionId, Path, description = "Session identifier (`ses_*`)")
+    ),
+    responses(
+        (status = 200, description = "Live session permissions introspection view", body = SessionPermissionsView),
+        (status = 400, description = "Invalid request or session not loaded", body = ApiErrorEnvelope),
+        (status = 401, description = "Authentication failed", body = ApiErrorEnvelope),
+        (status = 404, description = "Session not found", body = ApiErrorEnvelope)
+    )
+)]
+pub(crate) async fn get_session_permissions(
+    State(core): State<Arc<ServerCore>>,
+    ApiPath(session_id): ApiPath<SessionId>,
+) -> Result<Json<SessionPermissionsView>, ServerError> {
+    Ok(Json(core.get_session_permissions(&session_id).await?))
+}
+
+/// Hot-switches a loaded session's permission mode while enforcing policy ceiling and Managed locks
+/// (`PATCH /v1/sessions/{sessionId}/permissions`).
+#[utoipa::path(
+    patch,
+    path = "/v1/sessions/{sessionId}/permissions",
+    tag = "sessions",
+    params(
+        ("sessionId" = SessionId, Path, description = "Session identifier (`ses_*`)")
+    ),
+    request_body = UpdateSessionPermissionsRequest,
+    responses(
+        (status = 200, description = "Updated session permissions view", body = SessionPermissionsView),
+        (status = 400, description = "Invalid request or session not loaded", body = ApiErrorEnvelope),
+        (status = 401, description = "Authentication failed", body = ApiErrorEnvelope),
+        (status = 403, description = "Requested mode exceeds policy ceiling or Managed lock", body = ApiErrorEnvelope),
+        (status = 404, description = "Session not found", body = ApiErrorEnvelope)
+    )
+)]
+pub(crate) async fn update_session_permissions(
+    State(core): State<Arc<ServerCore>>,
+    ApiPath(session_id): ApiPath<SessionId>,
+    ApiJson(req): ApiJson<UpdateSessionPermissionsRequest>,
+) -> Result<Json<SessionPermissionsView>, ServerError> {
+    Ok(Json(
+        core.update_session_permissions(&session_id, req).await?,
+    ))
+}
+
+/// Clears all live session-scoped approval grants (`DELETE /v1/sessions/{sessionId}/permissions/grants`).
+#[utoipa::path(
+    delete,
+    path = "/v1/sessions/{sessionId}/permissions/grants",
+    tag = "sessions",
+    params(
+        ("sessionId" = SessionId, Path, description = "Session identifier (`ses_*`)")
+    ),
+    responses(
+        (status = 200, description = "All live session grants cleared", body = RevokeGrantResponse),
+        (status = 400, description = "Invalid request or session not loaded", body = ApiErrorEnvelope),
+        (status = 401, description = "Authentication failed", body = ApiErrorEnvelope),
+        (status = 404, description = "Session not found", body = ApiErrorEnvelope)
+    )
+)]
+pub(crate) async fn clear_session_grants(
+    State(core): State<Arc<ServerCore>>,
+    ApiPath(session_id): ApiPath<SessionId>,
+) -> Result<Json<RevokeGrantResponse>, ServerError> {
+    Ok(Json(core.clear_session_grants(&session_id).await?))
+}
+
+/// Revokes a single live session-scoped approval grant (`DELETE /v1/sessions/{sessionId}/permissions/grants/{grantId}`).
+#[utoipa::path(
+    delete,
+    path = "/v1/sessions/{sessionId}/permissions/grants/{grantId}",
+    tag = "sessions",
+    params(
+        ("sessionId" = SessionId, Path, description = "Session identifier (`ses_*`)"),
+        ("grantId" = String, Path, description = "Live session grant identifier (`grt_*` or rule ID)")
+    ),
+    responses(
+        (status = 200, description = "Grant revocation result", body = RevokeGrantResponse),
+        (status = 400, description = "Invalid request or session not loaded", body = ApiErrorEnvelope),
+        (status = 401, description = "Authentication failed", body = ApiErrorEnvelope),
+        (status = 404, description = "Session not found", body = ApiErrorEnvelope)
+    )
+)]
+pub(crate) async fn revoke_session_grant(
+    State(core): State<Arc<ServerCore>>,
+    ApiPath((session_id, grant_id)): ApiPath<(SessionId, String)>,
+) -> Result<Json<RevokeGrantResponse>, ServerError> {
+    Ok(Json(
+        core.revoke_session_grant(&session_id, &grant_id).await?,
+    ))
 }

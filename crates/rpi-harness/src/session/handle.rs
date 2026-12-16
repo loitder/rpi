@@ -1,12 +1,12 @@
 use super::{SessionStatus, SessionView, command::Command};
-use crate::{ContextProjection, ItemQuery, PromptSnapshot, SessionError};
+use crate::{ApprovalMode, ContextProjection, ItemQuery, PromptSnapshot, SessionError};
 use rpi_agent::CancellationToken;
 use rpi_ai::{Client, Model, RequestOptions};
 use rpi_protocol::{
     ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ExpandSkillResponse, Input,
     InputDelivery, Item, ItemId, ListPage, Run, RunId, Sequence, ServerEvent, Session,
-    SessionCloseReason, SessionId, SessionResources, SessionTreeView, SortOrder, StepSummary,
-    UpdateSessionRequest,
+    SessionCloseReason, SessionId, SessionPermissionsView, SessionResources, SessionTreeView,
+    SortOrder, StepSummary, UpdateSessionRequest,
 };
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -516,6 +516,60 @@ impl SessionHandle {
     pub async fn set_options(&self, options: RequestOptions) -> Result<(), SessionError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::Options { options, reply }).await?;
+        receive.await.map_err(|_| SessionError::Closed)?
+    }
+
+    /// Hot-switches the active [`ApprovalMode`] for this live session, respecting Managed
+    /// governance locks and subagent privilege bounds.
+    ///
+    /// # Errors
+    /// Rejects modes disabled by Managed governance policy, subagent escalation attempts,
+    /// or a faulted/closed session.
+    pub async fn set_permission_mode(
+        &self,
+        mode: ApprovalMode,
+    ) -> Result<ApprovalMode, SessionError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::SetPermissionMode { mode, reply })
+            .await?;
+        receive.await.map_err(|_| SessionError::Closed)?
+    }
+
+    /// Queries the live `/permissions` diagnostic view for this session, including effective mode,
+    /// sandbox status, governance locks, merged effective rules, shadowed warnings, live session
+    /// grants, and recent authorization decisions.
+    ///
+    /// # Errors
+    /// Returns [`SessionError::Closed`] or [`SessionError::Faulted`] if the session is unavailable.
+    pub async fn permissions_view(&self) -> Result<SessionPermissionsView, SessionError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::PermissionsView { reply }).await?;
+        receive.await.map_err(|_| SessionError::Closed)?
+    }
+
+    /// Revokes one live session grant (or session rule) by identifier, returning `true` if a
+    /// matching grant was removed.
+    ///
+    /// # Errors
+    /// Returns [`SessionError::Closed`] or [`SessionError::Faulted`] if the session is unavailable.
+    pub async fn revoke_grant(&self, grant_id: &str) -> Result<bool, SessionError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::RevokeGrant {
+            grant_id: grant_id.to_owned(),
+            reply,
+        })
+        .await?;
+        receive.await.map_err(|_| SessionError::Closed)?
+    }
+
+    /// Clears all live session-scoped approval grants and session rules, returning the number
+    /// of grants revoked.
+    ///
+    /// # Errors
+    /// Returns [`SessionError::Closed`] or [`SessionError::Faulted`] if the session is unavailable.
+    pub async fn clear_grants(&self) -> Result<usize, SessionError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::ClearGrants { reply }).await?;
         receive.await.map_err(|_| SessionError::Closed)?
     }
 

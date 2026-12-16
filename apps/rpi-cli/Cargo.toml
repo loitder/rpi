@@ -21,6 +21,7 @@ unicode-segmentation = "1"
 futures.workspace = true
 thiserror.workspace = true
 rpi-protocol = { path = "../../crates/rpi-protocol" }
+rpi-policy = { path = "../../crates/rpi-policy" }
 rpi-client = { path = "../../crates/rpi-client", features = ["embedded"] }
 rpi-server = { path = "../../crates/rpi-server" }
 serde.workspace = true

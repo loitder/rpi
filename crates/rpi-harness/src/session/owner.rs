@@ -161,9 +161,52 @@ impl Session {
         let (events, _) = broadcast::channel(256);
         let (request_tx, requests) = mpsc::channel(execution::REQUEST_CAPACITY);
         let (display_tx, display) = broadcast::channel(256);
+        let mut policy_snapshot = match options.workspace.policy_snapshot.clone() {
+            Some(snapshot) => snapshot,
+            None => {
+                let paths = rpi_policy::PolicyPaths {
+                    managed: None,
+                    user_global: None,
+                    project_shared: Some(options.workspace.cwd.join(".rpi").join("policy.toml")),
+                    project_local: Some(
+                        options.workspace.cwd.join(".rpi").join("policy.local.toml"),
+                    ),
+                };
+                let loader = rpi_policy::FsPolicyConfigLoader::with_paths(paths, None);
+                rpi_policy::PolicyConfigLoader::load(
+                    &loader,
+                    &options.workspace.cwd,
+                    &rpi_policy::CliPolicyArgs::default(),
+                    options.workspace.workspace_trust,
+                )
+                .unwrap_or_else(|_| {
+                    rpi_policy::PolicySnapshot::empty(
+                        options.workspace.cwd.clone(),
+                        options.workspace.workspace_trust,
+                    )
+                })
+            }
+        };
+        if let Some(scope) = &options.workspace.subagent_scope {
+            let tightened = scope
+                .effective_mode
+                .stricter(options.workspace.permissions.mode.to_policy_mode());
+            options.workspace.permissions.mode = crate::ApprovalMode::from_policy_mode(tightened);
+            policy_snapshot.default_sandbox = policy_snapshot
+                .default_sandbox
+                .clone()
+                .stricter(scope.effective_sandbox.clone());
+            policy_snapshot.rules.extend(scope.extra_denies.clone());
+        }
+        let approvals = super::approval::Approvals::new(
+            options.approval,
+            registry,
+            policy_snapshot,
+            state.session_id.as_str(),
+        );
         let mut session = Self {
             state,
-            approvals: super::approval::Approvals::new(options.approval, registry),
+            approvals,
             log,
             fault: None,
             settings: options.workspace,
@@ -334,7 +377,7 @@ impl Session {
             .collect()
     }
 
-    fn check(&self) -> Result<(), SessionError> {
+    pub(super) fn check(&self) -> Result<(), SessionError> {
         if let Some(reason) = &self.fault {
             return Err(SessionError::Faulted(reason.clone()));
         }
@@ -946,6 +989,22 @@ impl Session {
                     self.environment.options = options;
                     Ok(())
                 };
+                let _ = reply.send(result);
+            }
+            Command::SetPermissionMode { mode, reply } => {
+                let result = self.set_permission_mode(mode);
+                let _ = reply.send(result);
+            }
+            Command::PermissionsView { reply } => {
+                let result = self.permissions_view();
+                let _ = reply.send(result);
+            }
+            Command::RevokeGrant { grant_id, reply } => {
+                let result = self.revoke_grant(&grant_id);
+                let _ = reply.send(result);
+            }
+            Command::ClearGrants { reply } => {
+                let result = self.clear_grants();
                 let _ = reply.send(result);
             }
             Command::UpdateMetadata {

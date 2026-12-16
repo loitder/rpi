@@ -4,20 +4,22 @@
 
 全仓统一遵循 **`Session (ses_*) → Run (run_*) → Step → Item (itm_*)`** 四层领域模型与 **`Approval (apr_*)`** 权限审批契约。所有前端通过统一的 `rpi-client`（`LocalClient` / `HttpClient`）接入单一 `ServerCore` 控制面，支持 **本地 Embedded（零端口单进程）**、**常驻控制面（`rpi serve`）** 与 **瘦客户端挂载（`rpi attach` / `--server`）** 三种正交运行形态。
 
-## 核心文档与工作区结构（7 Crates）
+## 核心文档与工作区结构（8 Crates）
 
 - **[整体架构与统一领域模型](docs/architecture.md)**：四层领域模型、统一词汇、分层与核心接口、系统不变量、权限审批契约与持久化恢复。
 - **[控制面 API 与线协议规范](docs/api.md)**：`rpi-protocol` 线格式、统一配置 `rpi.json`、安全鉴权边界、HTTP REST 端点、错误码与 SSE 事件流。
+- **[权限与审批体系方案](docs/permission-approval/README.md)**：行业调研、四层纵深防御架构、5 级 TOML 策略与 Workspace Trust、Shell AST 防绕过、审批队列、OS 沙箱、Hook / MCP 治理与 AI Guardian。
 
 | Crate | 核心职责 | 使用说明 |
 | --- | --- | --- |
 | `rpi-ai` | OpenAI Chat / Anthropic Messages 协议适配、流式 Thinking / ToolCall / Usage 聚合、跨模型转换 | [crates/rpi-ai](crates/rpi-ai/README.md) |
 | `rpi-protocol` | 全仓共享领域模型、带前缀 ID、`ServerEvent`、统一错误与可选 `openapi` 派生（零运行时依赖） | [crates/rpi-protocol](crates/rpi-protocol/README.md) |
+| `rpi-policy` | 零 UI 依赖的权限与安全内核：5 级 TOML 策略、路径/Shell AST 安全规范化、并发审批与 ACP 适配、OS 硬沙箱（macOS Seatbelt / Linux `bwrap`）、可编程 Hook、AI Guardian 与脱敏 JSONL 审计 | [crates/rpi-policy](crates/rpi-policy/README.md) |
 | `rpi-agent` | 内存态 `Run → Step` 四阶段循环、工具校验与调度、Hooks、`steer`/`follow_up` 队列、提交屏障 | [crates/rpi-agent](crates/rpi-agent/README.md) |
-| `rpi-harness` | `Runtime` 多会话宿主、JSONL Schema v3 持久化与恢复、无锁只读 `SessionStore`（含 `fork`）、审批屏障、`AGENTS.md` + `Skill`、内置与 MCP 工具 | [crates/rpi-harness](crates/rpi-harness/README.md) |
+| `rpi-harness` | `Runtime` 多会话宿主、JSONL Schema v3 持久化与恢复、无锁只读 `SessionStore`（含 `fork`）、审批屏障与沙箱执行、`AGENTS.md` + `Skill`、内置与 MCP 工具 | [crates/rpi-harness](crates/rpi-harness/README.md) |
 | `rpi-server` | 传输无关 `ServerCore` + `bootstrap`（唯一 `rpi.json` 加载与 `ServerHost`）+ `axum` HTTP REST / SSE / Unix Socket / OpenAPI 3.1 控制面 | [crates/rpi-server](crates/rpi-server/README.md) |
-| `rpi-client` | 官方 Rust SDK 与双传输客户端：`RpiClient` trait、`Client` 句柄、`HttpClient`（TCP / Unix Socket / SSE 自动重连）与 `LocalClient`（`embedded`） | [crates/rpi-client](crates/rpi-client/README.md) |
-| `rpi-cli` | 极简纯客户端命令行入口：`rpi`（默认全屏 TUI）、`rpi run`、`rpi attach`、`rpi serve`（含 `openapi`）、`rpi session` | [apps/rpi-cli](apps/rpi-cli/README.md) |
+| `rpi-client` | 官方 Rust SDK 与双传输客户端：`RpiClient` trait、`Client` 句柄、`HttpClient`（TCP / Unix Socket / SSE 自动重连）、`LocalClient`（`embedded`）与 SDK `canUseTool` 审批回调 | [crates/rpi-client](crates/rpi-client/README.md) |
+| `rpi-cli` | 极简纯客户端命令行入口：`rpi`（默认全屏 TUI）、`rpi run`、`rpi attach`、`rpi serve`（含 `openapi`）、`rpi session`、`rpi policy`（`check` / `inspect`） | [apps/rpi-cli](apps/rpi-cli/README.md) |
 
 ## 快速开始
 
@@ -34,6 +36,10 @@ cargo run -p rpi-server --example sdk_client
 
 # 离线导出 OpenAPI 3.1 规范
 cargo run -p rpi-cli -- serve openapi --out openapi.json
+
+# 离线策略模拟与 5 级配置诊断（无需 API Key）
+cargo run -p rpi-cli -- policy check --cmd "git status && rm -rf /" --trust
+cargo run -p rpi-cli -- policy inspect --trust
 ```
 
 ### 2. 配置模型（统一 `rpi.json`）
@@ -92,7 +98,20 @@ cargo run -p rpi-cli -- session fork ses_... --title 'experiment'
 cargo run -p rpi-cli -- session close ses_...
 ```
 
-> 默认仅自动允许工作区内内置只读工具（`read` / `grep` / `find` / `ls`），其余调用需要审批；无头 `rpi run` 默认以 `permissions.mode = "never"` 按 fail-closed 拒绝需审工具。本地工具以宿主用户权限运行，不提供 OS 沙箱。
+### 5. 权限策略、审批与沙箱
+
+`rpi` 提供对齐行业标准的四层纵深权限体系（详见 [权限与审批体系方案](docs/permission-approval/README.md) 与 [rpi-policy](crates/rpi-policy/README.md)）：
+
+- **5 级 TOML 策略**：Managed（`/Library/Application Support/rpi/policy.toml` 或 `/etc/rpi/policy.toml`）> CLI > `.rpi/policy.local.toml` > `.rpi/policy.toml`（受 Workspace Trust 门禁控制）> `~/.rpi/policy.toml`；`Deny` 永远最高优先。
+- **6 种运行模式（`--approval`）**：`plan`、`default`（兼容 `ask`）、`accept-edits`、`auto`（AI 安全分类器 Guardian 托管）、`dont-ask`（兼容 `never`，无头 `rpi run` 默认值）、`bypass-permissions`（兼容 `auto-approve`，仍受 `Deny` 与 Managed 锁控约束）。
+- **离线诊断与运行时控制**：
+  - 离线模拟：`rpi policy check --cmd "..." [--mode ...] [--sandbox ...] [--sandbox-active] [--rules FILE] [--json]`
+  - 配置与遮蔽冲突审计：`rpi policy inspect [--trust|--untrusted] [--json]`
+  - TUI 会话内命令：`/permissions`、`/permissions mode <mode>`、`/permissions revoke <grant_id>`、`/permissions clear`
+  - 控制面 REST 端点：`GET/PATCH /v1/sessions/{sessionId}/permissions`、`DELETE /v1/sessions/{sessionId}/permissions/grants[/{grantId}]`
+- **OS 级硬沙箱与扩展**：支持 macOS Seatbelt（`sandbox-exec`）与 Linux `bwrap` 隔离、单次动态扩权（Sandbox Expansion）、`PreToolUse` / `PermissionRequest` Hook、MCP Server 信任分级与 Annotations 风险提示，以及脱敏 JSONL 审计日志。
+
+> 默认仅自动允许工作区内非敏感只读工具（`read` / `grep` / `find` / `ls`），其余调用按模式与规则审批或 fail-closed 拒绝；开启 `SandboxMode::WorkspaceWrite` / `ReadOnly` 后由 OS 内核提供物理文件系统与网络隔离。
 
 安装全局 `rpi` 命令：
 

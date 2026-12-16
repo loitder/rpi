@@ -149,14 +149,18 @@ impl AuthConfig {
 /// Server-wide permission ceiling merged with every client session permission policy.
 ///
 /// Client policies may narrow permissions further, but can never override server `deny`
-/// or mandatory `ask` rules, nor request `auto_approve` unless [`Self::allow_auto_approve`]
-/// is explicitly enabled.
+/// or mandatory `ask` rules, nor request `auto_approve`/`bypass_permissions` unless
+/// [`Self::allow_auto_approve`] is explicitly enabled and not locked by governance.
 #[derive(Debug, Clone, Default)]
 pub struct PolicyCeiling {
     /// Base permission policy enforced by the server.
     pub permissions: PermissionOptions,
-    /// Whether clients are permitted to request `auto_approve` mode.
+    /// Whether clients are permitted to request `auto_approve` / `bypass_permissions` mode.
     pub allow_auto_approve: bool,
+    /// Managed governance lock disabling `bypass_permissions` / `auto_approve` globally.
+    pub disable_bypass_mode: bool,
+    /// Managed governance lock disabling `auto` mode globally.
+    pub disable_auto_mode: bool,
 }
 
 impl PolicyCeiling {
@@ -170,12 +174,13 @@ impl PolicyCeiling {
         &self,
         requested: Option<&PermissionsConfigDto>,
     ) -> Result<PermissionOptions, ServerError> {
-        let ceiling_mode =
-            if self.permissions.mode == ApprovalMode::AutoApprove && !self.allow_auto_approve {
-                ApprovalMode::Ask
-            } else {
-                self.permissions.mode
-            };
+        let mut ceiling_mode = self.permissions.mode;
+        if ceiling_mode.is_bypass() && (!self.allow_auto_approve || self.disable_bypass_mode) {
+            ceiling_mode = ApprovalMode::Ask;
+        }
+        if ceiling_mode == ApprovalMode::Auto && self.disable_auto_mode {
+            ceiling_mode = ApprovalMode::Ask;
+        }
 
         let Some(client) = requested else {
             return Ok(PermissionOptions {
@@ -184,24 +189,58 @@ impl PolicyCeiling {
             });
         };
 
+        let requested_mode = ApprovalMode::from_dto(client.mode);
         let effective_mode = match client.mode {
-            PermissionModeDto::AutoApprove => {
-                if !self.allow_auto_approve || ceiling_mode == ApprovalMode::Never {
+            PermissionModeDto::AutoApprove | PermissionModeDto::BypassPermissions => {
+                if self.disable_bypass_mode
+                    || !self.allow_auto_approve
+                    || ceiling_mode.is_fail_closed()
+                    || ceiling_mode == ApprovalMode::Plan
+                {
                     return Err(ServerError::PolicyCeilingExceeded(
-                        "auto_approve mode is disallowed by server policy ceiling".into(),
+                        "auto_approve/bypass_permissions mode is disallowed by server policy ceiling"
+                            .into(),
                     ));
                 }
-                ApprovalMode::AutoApprove
+                requested_mode
             }
-            PermissionModeDto::Ask => {
-                if ceiling_mode == ApprovalMode::Never {
+            PermissionModeDto::Auto => {
+                if self.disable_auto_mode
+                    || ceiling_mode.is_fail_closed()
+                    || ceiling_mode == ApprovalMode::Plan
+                {
                     return Err(ServerError::PolicyCeilingExceeded(
-                        "ask mode exceeds server never-approve policy ceiling".into(),
+                        "auto mode is disallowed by server policy ceiling or governance lock"
+                            .into(),
                     ));
                 }
-                ApprovalMode::Ask
+                ApprovalMode::Auto
             }
-            PermissionModeDto::Never => ApprovalMode::Never,
+            PermissionModeDto::AcceptEdits => {
+                if ceiling_mode.is_fail_closed() || ceiling_mode == ApprovalMode::Plan {
+                    return Err(ServerError::PolicyCeilingExceeded(
+                        "accept_edits mode exceeds server strict policy ceiling".into(),
+                    ));
+                }
+                ApprovalMode::AcceptEdits
+            }
+            PermissionModeDto::Ask | PermissionModeDto::Default => {
+                if ceiling_mode.is_fail_closed() || ceiling_mode == ApprovalMode::Plan {
+                    return Err(ServerError::PolicyCeilingExceeded(
+                        "ask/default mode exceeds server strict policy ceiling".into(),
+                    ));
+                }
+                requested_mode
+            }
+            PermissionModeDto::Never | PermissionModeDto::DontAsk => {
+                if ceiling_mode == ApprovalMode::Plan {
+                    return Err(ServerError::PolicyCeilingExceeded(
+                        "never/dont_ask mode exceeds server plan-only ceiling".into(),
+                    ));
+                }
+                requested_mode
+            }
+            PermissionModeDto::Plan => ApprovalMode::Plan,
         };
 
         let mut rules = self.permissions.rules.clone();
@@ -233,7 +272,7 @@ impl PolicyCeiling {
                 )));
             }
             let rule = PermissionRule::from_dto(rule_dto);
-            if ceiling_mode == ApprovalMode::Never && rule.effect == PermissionEffect::Allow {
+            if ceiling_mode.is_fail_closed() && rule.effect == PermissionEffect::Allow {
                 return Err(ServerError::PolicyCeilingExceeded(format!(
                     "client allow rule `{}` is disallowed under server never-approve ceiling",
                     rule.id

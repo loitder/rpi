@@ -4,7 +4,7 @@ use crate::{
     args::{Approval, Args, SubCommand},
     connect::{self, AutoApprovePolicy},
     error::CliError,
-    run, serve, session_cmd, tui,
+    policy_cmd, run, serve, session_cmd, tui,
 };
 use std::{
     io::{self, IsTerminal},
@@ -16,6 +16,7 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<ExitCode> {
         Some(SubCommand::Serve(serve_args)) => serve::run(serve_args).await,
         Some(SubCommand::Run(run_args)) => run::run(run_args).await,
         Some(SubCommand::Session(session_args)) => session_cmd::run(session_args).await,
+        Some(SubCommand::Policy(policy_args)) => policy_cmd::run(policy_args),
         Some(SubCommand::Attach(attach_args)) => {
             ensure_terminal()?;
             let conn = connect::connect_remote(

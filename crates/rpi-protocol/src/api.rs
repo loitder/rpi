@@ -1,6 +1,8 @@
 //! HTTP control-plane request, response, filter, and configuration DTOs.
 
-use crate::{Input, InputDelivery, Item, ItemId, Sequence, Session, SessionId};
+use crate::{
+    ApprovalScope, Input, InputDelivery, Item, ItemId, Sequence, Session, SessionId, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -183,13 +185,25 @@ pub struct ModelOptionsPatch {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionModeDto {
+    /// Read-only exploration mode; denies file writes, mutating shell, and non-read-only MCP calls.
+    Plan,
+    /// Standard interactive mode (canonical alias for `ask`).
+    Default,
     /// Ask an approval client for unresolved calls (default).
     #[default]
     Ask,
+    /// Auto-allow non-sensitive in-workspace file edits; still ask for shell, sensitive, and external actions.
+    AcceptEdits,
+    /// Classifier-assisted mode evaluating unmatched actions via AI safety classifier.
+    Auto,
+    /// Reject unresolved calls without prompting (canonical alias for `never`).
+    DontAsk,
     /// Reject unresolved calls without prompting.
     Never,
     /// Allow default unresolved calls while still honoring explicit `deny` and mandatory `ask` rules.
     AutoApprove,
+    /// Full-allow mode for isolated environments; still bound by explicit `deny` and Managed locks.
+    BypassPermissions,
 }
 
 /// Effect of an explicit permission rule.
@@ -560,4 +574,115 @@ pub enum ApprovalStatusFilter {
     Pending,
     /// Return both pending and resolved approvals.
     All,
+}
+
+/// Summary of a single live session-scoped approval grant returned by `/permissions` introspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionGrantDto {
+    /// Stable grant identifier (for example `"grt_1"` or a session rule ID) usable for revocation.
+    pub id: String,
+    /// Human-readable description of the granted tool and scope.
+    pub summary: String,
+    /// Exact reusable approval scope granted for the live session.
+    pub scope: ApprovalScope,
+    /// Optional UTC timestamp when the grant was installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<Timestamp>,
+}
+
+/// Summary of one merged effective permission rule in exact evaluation precedence order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct EffectiveRuleDto {
+    /// Configuration tier owning this rule (`managed`, `runtime_cli`, `project_local`, `session_memory`, `project_shared`, `user_global`, `built_in_default`).
+    pub tier: String,
+    /// Rule identifier within its tier.
+    pub id: String,
+    /// Verdict effect (`allow`, `ask`, or `deny`).
+    pub effect: PermissionEffectDto,
+    /// Numeric priority within its tier.
+    pub priority: i32,
+    /// Concise human-readable match selector summary.
+    pub summary: String,
+    /// Optional identifier of a higher-precedence rule shadowing this rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadowed_by: Option<String>,
+}
+
+/// Concise secret-redacted record of a recent tool authorization decision in a live session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RecentDecisionDto {
+    /// RFC3339 UTC timestamp when the decision was recorded.
+    pub timestamp: String,
+    /// Correlated tool call identifier.
+    pub tool_call_id: String,
+    /// Normalized action category (for example `"shell_exec"`, `"file_write"`, `"mcp_call"`).
+    pub action_kind: String,
+    /// Secret-redacted summary of the evaluated action.
+    pub action_summary: String,
+    /// Settled authorization decision (`allow`, `ask`, or `deny`).
+    pub decision: PermissionEffectDto,
+    /// Component that produced the decision (`policy_rule`, `mode_default`, `hook`, `classifier`, `user`, `sandbox_escalation`).
+    pub source: String,
+    /// Human-readable reason explaining the decision.
+    pub reason: String,
+}
+
+/// Live runtime `/permissions` introspection view for a session (`GET /v1/sessions/{sessionId}/permissions`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPermissionsView {
+    /// Owning session identity (`ses_*`).
+    pub session_id: SessionId,
+    /// Active effective permission mode.
+    pub mode: PermissionModeDto,
+    /// Active OS sandbox mode (`read-only`, `workspace-write`, or `unrestricted`).
+    pub sandbox_mode: String,
+    /// Active workspace trust state (`trusted` or `untrusted`).
+    pub workspace_trust: String,
+    /// Managed governance lock disabling `bypass_permissions` / `auto_approve`.
+    pub disable_bypass_mode: bool,
+    /// Managed governance lock disabling `auto` mode.
+    pub disable_auto_mode: bool,
+    /// Managed governance lock restricting hooks to `Managed` tier only.
+    pub allow_managed_hooks_only: bool,
+    /// Merged effective rules sorted in exact evaluation precedence order.
+    #[serde(default)]
+    pub effective_rules: Vec<EffectiveRuleDto>,
+    /// Human-readable conflict warnings for shadowed rules.
+    #[serde(default)]
+    pub shadowed_warnings: Vec<String>,
+    /// Active live session-scoped approval grants.
+    #[serde(default)]
+    pub session_grants: Vec<SessionGrantDto>,
+    /// Recent authorization decisions recorded for this session (bounded ring buffer).
+    #[serde(default)]
+    pub recent_decisions: Vec<RecentDecisionDto>,
+}
+
+/// Request body for `PATCH /v1/sessions/{sessionId}/permissions`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateSessionPermissionsRequest {
+    /// Optional replacement permission mode (enforcing server policy ceiling and Managed governance locks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<PermissionModeDto>,
+}
+
+/// Response body for `DELETE /v1/sessions/{sessionId}/permissions/grants` and `DELETE /v1/sessions/{sessionId}/permissions/grants/{grantId}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RevokeGrantResponse {
+    /// Owning session identity (`ses_*`).
+    pub session_id: SessionId,
+    /// Number of live session grants revoked (`0` when grant ID was not present).
+    pub revoked_count: usize,
 }

@@ -14,6 +14,7 @@ pub mod error;
 pub mod http;
 #[cfg(feature = "embedded")]
 pub mod local;
+pub mod sdk_approval;
 pub mod types;
 
 pub use endpoint::Endpoint;
@@ -21,6 +22,10 @@ pub use error::ClientError;
 pub use http::HttpClient;
 #[cfg(feature = "embedded")]
 pub use local::LocalClient;
+pub use sdk_approval::{
+    ApprovalDriverSummary, FnSdkApprovalHandler, SdkApprovalHandler, drive_approvals_with_callback,
+    drive_run_approvals_with_callback, handle_pending_approvals,
+};
 pub use types::{
     CloseMode, ListApprovalsQuery, ListItemsQuery, ListRunsQuery, ListSessionsQuery, PageQuery,
     TreeItems,
@@ -32,9 +37,10 @@ use rpi_protocol::{
     ClearInputsResponse, CloseSessionResponse, CompactSessionRequest, CompactSessionResponse,
     CreateSessionRequest, EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest,
     ExpandSkillResponse, ForkSessionRequest, HealthResponse, Item, ListPage, ModelInfo,
-    OpenSessionRequest, OpenSessionResponse, PublicConfig, ReadyResponse, Run, RunId, ServerEvent,
-    ServerInfo, Session, SessionId, SessionResources, SessionTreeView, StartRunRequest,
-    StepSummary, UpdateSessionRequest,
+    OpenSessionRequest, OpenSessionResponse, PublicConfig, ReadyResponse, RevokeGrantResponse, Run,
+    RunId, ServerEvent, ServerInfo, Session, SessionId, SessionPermissionsView, SessionResources,
+    SessionTreeView, StartRunRequest, StepSummary, UpdateSessionPermissionsRequest,
+    UpdateSessionRequest,
 };
 use std::{fmt, future::Future, pin::Pin, sync::Arc};
 
@@ -140,6 +146,32 @@ pub trait RpiClient: Send + Sync {
         name: &'a str,
         req: ExpandSkillRequest,
     ) -> BoxFuture<'a, Result<ExpandSkillResponse, ClientError>>;
+
+    /// Queries the live `/permissions` diagnostic view for a loaded session (`GET /v1/sessions/{sessionId}/permissions`).
+    fn get_session_permissions<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<SessionPermissionsView, ClientError>>;
+
+    /// Updates a loaded session's permission mode (`PATCH /v1/sessions/{sessionId}/permissions`).
+    fn update_session_permissions<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        req: UpdateSessionPermissionsRequest,
+    ) -> BoxFuture<'a, Result<SessionPermissionsView, ClientError>>;
+
+    /// Revokes one live session approval grant by ID (`DELETE /v1/sessions/{sessionId}/permissions/grants/{grantId}`).
+    fn revoke_session_grant<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        grant_id: &'a str,
+    ) -> BoxFuture<'a, Result<RevokeGrantResponse, ClientError>>;
+
+    /// Clears all live session approval grants (`DELETE /v1/sessions/{sessionId}/permissions/grants`).
+    fn clear_session_grants<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<RevokeGrantResponse, ClientError>>;
 
     // -------------------------------------------------------------------------
     // Items, Compaction & Tree
@@ -487,6 +519,52 @@ impl Client {
         self.inner.expand_skill(session_id, name, req).await
     }
 
+    /// Queries the live `/permissions` diagnostic view (`GET /v1/sessions/{sessionId}/permissions`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on missing/unloaded session or transport failure.
+    pub async fn get_session_permissions(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<SessionPermissionsView, ClientError> {
+        self.inner.get_session_permissions(session_id).await
+    }
+
+    /// Hot-switches a loaded session's permission mode (`PATCH /v1/sessions/{sessionId}/permissions`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on policy ceiling / Managed lock rejection, missing session, or transport failure.
+    pub async fn update_session_permissions(
+        &self,
+        session_id: &SessionId,
+        req: UpdateSessionPermissionsRequest,
+    ) -> Result<SessionPermissionsView, ClientError> {
+        self.inner.update_session_permissions(session_id, req).await
+    }
+
+    /// Revokes one live session approval grant by ID (`DELETE /v1/sessions/{sessionId}/permissions/grants/{grantId}`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on invalid grant ID, missing/unloaded session, or transport failure.
+    pub async fn revoke_session_grant(
+        &self,
+        session_id: &SessionId,
+        grant_id: &str,
+    ) -> Result<RevokeGrantResponse, ClientError> {
+        self.inner.revoke_session_grant(session_id, grant_id).await
+    }
+
+    /// Clears all live session approval grants (`DELETE /v1/sessions/{sessionId}/permissions/grants`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on missing/unloaded session or transport failure.
+    pub async fn clear_session_grants(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<RevokeGrantResponse, ClientError> {
+        self.inner.clear_session_grants(session_id).await
+    }
+
     // -------------------------------------------------------------------------
     // Items, Compaction & Tree
     // -------------------------------------------------------------------------
@@ -810,6 +888,36 @@ impl RpiClient for Client {
         req: ExpandSkillRequest,
     ) -> BoxFuture<'a, Result<ExpandSkillResponse, ClientError>> {
         self.inner.expand_skill(session_id, name, req)
+    }
+
+    fn get_session_permissions<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<SessionPermissionsView, ClientError>> {
+        self.inner.get_session_permissions(session_id)
+    }
+
+    fn update_session_permissions<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        req: UpdateSessionPermissionsRequest,
+    ) -> BoxFuture<'a, Result<SessionPermissionsView, ClientError>> {
+        self.inner.update_session_permissions(session_id, req)
+    }
+
+    fn revoke_session_grant<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        grant_id: &'a str,
+    ) -> BoxFuture<'a, Result<RevokeGrantResponse, ClientError>> {
+        self.inner.revoke_session_grant(session_id, grant_id)
+    }
+
+    fn clear_session_grants<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<RevokeGrantResponse, ClientError>> {
+        self.inner.clear_session_grants(session_id)
     }
 
     fn list_items<'a>(

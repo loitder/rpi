@@ -14,9 +14,10 @@ use rpi_protocol::{
     ClearInputsResponse, CloseSessionRequest, CloseSessionResponse, CompactSessionRequest,
     CompactSessionResponse, CreateSessionRequest, EnqueueInputRequest, EnqueueInputResponse,
     ExpandSkillRequest, ExpandSkillResponse, ForkSessionRequest, HealthResponse, Item, ListPage,
-    ModelInfo, OpenSessionRequest, OpenSessionResponse, PublicConfig, ReadyResponse, Run, RunId,
-    ServerInfo, Session, SessionId, SessionResources, SessionTreeView, StartRunRequest,
-    StepSummary, UpdateSessionRequest,
+    ModelInfo, OpenSessionRequest, OpenSessionResponse, PublicConfig, ReadyResponse,
+    RevokeGrantResponse, Run, RunId, ServerInfo, Session, SessionId, SessionPermissionsView,
+    SessionResources, SessionTreeView, StartRunRequest, StepSummary,
+    UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 use rpi_server::{ItemQuery, RunQuery, ServerCore, ServerError};
 use std::sync::Arc;
@@ -201,6 +202,56 @@ impl RpiClient for LocalClient {
         Box::pin(async move {
             self.core
                 .expand_skill(session_id, name, req)
+                .await
+                .map_err(map_server_error)
+        })
+    }
+
+    fn get_session_permissions<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<SessionPermissionsView, ClientError>> {
+        Box::pin(async move {
+            self.core
+                .get_session_permissions(session_id)
+                .await
+                .map_err(map_server_error)
+        })
+    }
+
+    fn update_session_permissions<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        req: UpdateSessionPermissionsRequest,
+    ) -> BoxFuture<'a, Result<SessionPermissionsView, ClientError>> {
+        Box::pin(async move {
+            self.core
+                .update_session_permissions(session_id, req)
+                .await
+                .map_err(map_server_error)
+        })
+    }
+
+    fn revoke_session_grant<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        grant_id: &'a str,
+    ) -> BoxFuture<'a, Result<RevokeGrantResponse, ClientError>> {
+        Box::pin(async move {
+            self.core
+                .revoke_session_grant(session_id, grant_id)
+                .await
+                .map_err(map_server_error)
+        })
+    }
+
+    fn clear_session_grants<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<RevokeGrantResponse, ClientError>> {
+        Box::pin(async move {
+            self.core
+                .clear_session_grants(session_id)
                 .await
                 .map_err(map_server_error)
         })

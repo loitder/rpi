@@ -1,13 +1,17 @@
 //! TUI slash command parsing and pure [`rpi_client::Client`] execution.
 
-use crate::{args::nonblank, error::CliError};
+use crate::{
+    args::{Approval, nonblank},
+    error::CliError,
+};
 use clap::{CommandFactory, Parser, Subcommand};
 use rpi_client::{Client, ListSessionsQuery, PageQuery, TreeItems};
 use rpi_protocol::{
     ApprovalId, CheckoutRequest, CheckoutResponse, CompactSessionRequest, CompactSessionResponse,
     CreateSessionRequest, EnqueueInputRequest, ExpandSkillRequest, ForkSessionRequest,
-    Input as ProtocolInput, InputDelivery, ItemId, ModelInfo, OpenSessionRequest, ResourceEntry,
-    RunId, Session, SessionId, SessionTreeView, StartRunRequest, UpdateSessionRequest,
+    Input as ProtocolInput, InputDelivery, ItemId, ModelInfo, OpenSessionRequest,
+    PermissionModeDto, ResourceEntry, RunId, Session, SessionId, SessionPermissionsView,
+    SessionTreeView, StartRunRequest, UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 
 #[derive(Debug, Parser)]
@@ -61,11 +65,32 @@ enum Slash {
         #[arg(default_value = "", allow_hyphen_values = true)]
         arguments: String,
     },
+    /// Inspect or manage live session permissions, mode, and grants
+    Permissions {
+        #[command(subcommand)]
+        action: Option<PermissionsSubcommand>,
+    },
     /// Show available commands
     Help,
     /// Exit the TUI
     #[command(alias = "quit")]
     Exit,
+}
+
+#[derive(Debug, Subcommand)]
+enum PermissionsSubcommand {
+    /// Hot-switch the live session permission mode
+    Mode {
+        #[arg(value_enum)]
+        mode: Approval,
+    },
+    /// Revoke one live session grant by ID
+    Revoke {
+        #[arg(value_parser = nonblank)]
+        grant_id: String,
+    },
+    /// Clear all live session grants
+    Clear,
 }
 
 #[derive(Debug)]
@@ -147,6 +172,11 @@ pub(crate) enum Outcome {
         response: Box<CompactSessionResponse>,
     },
     Skills(Vec<ResourceEntry>),
+    Permissions(Box<SessionPermissionsView>),
+    GrantsRevoked {
+        grant_id: Option<String>,
+        revoked_count: usize,
+    },
     Help(String),
     ExitRequested,
 }
@@ -298,6 +328,40 @@ pub(crate) async fn execute(ctx: CommandContext, input: Input) -> anyhow::Result
                 .await?;
             return submit(&ctx, expanded.expanded_text).await;
         }
+        Slash::Permissions { action } => match action {
+            None => Outcome::Permissions(Box::new(
+                ctx.client.get_session_permissions(&ctx.session_id).await?,
+            )),
+            Some(PermissionsSubcommand::Mode { mode }) => {
+                let updated = ctx
+                    .client
+                    .update_session_permissions(
+                        &ctx.session_id,
+                        UpdateSessionPermissionsRequest {
+                            mode: Some(PermissionModeDto::from(mode)),
+                        },
+                    )
+                    .await?;
+                Outcome::Permissions(Box::new(updated))
+            }
+            Some(PermissionsSubcommand::Revoke { grant_id }) => {
+                let resp = ctx
+                    .client
+                    .revoke_session_grant(&ctx.session_id, &grant_id)
+                    .await?;
+                Outcome::GrantsRevoked {
+                    grant_id: Some(grant_id),
+                    revoked_count: resp.revoked_count,
+                }
+            }
+            Some(PermissionsSubcommand::Clear) => {
+                let resp = ctx.client.clear_session_grants(&ctx.session_id).await?;
+                Outcome::GrantsRevoked {
+                    grant_id: None,
+                    revoked_count: resp.revoked_count,
+                }
+            }
+        },
     })
 }
 
@@ -392,6 +456,12 @@ mod tests {
         assert!(Input::parse("/model claude-sonnet").is_ok());
         assert!(Input::parse("/models").is_ok());
         assert!(Input::parse("/sessions").is_ok());
+        assert!(Input::parse("/permissions").is_ok());
+        assert!(Input::parse("/permissions mode accept-edits").is_ok());
+        assert!(Input::parse("/permissions revoke grt_1").is_ok());
+        assert!(Input::parse("/permissions clear").is_ok());
+        assert!(Input::parse("/permissions revoke").is_err());
+        assert!(Input::parse("/permissions mode").is_err());
         let help = Schema::command().render_long_help().to_string();
         for command in Schema::command().get_subcommands() {
             assert!(help.contains(command.get_name()));

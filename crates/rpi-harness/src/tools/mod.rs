@@ -105,7 +105,27 @@ pub(crate) fn builtins(settings: &WorkspaceOptions) -> Vec<RegisteredTool> {
                 BuiltinTool::Edit => RegisteredTool::new(EditTool::new(cwd, limit)),
                 BuiltinTool::Write => RegisteredTool::new(WriteTool::new(cwd, limit)),
                 BuiltinTool::Bash => {
-                    RegisteredTool::new(BashTool::new(cwd, limit, settings.bash_timeout))
+                    if settings.sandbox_mode != rpi_policy::SandboxMode::Unrestricted {
+                        let runtime = settings
+                            .sandbox_runtime
+                            .clone()
+                            .unwrap_or_else(rpi_policy::default_sandbox_runtime);
+                        let profile = rpi_policy::SandboxProfileBuilder::new(
+                            settings.sandbox_mode.clone(),
+                            &cwd,
+                        )
+                        .with_default_secret_env_scrub()
+                        .build();
+                        RegisteredTool::new(BashTool::with_sandbox(
+                            cwd,
+                            limit,
+                            settings.bash_timeout,
+                            profile,
+                            runtime,
+                        ))
+                    } else {
+                        RegisteredTool::new(BashTool::new(cwd, limit, settings.bash_timeout))
+                    }
                 }
                 BuiltinTool::Grep => RegisteredTool::new(GrepTool::new(cwd, limit)),
                 BuiltinTool::Find => RegisteredTool::new(FindTool::new(cwd, limit)),

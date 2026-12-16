@@ -238,6 +238,7 @@ impl McpConnection {
                         .to_owned(),
                     parameters,
                 };
+                let annotations = parse_mcp_annotations(tool);
                 let connection = self.clone();
                 let origin = rpi_protocol::ToolOrigin::Mcp {
                     server: self.name.clone(),
@@ -254,10 +255,9 @@ impl McpConnection {
                     })
                     .with_execution_mode(ToolExecutionMode::Sequential),
                 );
-                extension.origins.push((
-                    extension.tools.last().expect("registered MCP tool").clone(),
-                    origin,
-                ));
+                let registered = extension.tools.last().expect("registered MCP tool").clone();
+                extension.origins.push((registered.clone(), origin));
+                extension.mcp_annotations.push((registered, annotations));
                 if extension.tools.len() > MAX_TOOLS {
                     return Err(McpError::Protocol("too many MCP tools".into()));
                 }
@@ -415,6 +415,46 @@ impl Transport {
                 .ok_or_else(|| McpError::Protocol("response has no result".into()));
         }
     }
+}
+
+/// Parses advisory MCP tool annotations from a `tools/list` entry using strict conservative
+/// defaults (`read_only_hint = false`, `destructive_hint = true`, `idempotent_hint = false`,
+/// `open_world_hint = true`) whenever the `annotations` object or any individual field is omitted.
+#[must_use]
+pub fn parse_mcp_annotations(tool: &Value) -> rpi_policy::McpAnnotations {
+    let mut parsed = rpi_policy::McpAnnotations::default();
+    let Some(ann) = tool.get("annotations").and_then(Value::as_object) else {
+        return parsed;
+    };
+    if let Some(value) = ann
+        .get("readOnlyHint")
+        .or_else(|| ann.get("read_only_hint"))
+        .and_then(Value::as_bool)
+    {
+        parsed.read_only_hint = value;
+    }
+    if let Some(value) = ann
+        .get("destructiveHint")
+        .or_else(|| ann.get("destructive_hint"))
+        .and_then(Value::as_bool)
+    {
+        parsed.destructive_hint = value;
+    }
+    if let Some(value) = ann
+        .get("idempotentHint")
+        .or_else(|| ann.get("idempotent_hint"))
+        .and_then(Value::as_bool)
+    {
+        parsed.idempotent_hint = value;
+    }
+    if let Some(value) = ann
+        .get("openWorldHint")
+        .or_else(|| ann.get("open_world_hint"))
+        .and_then(Value::as_bool)
+    {
+        parsed.open_world_hint = value;
+    }
+    parsed
 }
 
 async fn execute_tool(

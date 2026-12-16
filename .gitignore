@@ -9,6 +9,7 @@
 agent.local.json
 rpi.json
 **/.rpi/sessions/
+**/.rpi/policy.local.toml
 /.cargo/credentials
 /.cargo/credentials.toml
 *.pem
