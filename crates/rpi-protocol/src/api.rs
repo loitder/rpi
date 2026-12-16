@@ -353,6 +353,9 @@ pub struct UpdateSessionRequest {
     /// Archive or unarchive the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
+    /// Updated model profile identifier (permitted only while the session is idle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
     /// Updated model generation options (permitted only while the session is idle).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<ModelOptionsPatch>,
@@ -476,6 +479,29 @@ pub struct CheckoutResponse {
     pub head_item_id: Option<ItemId>,
     /// Durable commit sequence after moving the branch pointer.
     pub record_seq: Sequence,
+}
+
+/// Request body for `POST /v1/sessions/{sessionId}/skills/{name}/expand`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExpandSkillRequest {
+    /// Optional argument string appended when expanding the skill instructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+}
+
+/// Response body for `POST /v1/sessions/{sessionId}/skills/{name}/expand`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ExpandSkillResponse {
+    /// Resolved skill name.
+    pub name: String,
+    /// Path to the skill's `SKILL.md` file on disk.
+    pub path: String,
+    /// Server-expanded prompt text ready to submit as run input.
+    pub expanded_text: String,
 }
 
 /// Request body for `POST /v1/sessions/{sessionId}/runs`.

@@ -1,64 +1,149 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use rpi_ai::{ApiKind, ReasoningLevel};
-use rpi_harness::tools::BuiltinTool;
+use rpi_protocol::{ItemId, PermissionModeDto, ReasoningEffort, SessionId};
 use rpi_server::ListenAddr;
 use std::path::PathBuf;
 
-/// Local coding sessions with persistent history and interactive control.
+/// Coding agent CLI with full-screen TUI, headless runner, and control-plane server.
 #[derive(Debug, Parser)]
 #[command(
     name = "rpi",
     version,
-    after_help = "Text entered during a run steers it; /follow-up queues input.\nExit status: 0 completed, 1 failed, 2 invalid arguments, 130 cancelled.\nLocal tools run with your user permissions; cwd is not a sandbox."
+    after_help = "Exit status: 0 completed, 1 failed, 2 invalid arguments, 130 cancelled.\nLocal tools run with your user permissions; cwd is not a sandbox."
 )]
 pub(crate) struct Args {
-    /// Optional subcommand (for example `rpi serve` or `rpi serve openapi`)
+    /// Optional subcommand (`run`, `attach`, `serve`, `session`)
     #[command(subcommand)]
     pub command: Option<SubCommand>,
-    /// Run one task and print its final answer
-    #[arg(short = 'p', long = "print", value_parser = nonblank)]
-    pub prompt: Option<String>,
-    /// Resume a saved session ID
-    #[arg(long, value_parser = nonblank)]
-    pub resume: Option<String>,
-    /// Session logs (default: `<cwd>/.rpi/sessions`)
+    /// Connection and local host options (used by default TUI mode)
+    #[command(flatten)]
+    pub connect: ConnectArgs,
+    /// Session creation and selection options (used by default TUI mode)
+    #[command(flatten)]
+    pub session: SessionArgs,
+}
+
+/// Orthogonal top-level subcommands.
+#[derive(Debug, Subcommand)]
+pub(crate) enum SubCommand {
+    /// Run a single prompt headlessly (suitable for scripts, pipes, and CI)
+    Run(RunSubcommand),
+    /// Attach the full-screen TUI to an existing `rpi-server` (`http://`, `https://`, or `unix://`)
+    Attach(AttachArgs),
+    /// Start the unified HTTP REST + SSE control-plane server or export its OpenAPI 3.1 contract
+    Serve(ServeArgs),
+    /// Manage persisted and loaded sessions via the control plane
+    Session(SessionSubcommand),
+}
+
+/// Connection and local embedded-host options shared by `rpi`, `rpi run`, and `rpi session`.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub(crate) struct ConnectArgs {
+    /// Remote `rpi-server` endpoint (`http://`, `https://`, or `unix://`); local embedded when omitted
+    #[arg(long, env = "RPI_SERVER", value_parser = nonblank)]
+    pub server: Option<String>,
+    /// Bearer token for authenticating with `--server`
+    #[arg(long, env = "RPI_SERVER_TOKEN", value_parser = nonblank)]
+    pub token: Option<String>,
+    /// Working directory for sessions (default: current directory)
+    #[arg(short = 'C', long)]
+    pub cwd: Option<PathBuf>,
+    /// Path to `rpi.json` configuration file (local embedded mode only)
+    #[arg(long, env = "RPI_CONFIG")]
+    pub config: Option<PathBuf>,
+    /// Persisted session log directory (local embedded mode only; default: `<cwd>/.rpi/sessions`)
     #[arg(long)]
     pub session_dir: Option<PathBuf>,
-    /// Emit newline-delimited JSON events on stdout
+}
+
+/// Session selection and initial option overrides shared by `rpi`, `rpi run`, and `rpi attach`.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub(crate) struct SessionArgs {
+    /// Resume an existing session by ID (`ses_*`)
+    #[arg(
+        short = 'r',
+        long,
+        value_name = "SESSION_ID",
+        value_parser = nonblank,
+        conflicts_with = "continue_session"
+    )]
+    pub resume: Option<String>,
+    /// Continue the most recently updated session in the current working directory
+    #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
+    pub continue_session: bool,
+    /// Model profile identifier configured on the server or in `rpi.json`
+    #[arg(short = 'm', long, value_name = "MODEL_ID", value_parser = nonblank)]
+    pub model: Option<String>,
+    /// Model reasoning effort: low, medium, or high
+    #[arg(long, value_enum)]
+    pub reasoning: Option<Reasoning>,
+    /// Maximum model-inference + tool steps per run
+    #[arg(long, value_parser = positive::<usize>)]
+    pub max_steps: Option<usize>,
+    /// Tool approval policy: ask, never, or auto-approve
+    #[arg(long, value_enum)]
+    pub approval: Option<Approval>,
+}
+
+/// Arguments for `rpi run`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct RunSubcommand {
+    #[command(flatten)]
+    pub connect: ConnectArgs,
+    #[command(flatten)]
+    pub session: SessionArgs,
+    #[command(flatten)]
+    pub run: RunArgs,
+}
+
+/// Execution and output options specific to `rpi run`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct RunArgs {
+    /// Prompt text to execute (pass `-` or omit with piped stdin to read from stdin)
+    pub prompt: Option<String>,
+    /// Emit newline-delimited raw `rpi_protocol::ServerEvent` JSON frames on stdout
     #[arg(long)]
     pub json: bool,
-    /// Full-screen interface (requires terminal stdin and stdout)
-    #[arg(long, conflicts_with_all = ["json", "prompt"])]
-    pub tui: bool,
-    #[command(flatten)]
-    pub overrides: Overrides,
-    /// Show tool progress, thinking, and per-step usage on stderr
+    /// Show reasoning, tool details, and per-step token usage on stderr
     #[arg(short, long)]
     pub verbose: bool,
 }
 
-#[derive(Debug, Subcommand)]
-pub(crate) enum SubCommand {
-    /// Start the unified HTTP REST + SSE control-plane server or export its OpenAPI 3.1 contract
-    Serve(ServeArgs),
+/// Arguments for `rpi attach <TARGET>`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct AttachArgs {
+    /// Remote `rpi-server` endpoint (`http://`, `https://`, or `unix://`)
+    #[arg(value_name = "TARGET", value_parser = nonblank)]
+    pub target: String,
+    /// Bearer token for authenticating with the server
+    #[arg(long, env = "RPI_SERVER_TOKEN", value_parser = nonblank)]
+    pub token: Option<String>,
+    /// Working directory for newly created or continued sessions
+    #[arg(short = 'C', long)]
+    pub cwd: Option<PathBuf>,
+    #[command(flatten)]
+    pub session: SessionArgs,
 }
 
+/// Arguments for `rpi serve`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct ServeArgs {
     /// Server utility subcommand (for example `rpi serve openapi`)
     #[command(subcommand)]
     pub command: Option<ServeCommand>,
-    /// Listen address (`127.0.0.1:4096` or `unix:///path/to/rpi.sock`)
-    #[arg(long, default_value = "127.0.0.1:4096")]
-    pub listen: ListenAddr,
-    /// JSON configuration (default: `<cwd>/agent.local.json`)
+    /// Listen address (`host:port` or `unix:///path/to/rpi.sock`)
     #[arg(long)]
+    pub listen: Option<ListenAddr>,
+    /// Path to `rpi.json` configuration file
+    #[arg(long, env = "RPI_CONFIG")]
     pub config: Option<PathBuf>,
     /// Default workspace directory (default: current directory)
-    #[arg(long)]
+    #[arg(short = 'C', long)]
     pub cwd: Option<PathBuf>,
-    /// Bearer token for `/v1/*` and `/openapi.json` (mandatory on non-loopback TCP; falls back to `RPI_SERVER_TOKEN`)
+    /// Session logs directory (default: `<cwd>/.rpi/sessions`)
     #[arg(long)]
+    pub session_dir: Option<PathBuf>,
+    /// Bearer token for `/v1/*` and `/openapi.json` (mandatory on non-loopback TCP)
+    #[arg(long, env = "RPI_SERVER_TOKEN")]
     pub token: Option<String>,
     /// Allowed workspace root directories (repeatable or comma-separated)
     #[arg(long = "allowed-roots", value_delimiter = ',')]
@@ -69,14 +154,12 @@ pub(crate) struct ServeArgs {
     /// Unload idle sessions with zero active SSE subscribers after N seconds
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub idle_unload_seconds: Option<u64>,
-    /// Session logs directory (default: `<cwd>/.rpi/sessions`)
-    #[arg(long)]
-    pub session_dir: Option<PathBuf>,
     /// Allow clients to request `auto_approve` permission mode
     #[arg(long)]
     pub allow_auto_approve: bool,
 }
 
+/// Utility subcommands under `rpi serve`.
 #[derive(Debug, Subcommand)]
 pub(crate) enum ServeCommand {
     /// Export the OpenAPI 3.1 JSON specification without starting a server
@@ -87,76 +170,70 @@ pub(crate) enum ServeCommand {
     },
 }
 
+/// Arguments for `rpi session`.
 #[derive(Debug, clap::Args)]
-pub(crate) struct Overrides {
-    /// Tool approvals: ask, never, or explicit default auto-approval
-    #[arg(long, value_enum)]
-    pub approval: Option<Approval>,
-    /// Workspace directory (default: current directory)
-    #[arg(long)]
-    pub cwd: Option<PathBuf>,
-    /// JSON configuration (default: `<cwd>/agent.local.json`)
-    #[arg(long)]
-    pub config: Option<PathBuf>,
-    /// Override configured model
-    #[arg(long)]
-    pub model: Option<String>,
-    /// Override configured endpoint
-    #[arg(long)]
-    pub base_url: Option<String>,
-    /// Override configured API protocol
-    #[arg(long, value_enum)]
-    pub api: Option<Api>,
-    /// Override maximum response tokens
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-    pub max_tokens: Option<u32>,
-    /// Model reasoning effort: low, medium, or high
-    #[arg(long, value_enum)]
-    pub reasoning: Option<Reasoning>,
-    /// Maximum model-inference + tool steps per run (default: 32)
-    #[arg(long, value_parser = positive::<usize>)]
-    pub max_steps: Option<usize>,
-    /// Retry transient model failures up to N times per step (default: 0)
-    #[arg(long)]
-    pub model_retries: Option<usize>,
-    /// Maximum seconds per shell command (default: 120)
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
-    pub bash_timeout: Option<u64>,
-    /// Builtins: read,edit,write,bash,grep,find,ls; empty disables all
-    #[arg(long, value_parser = tools)]
-    pub tools: Option<Tools>,
+pub(crate) struct SessionSubcommand {
+    #[command(flatten)]
+    pub connect: ConnectArgs,
+    #[command(subcommand)]
+    pub action: SessionAction,
 }
 
-pub(crate) struct Launch {
-    pub mode: Mode,
-    pub overrides: Overrides,
-    pub resume: Option<String>,
-    pub session_dir: Option<PathBuf>,
+/// Control-plane session management actions under `rpi session`.
+#[derive(Debug, Subcommand)]
+pub(crate) enum SessionAction {
+    /// List sessions (excludes archived sessions by default)
+    Ls {
+        /// Include archived sessions
+        #[arg(long)]
+        all: bool,
+        /// Emit raw `ListPage<Session>` JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the authoritative snapshot of a session
+    Show {
+        /// Session identifier (`ses_*`)
+        session_id: SessionId,
+        /// Emit raw `Session` JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fork a persisted session into a new independent child session
+    Fork {
+        /// Source session identifier (`ses_*`)
+        session_id: SessionId,
+        /// Inclusive item boundary to fork from (`itm_*`; defaults to active head)
+        #[arg(long, value_name = "ITEM_ID")]
+        from: Option<ItemId>,
+        /// Optional title for the forked session
+        #[arg(long)]
+        title: Option<String>,
+        /// Emit raw `Session` JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close and unload a loaded session
+    Close {
+        /// Session identifier (`ses_*`)
+        session_id: SessionId,
+        /// Force cancellation of an active run before closing
+        #[arg(long)]
+        force: bool,
+        /// Emit raw `CloseSessionResponse` JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub(crate) enum Api {
-    OpenaiChat,
-    AnthropicMessages,
-}
-
-impl From<Api> for ApiKind {
-    fn from(api: Api) -> Self {
-        match api {
-            Api::OpenaiChat => Self::OpenAiChat,
-            Api::AnthropicMessages => Self::AnthropicMessages,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Reasoning {
     Low,
     Medium,
     High,
 }
 
-impl From<Reasoning> for ReasoningLevel {
+impl From<Reasoning> for ReasoningEffort {
     fn from(level: Reasoning) -> Self {
         match level {
             Reasoning::Low => Self::Low,
@@ -166,40 +243,19 @@ impl From<Reasoning> for ReasoningLevel {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Output {
-    pub json: bool,
-    pub verbose: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Approval {
+    Ask,
+    Never,
+    AutoApprove,
 }
 
-#[derive(Debug)]
-pub(crate) enum Mode {
-    Print { prompt: String, output: Output },
-    Lines { output: Output, interactive: bool },
-    Tui,
-}
-
-impl Args {
-    pub fn launch(self, interactive: bool) -> Launch {
-        let output = Output {
-            json: self.json,
-            verbose: self.verbose,
-        };
-        let mode = if let Some(prompt) = self.prompt {
-            Mode::Print { prompt, output }
-        } else if self.tui {
-            Mode::Tui
-        } else {
-            Mode::Lines {
-                output,
-                interactive,
-            }
-        };
-        Launch {
-            mode,
-            overrides: self.overrides,
-            resume: self.resume,
-            session_dir: self.session_dir,
+impl From<Approval> for PermissionModeDto {
+    fn from(value: Approval) -> Self {
+        match value {
+            Approval::Ask => Self::Ask,
+            Approval::Never => Self::Never,
+            Approval::AutoApprove => Self::AutoApprove,
         }
     }
 }
@@ -219,97 +275,145 @@ fn positive<T: std::str::FromStr + Default + PartialEq>(text: &str) -> Result<T,
         .ok_or_else(|| "requires a positive integer".into())
 }
 
-// A wrapper is necessary because clap treats Vec<T> as repeated individual values.
-#[derive(Debug, Clone)]
-pub(crate) struct Tools(pub Vec<BuiltinTool>);
-
-fn tools(text: &str) -> Result<Tools, String> {
-    let mut tools = Vec::new();
-    for name in text
-        .split(',')
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-    {
-        let tool =
-            serde_json::from_value(serde_json::Value::String(name.into())).map_err(|_| {
-                format!("unknown builtin tool: {name}; use read,edit,write,bash,grep,find,ls")
-            })?;
-        if tools.contains(&tool) {
-            return Err("--tools must not contain duplicate names".into());
-        }
-        tools.push(tool);
-    }
-    Ok(Tools(tools))
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub(crate) enum Approval {
-    Ask,
-    Never,
-    AutoApprove,
-}
-
-impl From<Approval> for rpi_harness::ApprovalMode {
-    fn from(value: Approval) -> Self {
-        match value {
-            Approval::Ask => Self::Ask,
-            Approval::Never => Self::Never,
-            Approval::AutoApprove => Self::AutoApprove,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn overrides_remain_optional_and_tools_accept_empty_or_trimmed_sets() {
-        let args = Args::try_parse_from(["rpi"]).unwrap();
-        assert!(
-            args.overrides.api.is_none()
-                && args.overrides.max_tokens.is_none()
-                && args.overrides.reasoning.is_none()
-                && args.overrides.model_retries.is_none()
-        );
-        assert!(
-            args.overrides.tools.is_none()
-                && args.overrides.max_steps.is_none()
-                && args.overrides.bash_timeout.is_none()
-        );
-        let args = Args::try_parse_from([
+    fn parses_five_orthogonal_entrypoints_cleanly() {
+        // 1. Default TUI
+        let tui = Args::try_parse_from(["rpi", "-c", "-m", "claude-sonnet"]).unwrap();
+        assert!(tui.command.is_none());
+        assert!(tui.session.continue_session);
+        assert_eq!(tui.session.model.as_deref(), Some("claude-sonnet"));
+
+        // 2. Headless run
+        let run = Args::try_parse_from([
             "rpi",
-            "--tools=",
-            "--model-retries=0",
-            "--reasoning=medium",
-            "--max-steps=12",
+            "run",
+            "--server",
+            "http://127.0.0.1:4096",
+            "--token",
+            "tok",
+            "--json",
+            "-v",
+            "--approval",
+            "auto-approve",
+            "fix the bug",
         ])
         .unwrap();
-        assert!(args.overrides.tools.unwrap().0.is_empty());
-        assert_eq!(args.overrides.model_retries, Some(0));
-        assert!(matches!(args.overrides.reasoning, Some(Reasoning::Medium)));
-        assert_eq!(args.overrides.max_steps, Some(12));
-        let args = Args::try_parse_from(["rpi", "--tools", " read, bash,ls "]).unwrap();
-        assert_eq!(args.overrides.tools.unwrap().0.len(), 3);
+        let Some(SubCommand::Run(run)) = run.command else {
+            panic!("expected run subcommand");
+        };
+        assert_eq!(run.connect.server.as_deref(), Some("http://127.0.0.1:4096"));
+        assert_eq!(run.connect.token.as_deref(), Some("tok"));
+        assert!(run.run.json);
+        assert!(run.run.verbose);
+        assert_eq!(run.session.approval, Some(Approval::AutoApprove));
+        assert_eq!(run.run.prompt.as_deref(), Some("fix the bug"));
+
+        // 3. Attach
+        let attach = Args::try_parse_from([
+            "rpi",
+            "attach",
+            "unix:///tmp/rpi.sock",
+            "-r",
+            "ses_01",
+            "--token",
+            "tok",
+        ])
+        .unwrap();
+        let Some(SubCommand::Attach(attach)) = attach.command else {
+            panic!("expected attach subcommand");
+        };
+        assert_eq!(attach.target, "unix:///tmp/rpi.sock");
+        assert_eq!(attach.session.resume.as_deref(), Some("ses_01"));
+        assert_eq!(attach.token.as_deref(), Some("tok"));
+
+        // 4. Serve + openapi
+        let serve = Args::try_parse_from([
+            "rpi",
+            "serve",
+            "--listen",
+            "unix:///tmp/rpi.sock",
+            "--allow-auto-approve",
+        ])
+        .unwrap();
+        let Some(SubCommand::Serve(serve)) = serve.command else {
+            panic!("expected serve subcommand");
+        };
+        assert_eq!(
+            serve.listen,
+            Some(ListenAddr::Unix(PathBuf::from("/tmp/rpi.sock")))
+        );
+        assert!(serve.allow_auto_approve);
+
+        let openapi =
+            Args::try_parse_from(["rpi", "serve", "openapi", "--out", "openapi.json"]).unwrap();
+        let Some(SubCommand::Serve(ServeArgs {
+            command: Some(ServeCommand::Openapi { out }),
+            ..
+        })) = openapi.command
+        else {
+            panic!("expected serve openapi");
+        };
+        assert_eq!(out, Some(PathBuf::from("openapi.json")));
+
+        // 5. Session management
+        let session = Args::try_parse_from([
+            "rpi",
+            "session",
+            "--server",
+            "http://127.0.0.1:4096",
+            "fork",
+            "ses_01",
+            "--from",
+            "itm_000001",
+            "--title",
+            "branch-a",
+            "--json",
+        ])
+        .unwrap();
+        let Some(SubCommand::Session(session)) = session.command else {
+            panic!("expected session subcommand");
+        };
+        assert_eq!(
+            session.connect.server.as_deref(),
+            Some("http://127.0.0.1:4096")
+        );
+        match session.action {
+            SessionAction::Fork {
+                session_id,
+                from,
+                title,
+                json,
+            } => {
+                assert_eq!(session_id.as_str(), "ses_01");
+                assert_eq!(from.as_ref().map(ItemId::as_str), Some("itm_000001"));
+                assert_eq!(title.as_deref(), Some("branch-a"));
+                assert!(json);
+            }
+            other => panic!("unexpected session action: {other:?}"),
+        }
     }
 
     #[test]
-    fn invalid_values_conflicts_and_repeated_scalars_are_argument_errors() {
+    fn resume_and_continue_conflict_and_legacy_flags_are_rejected_with_exit_code_2() {
         for flags in [
-            vec!["--max-tokens=0"],
-            vec!["--max-tokens=4294967296"],
+            vec!["-r", "ses_01", "-c"],
+            vec!["run", "-r", "ses_01", "--continue", "hi"],
+            vec!["attach", "http://127.0.0.1:4096", "-r", "ses_01", "-c"],
+            vec!["--tui"],
+            vec!["-p", "hello"],
+            vec!["--print", "hello"],
+            vec!["--api", "openai-chat"],
+            vec!["--base-url", "http://127.0.0.1:8000/v1"],
+            vec!["--max-tokens", "128"],
+            vec!["--model-retries", "2"],
+            vec!["--bash-timeout", "30"],
+            vec!["--tools", "read"],
             vec!["--max-steps=0"],
-            vec!["--max-steps=-1"],
-            vec!["--bash-timeout=0"],
-            vec!["--model-retries=-1"],
-            vec!["--resume=  "],
-            vec!["--print=\n"],
-            vec!["--tools=read,read"],
-            vec!["--tools=unknown"],
-            vec!["--model=one", "--model=two"],
-            vec!["--tools=read", "--tools=bash"],
-            vec!["--tui", "--json"],
-            vec!["--tui", "--print=task"],
+            vec!["--resume=   "],
         ] {
             let error = Args::try_parse_from(std::iter::once("rpi").chain(flags.iter().copied()))
                 .unwrap_err();
@@ -332,8 +436,8 @@ mod tests {
             path.clone(),
         ])
         .unwrap();
-        assert_eq!(args.overrides.cwd, Some(PathBuf::from(&path)));
-        assert_eq!(args.overrides.config, Some(PathBuf::from(&path)));
-        assert_eq!(args.session_dir, Some(PathBuf::from(path)));
+        assert_eq!(args.connect.cwd, Some(PathBuf::from(&path)));
+        assert_eq!(args.connect.config, Some(PathBuf::from(&path)));
+        assert_eq!(args.connect.session_dir, Some(PathBuf::from(path)));
     }
 }

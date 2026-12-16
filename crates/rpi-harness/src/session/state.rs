@@ -1237,11 +1237,15 @@ impl SessionState {
                 title,
                 metadata,
                 archived_at,
+                model,
                 updated_at,
             } => {
                 self.title = title;
                 self.metadata = metadata;
                 self.archived_at = archived_at;
+                if let Some(model) = model {
+                    self.model = model;
+                }
                 self.updated_at = updated_at;
             }
             Fact::RunAccepted {

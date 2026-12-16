@@ -1653,6 +1653,7 @@ fn validate_openapi_3_1_document(doc: &Value) {
         "/v1/sessions/{sessionId}/close",
         "/v1/sessions/{sessionId}/fork",
         "/v1/sessions/{sessionId}/resources",
+        "/v1/sessions/{sessionId}/skills/{name}/expand",
         "/v1/sessions/{sessionId}/items",
         "/v1/sessions/{sessionId}/compact",
         "/v1/sessions/{sessionId}/tree",
@@ -1709,12 +1710,20 @@ fn validate_openapi_3_1_document(doc: &Value) {
         "ApiErrorBody",
         "PublicConfig",
         "ModelInfo",
+        "ExpandSkillRequest",
+        "ExpandSkillResponse",
     ] {
         assert!(
             schemas.contains_key(required_schema),
             "missing required schema `{required_schema}`"
         );
     }
+
+    let raw_openapi = serde_json::to_string(doc).unwrap();
+    assert!(
+        !raw_openapi.contains("promptTemplates"),
+        "OpenAPI document must not contain removed promptTemplates field"
+    );
 
     // Verify bearer security scheme is declared.
     assert!(
@@ -1812,6 +1821,7 @@ async fn scenario_7_patch_resources_compaction_checkout_cancel_and_error_envelop
             title: Some("Updated Title".into()),
             metadata: Some(meta),
             archived: Some(false),
+            model_id: None,
             options: None,
         })
         .send()
@@ -1971,6 +1981,310 @@ async fn scenario_7_patch_resources_compaction_checkout_cancel_and_error_envelop
     assert_eq!(ready_down.status(), 503);
     let down_env: ApiErrorEnvelope = ready_down.json().await.unwrap();
     assert_eq!(down_env.error.code, "server_shutting_down");
+
+    server.stop().await;
+}
+
+// =============================================================================
+// Scenario 8: Skill Expansion (Loaded & Unloaded) and Idle Atomic Model Switching
+// =============================================================================
+
+#[tokio::test]
+async fn scenario_8_skill_expand_and_idle_atomic_model_switching() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("ws");
+    let sessions = tmp.path().join("sessions");
+    let skill_dir = workspace.join(".agents/skills/review");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\ndescription: Code review checklist\n---\n\nCheck invariants carefully.\n",
+    )
+    .unwrap();
+
+    // Build two distinct models backed by separate scripted adapters
+    let adapter_a = ScriptedAdapter::new(
+        ApiKind::OpenAiChat,
+        vec![text_only_script(&["from model A"], 10, 5)],
+    );
+    let mut model_a = Model::new("provider-a", "model-a", ApiKind::OpenAiChat);
+    model_a.capabilities.tool_calling = true;
+    let client_a = Client::builder()
+        .provider(ProviderOptions::new(
+            "provider-a",
+            "http://localhost/v1",
+            Auth::None,
+        ))
+        .model(model_a.clone())
+        .adapter(adapter_a.clone())
+        .build()
+        .unwrap();
+
+    let gate = Arc::new(Notify::new());
+    let mut blocking_script = vec![ScriptStep::Barrier(Arc::clone(&gate))];
+    blocking_script.extend(text_only_script(&["unblocked B"], 10, 5));
+    let adapter_b = ScriptedAdapter::new(
+        ApiKind::OpenAiChat,
+        vec![text_only_script(&["from model B"], 15, 7), blocking_script],
+    );
+    let mut model_b = Model::new("provider-b", "model-b", ApiKind::OpenAiChat);
+    model_b.capabilities.tool_calling = true;
+    let client_b = Client::builder()
+        .provider(ProviderOptions::new(
+            "provider-b",
+            "http://localhost/v1",
+            Auth::None,
+        ))
+        .model(model_b.clone())
+        .adapter(adapter_b.clone())
+        .build()
+        .unwrap();
+
+    let mut registry = ModelRegistry::new();
+    registry.register(ModelProfile::new(model_a, client_a).as_default());
+    registry.register(ModelProfile::new(model_b, client_b));
+
+    let server = RunningServer::start(loopback_config(&workspace, &sessions), registry).await;
+    let http = reqwest::Client::new();
+
+    // Create a persisted session on default model-a
+    let session: Session = http
+        .post(format!("{}/v1/sessions", server.base_url))
+        .json(&CreateSessionRequest::default())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = session.id.clone();
+    assert_eq!(session.model.id, "model-a");
+
+    // 1. Expand skill while loaded (with arguments and without body)
+    let expand_resp: rpi_protocol::ExpandSkillResponse = http
+        .post(format!(
+            "{}/v1/sessions/{sid}/skills/review/expand",
+            server.base_url
+        ))
+        .json(&rpi_protocol::ExpandSkillRequest {
+            arguments: Some("src/main.rs".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(expand_resp.name, "review");
+    assert!(expand_resp.path.ends_with("SKILL.md"));
+    assert!(
+        expand_resp
+            .expanded_text
+            .contains("Check invariants carefully.")
+    );
+    assert!(expand_resp.expanded_text.ends_with("\n\nsrc/main.rs"));
+
+    let expand_no_body = http
+        .post(format!(
+            "{}/v1/sessions/{sid}/skills/review/expand",
+            server.base_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expand_no_body.status(), 200);
+    let expand_empty: rpi_protocol::ExpandSkillResponse = expand_no_body.json().await.unwrap();
+    assert!(
+        expand_empty
+            .expanded_text
+            .contains("Check invariants carefully.")
+    );
+    assert!(!expand_empty.expanded_text.contains("src/main.rs"));
+
+    // Unknown skill -> 404 skill_not_found
+    let missing_skill = http
+        .post(format!(
+            "{}/v1/sessions/{sid}/skills/does-not-exist/expand",
+            server.base_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_skill.status(), 404);
+    let missing_env: ApiErrorEnvelope = missing_skill.json().await.unwrap();
+    assert_eq!(missing_env.error.code, "skill_not_found");
+
+    // 2. Subscribe to session events and atomically switch model while idle
+    let mut stream = server.core.subscribe_session(&sid, None).await.unwrap();
+    let _connected = stream.next().await.unwrap();
+
+    // Unknown model -> 404 model_not_found
+    let bad_model = http
+        .patch(format!("{}/v1/sessions/{sid}", server.base_url))
+        .json(&rpi_protocol::UpdateSessionRequest {
+            model_id: Some("unknown-model".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_model.status(), 404);
+    let bad_model_env: ApiErrorEnvelope = bad_model.json().await.unwrap();
+    assert_eq!(bad_model_env.error.code, "model_not_found");
+
+    // Valid switch to model-b while idle -> 200 + session.updated event
+    let switched: Session = http
+        .patch(format!("{}/v1/sessions/{sid}", server.base_url))
+        .json(&rpi_protocol::UpdateSessionRequest {
+            model_id: Some("model-b".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(switched.model.id, "model-b");
+    assert_eq!(switched.model.provider.as_deref(), Some("provider-b"));
+
+    let updated_evt = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap();
+    match updated_evt.payload {
+        ServerEventPayload::SessionUpdated { session } => {
+            assert_eq!(session.model.id, "model-b");
+        }
+        other => panic!("expected session.updated, got {other:?}"),
+    }
+
+    // Next run routes to model-b
+    let run1: Run = http
+        .post(format!("{}/v1/sessions/{sid}/runs", server.base_url))
+        .json(&StartRunRequest {
+            input: Input::text("hello B"),
+            max_steps: None,
+            options: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let done1: Run = http
+        .get(format!(
+            "{}/v1/sessions/{sid}/runs/{}/wait?timeoutMs=5000",
+            server.base_url, run1.id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(done1.status, RunStatus::Completed);
+    assert_eq!(done1.output_text.as_deref(), Some("from model B"));
+    assert_eq!(adapter_a.calls(), 0);
+    assert_eq!(adapter_b.calls(), 1);
+
+    // 3. While busy, PATCH { modelId } returns 409 session_busy
+    let run2: Run = http
+        .post(format!("{}/v1/sessions/{sid}/runs", server.base_url))
+        .json(&StartRunRequest {
+            input: Input::text("block B"),
+            max_steps: None,
+            options: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while adapter_b.calls() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let busy_resp = http
+        .patch(format!("{}/v1/sessions/{sid}", server.base_url))
+        .json(&rpi_protocol::UpdateSessionRequest {
+            model_id: Some("model-a".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(busy_resp.status(), 409);
+    let busy_env: ApiErrorEnvelope = busy_resp.json().await.unwrap();
+    assert_eq!(busy_env.error.code, "session_busy");
+
+    // Cancel blocking run and close session
+    let _ = http
+        .post(format!(
+            "{}/v1/sessions/{sid}/runs/{}/cancel",
+            server.base_url, run2.id
+        ))
+        .send()
+        .await
+        .unwrap();
+    let _ = http
+        .get(format!(
+            "{}/v1/sessions/{sid}/runs/{}/wait?timeoutMs=5000",
+            server.base_url, run2.id
+        ))
+        .send()
+        .await
+        .unwrap();
+    drop(stream);
+
+    let close_resp = http
+        .post(format!("{}/v1/sessions/{sid}/close", server.base_url))
+        .json(&CloseSessionRequest { force: true })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(close_resp.status(), 200);
+
+    // 4. Expand skill on UNLOADED session must succeed without loading the session
+    let unloaded_expand: rpi_protocol::ExpandSkillResponse = http
+        .post(format!(
+            "{}/v1/sessions/{sid}/skills/review/expand",
+            server.base_url
+        ))
+        .json(&rpi_protocol::ExpandSkillRequest {
+            arguments: Some("unloaded-arg".into()),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unloaded_expand.name, "review");
+    assert!(unloaded_expand.expanded_text.ends_with("\n\nunloaded-arg"));
+
+    let snapshot_after: Session = http
+        .get(format!("{}/v1/sessions/{sid}", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !snapshot_after.loaded,
+        "expand_skill on unloaded session must not load the session"
+    );
+    assert_eq!(
+        snapshot_after.model.id, "model-b",
+        "persisted session must retain switched model"
+    );
 
     server.stop().await;
 }

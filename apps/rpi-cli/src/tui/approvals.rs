@@ -1,9 +1,9 @@
 //! Snapshot-driven inline approval card, with explicit selection and confirmation.
 use super::{
+    approval_fmt as approval,
     input::{Action, Editor},
     view::{ACCENT, MUTED},
 };
-use crate::approval;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui::{
     Frame,

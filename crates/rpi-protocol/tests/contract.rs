@@ -6,17 +6,17 @@ use rpi_protocol::{
     ArchivedFilter, CheckoutRequest, CheckoutResponse, ClearInputsResponse, CloseSessionRequest,
     CloseSessionResponse, CompactSessionRequest, CompactSessionResponse, ContentPart,
     CreateSessionRequest, EnqueueInputRequest, EnqueueInputResponse, ErrorCode, ErrorType,
-    EventEnvelope, ForkSessionRequest, HealthResponse, IncompleteDetails, IncompleteReason, Input,
-    InputDelivery, Item, ItemDelta, ItemId, ItemStatus, ListMeta, ListPage, MessagePhase,
-    ModelCapabilitiesDto, ModelInfo, ModelOptionsPatch, OpenSessionRequest, OpenSessionResponse,
-    ParseIdError, ParseSequenceError, ParseTimestampError, PermissionEffectDto, PermissionModeDto,
-    PermissionRuleDto, PermissionsConfigDto, PersistenceMode, PublicConfig, ReadyResponse,
-    ReasoningEffort, RecoverySummary, RequiredAction, ResourceEntry, ResourceMatcherDto,
-    ResyncReason, Run, RunId, RunStatus, Sequence, ServerEvent, ServerEventPayload, ServerInfo,
-    Session, SessionCloseReason, SessionId, SessionModelRef, SessionResources, SessionScopeFilter,
-    SessionStatus, SessionTreeNode, SessionTreeView, SortOrder, StartRunRequest, StepFinishReason,
-    StepStatus, StepSummary, Timestamp, ToolDeclaration, ToolOrigin, ToolSelectorDto,
-    UpdateSessionRequest, Usage,
+    EventEnvelope, ExpandSkillRequest, ExpandSkillResponse, ForkSessionRequest, HealthResponse,
+    IncompleteDetails, IncompleteReason, Input, InputDelivery, Item, ItemDelta, ItemId, ItemStatus,
+    ListMeta, ListPage, MessagePhase, ModelCapabilitiesDto, ModelInfo, ModelOptionsPatch,
+    OpenSessionRequest, OpenSessionResponse, ParseIdError, ParseSequenceError, ParseTimestampError,
+    PermissionEffectDto, PermissionModeDto, PermissionRuleDto, PermissionsConfigDto,
+    PersistenceMode, PublicConfig, ReadyResponse, ReasoningEffort, RecoverySummary, RequiredAction,
+    ResourceEntry, ResourceMatcherDto, ResyncReason, Run, RunId, RunStatus, Sequence, ServerEvent,
+    ServerEventPayload, ServerInfo, Session, SessionCloseReason, SessionId, SessionModelRef,
+    SessionResources, SessionScopeFilter, SessionStatus, SessionTreeNode, SessionTreeView,
+    SortOrder, StartRunRequest, StepFinishReason, StepStatus, StepSummary, Timestamp,
+    ToolDeclaration, ToolOrigin, ToolSelectorDto, UpdateSessionRequest, Usage,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -847,7 +847,7 @@ fn all_sixteen_server_events_flatten_envelope_and_match_sse_names() {
 }
 
 #[test]
-fn error_codes_cover_all_twenty_eight_design_codes_and_envelope_round_trips() {
+fn error_codes_cover_all_design_codes_and_envelope_round_trips() {
     let cases = [
         (
             ErrorCode::MalformedJson,
@@ -936,6 +936,13 @@ fn error_codes_cover_all_twenty_eight_design_codes_and_envelope_round_trips() {
         (
             ErrorCode::ModelNotFound,
             "model_not_found",
+            ErrorType::NotFoundError,
+            404,
+            false,
+        ),
+        (
+            ErrorCode::SkillNotFound,
+            "skill_not_found",
             ErrorType::NotFoundError,
             404,
             false,
@@ -1047,7 +1054,7 @@ fn error_codes_cover_all_twenty_eight_design_codes_and_envelope_round_trips() {
         ),
     ];
 
-    assert_eq!(cases.len(), 28);
+    assert_eq!(cases.len(), 29);
     for (code, wire, err_type, status, retryable) in cases {
         assert_eq!(code.as_str(), wire);
         assert_eq!(wire.parse::<ErrorCode>().unwrap(), code);
@@ -1253,7 +1260,6 @@ fn api_dtos_tree_and_resources_round_trip_in_camel_case() {
             path: "/workspace/rpi/.agents/skills/rpi-rust-style/SKILL.md".into(),
             description: Some("Rust style rules".into()),
         }],
-        prompt_templates: vec![],
         tools: vec![ToolDeclaration {
             name: "read".into(),
             origin: ToolOrigin::Builtin,
@@ -1261,6 +1267,11 @@ fn api_dtos_tree_and_resources_round_trip_in_camel_case() {
             parameters: Some(json!({ "type": "object" })),
         }],
     };
+    let resources_json = serde_json::to_value(&resources).unwrap();
+    assert!(
+        resources_json.get("promptTemplates").is_none(),
+        "SessionResources must not serialize promptTemplates"
+    );
 
     assert_eq!(
         serde_json::from_value::<HealthResponse>(serde_json::to_value(&health).unwrap()).unwrap(),
@@ -1339,6 +1350,49 @@ fn api_dtos_tree_and_resources_round_trip_in_camel_case() {
     assert_eq!(
         serde_json::from_value::<UpdateSessionRequest>(json!({})).unwrap(),
         UpdateSessionRequest::default()
+    );
+    let update_with_model = UpdateSessionRequest {
+        title: Some("Switched".into()),
+        metadata: None,
+        archived: None,
+        model_id: Some("local-qwen".into()),
+        options: Some(ModelOptionsPatch {
+            temperature: Some(0.1),
+            max_tokens: None,
+            reasoning: None,
+        }),
+    };
+    let update_json = serde_json::to_value(&update_with_model).unwrap();
+    assert_eq!(update_json["modelId"], "local-qwen");
+    assert_eq!(
+        serde_json::from_value::<UpdateSessionRequest>(update_json).unwrap(),
+        update_with_model
+    );
+
+    let expand_req = ExpandSkillRequest {
+        arguments: Some("src/main.rs".into()),
+    };
+    let expand_req_json = serde_json::to_value(&expand_req).unwrap();
+    assert_eq!(expand_req_json, json!({ "arguments": "src/main.rs" }));
+    assert_eq!(
+        serde_json::from_value::<ExpandSkillRequest>(expand_req_json).unwrap(),
+        expand_req
+    );
+    assert_eq!(
+        serde_json::from_value::<ExpandSkillRequest>(json!({})).unwrap(),
+        ExpandSkillRequest::default()
+    );
+
+    let expand_resp = ExpandSkillResponse {
+        name: "review".into(),
+        path: "/workspace/.agents/skills/review/SKILL.md".into(),
+        expanded_text: "Use skill review...".into(),
+    };
+    let expand_resp_json = serde_json::to_value(&expand_resp).unwrap();
+    assert_eq!(expand_resp_json["expandedText"], "Use skill review...");
+    assert_eq!(
+        serde_json::from_value::<ExpandSkillResponse>(expand_resp_json).unwrap(),
+        expand_resp
     );
     assert_eq!(
         serde_json::from_value::<OpenSessionRequest>(json!({})).unwrap(),
@@ -1471,6 +1525,8 @@ fn openapi_feature_generates_valid_openapi_3_1_document_for_all_types() {
         CompactSessionResponse,
         CheckoutRequest,
         CheckoutResponse,
+        ExpandSkillRequest,
+        ExpandSkillResponse,
         StartRunRequest,
         EnqueueInputRequest,
         EnqueueInputResponse,
@@ -1517,6 +1573,9 @@ fn openapi_feature_generates_valid_openapi_3_1_document_for_all_types() {
         "ErrorCode",
         "ErrorType",
         "CreateSessionRequest",
+        "UpdateSessionRequest",
+        "ExpandSkillRequest",
+        "ExpandSkillResponse",
         "StartRunRequest",
     ] {
         assert!(

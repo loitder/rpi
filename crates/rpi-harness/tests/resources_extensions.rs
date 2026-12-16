@@ -6,12 +6,16 @@ use rpi_agent::{
     RequestUpdate,
 };
 use rpi_ai::{
-    ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderOptions, StopReason,
+    ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderOptions,
+    RequestOptions, StopReason,
     api::scripted::{ScriptStep, ScriptedAdapter},
     stream::AdapterEvent,
 };
-use rpi_harness::{Extension, ResourceCatalog, WorkspaceOptions};
-use rpi_protocol::{Input, Item, RunStatus};
+use rpi_harness::{
+    Extension, ResourceCatalog, Runtime, SessionError, SessionOptions, SessionPersistence,
+    WorkspaceOptions,
+};
+use rpi_protocol::{Input, Item, RunStatus, UpdateSessionRequest};
 use std::sync::{Arc, Mutex};
 
 fn text_script(text: &str, reason: StopReason) -> Vec<ScriptStep> {
@@ -232,14 +236,7 @@ async fn nearest_resources_override_ancestors_and_load_on_demand() {
         )
         .unwrap();
     }
-    std::fs::create_dir_all(cwd.join(".rpi/prompts")).unwrap();
     std::fs::write(cwd.join(".rpi/skills/README.md"), "skill directory notes").unwrap();
-    std::fs::create_dir(cwd.join(".rpi/prompts/not-a-template.md")).unwrap();
-    std::fs::write(
-        cwd.join(".rpi/prompts/fix.md"),
-        "Fix {{arguments}}; then test.",
-    )
-    .unwrap();
     let settings = unrestricted_workspace(cwd.canonicalize().unwrap());
     let catalog = ResourceCatalog::discover(&settings).await.unwrap();
     let skill = catalog
@@ -249,16 +246,31 @@ async fn nearest_resources_override_ancestors_and_load_on_demand() {
         .unwrap();
     assert_eq!(skill.description, "child instructions");
     assert!(skill.load().await.unwrap().contains("Use tests."));
-    assert_eq!(
-        catalog
-            .templates
-            .iter()
-            .find(|template| template.name == "fix")
-            .unwrap()
-            .expand("the parser"),
-        "Fix the parser; then test."
+
+    let expanded_no_args = skill.expand(None).await.unwrap();
+    assert!(
+        expanded_no_args.starts_with(&format!("Use skill review from {}:", skill.path.display()))
     );
+    assert!(expanded_no_args.contains("Use tests."));
+    assert!(!expanded_no_args.ends_with("\n\n"));
+
+    let expanded_with_args = skill.expand(Some("src/main.rs")).await.unwrap();
+    assert!(expanded_with_args.ends_with("\n\nsrc/main.rs"));
+
     let (session, _) = session(settings).await;
+    let handle = session.handle();
+    let expanded_resp = handle
+        .expand_skill("review", Some("src/lib.rs"))
+        .await
+        .unwrap();
+    assert_eq!(expanded_resp.name, "review");
+    assert_eq!(expanded_resp.path, skill.path.display().to_string());
+    assert!(expanded_resp.expanded_text.contains("Use tests."));
+    assert!(expanded_resp.expanded_text.ends_with("\n\nsrc/lib.rs"));
+
+    let missing_err = handle.expand_skill("nonexistent", None).await.unwrap_err();
+    assert!(matches!(missing_err, SessionError::UnknownSkill(ref name) if name == "nonexistent"));
+
     assert!(
         session
             .prompt_snapshot()
@@ -272,6 +284,115 @@ async fn nearest_resources_override_ancestors_and_load_on_demand() {
             .contains("Use tests."),
         "skill body must remain lazy"
     );
+}
+
+#[tokio::test]
+async fn update_session_switches_model_atomically_when_idle_and_rejects_when_busy() {
+    let root = tempfile::tempdir().unwrap();
+    let log_path = root.path().join("ses_model_switch.jsonl");
+
+    let adapter_a = ScriptedAdapter::new(
+        ApiKind::OpenAiChat,
+        vec![text_script("from model A", StopReason::Stop)],
+    );
+    let mut model_a = Model::new("provider-a", "model-a", ApiKind::OpenAiChat);
+    model_a.capabilities.tool_calling = true;
+    let client_a = Client::builder()
+        .provider(ProviderOptions::new(
+            "provider-a",
+            "http://localhost/v1",
+            Auth::None,
+        ))
+        .model(model_a.clone())
+        .adapter(adapter_a.clone())
+        .build()
+        .unwrap();
+
+    let barrier = Arc::new(tokio::sync::Notify::new());
+    let adapter_b = ScriptedAdapter::new(
+        ApiKind::OpenAiChat,
+        vec![
+            text_script("from model B", StopReason::Stop),
+            vec![ScriptStep::Barrier(barrier.clone())],
+        ],
+    );
+    let mut model_b = Model::new("provider-b", "model-b", ApiKind::OpenAiChat);
+    model_b.capabilities.tool_calling = true;
+    let client_b = Client::builder()
+        .provider(ProviderOptions::new(
+            "provider-b",
+            "http://localhost/v1",
+            Auth::None,
+        ))
+        .model(model_b.clone())
+        .adapter(adapter_b.clone())
+        .build()
+        .unwrap();
+
+    let runtime = Runtime::new();
+    let mut options = SessionOptions::new(client_a.clone(), model_a.clone());
+    options.workspace = unrestricted_workspace(root.path());
+    options.persistence = SessionPersistence::Jsonl(log_path.clone());
+    let handle = runtime.create_session(options).await.unwrap();
+    assert_eq!(handle.session_snapshot().model.id, "model-a");
+
+    // Idle switch to model B
+    let updated = handle
+        .update_session(
+            UpdateSessionRequest {
+                model_id: Some("model-b".into()),
+                ..Default::default()
+            },
+            Some((client_b.clone(), model_b.clone(), RequestOptions::default())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.model.id, "model-b");
+    assert_eq!(updated.model.provider.as_deref(), Some("provider-b"));
+
+    // Next run goes to model B
+    let run1 = handle.submit(Input::from("hello")).await.unwrap();
+    let settled = handle.wait(&run1.id).await.unwrap();
+    assert_eq!(settled.status, RunStatus::Completed);
+    assert_eq!(settled.output_text.as_deref(), Some("from model B"));
+    assert_eq!(adapter_a.calls(), 0);
+    assert_eq!(adapter_b.calls(), 1);
+
+    // Busy rejection when attempting to switch back to model A
+    let run2 = handle.submit(Input::from("blocking")).await.unwrap();
+    while adapter_b.calls() < 2 {
+        tokio::task::yield_now().await;
+    }
+    let busy_err = handle
+        .update_session(
+            UpdateSessionRequest {
+                model_id: Some("model-a".into()),
+                ..Default::default()
+            },
+            Some((client_a.clone(), model_a.clone(), RequestOptions::default())),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(busy_err, SessionError::Busy { .. }));
+
+    handle.cancel(&run2.id).await.unwrap();
+    let _ = handle.wait(&run2.id).await;
+    handle.close().await.unwrap();
+
+    // Reopen from JSONL log and verify switched model persisted
+    let mut reopen_options = SessionOptions::new(client_a, model_a);
+    reopen_options.workspace = unrestricted_workspace(root.path());
+    let reopened = runtime
+        .open_session(reopen_options, &log_path)
+        .await
+        .unwrap();
+    assert_eq!(reopened.session_snapshot().model.id, "model-b");
+    assert_eq!(
+        reopened.session_snapshot().model.provider.as_deref(),
+        Some("provider-b")
+    );
+    reopened.close().await.unwrap();
+    runtime.shutdown().await.unwrap();
 }
 
 #[derive(Debug)]

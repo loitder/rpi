@@ -1,18 +1,18 @@
-//! Local coding sessions with persistent history, interactive control and JSON output.
+//! Unified CLI frontend for the `rpi` coding agent control plane.
+
 mod app;
-mod approval;
 mod args;
 mod command;
+mod connect;
 mod error;
 mod output;
-mod print;
-mod repl;
+mod run;
 mod serve;
-mod sessions;
-mod settings;
+mod session_cmd;
 mod tui;
 
 use clap::Parser;
+use error::CliError;
 use std::process::ExitCode;
 
 #[tokio::main]
@@ -25,12 +25,18 @@ async fn main() -> ExitCode {
             return ExitCode::from(code);
         }
     };
-    let json = args.json;
     match app::run(args).await {
         Ok(code) => code,
         Err(error) => {
-            output::report_error(json, &format!("{error:#}"));
-            ExitCode::FAILURE
+            eprintln!("rpi: {error:#}");
+            if matches!(
+                error.downcast_ref::<CliError>(),
+                Some(CliError::InvalidArgument(_))
+            ) {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

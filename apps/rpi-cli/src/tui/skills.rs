@@ -12,7 +12,7 @@ use ratatui::{
     widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap},
 };
 use ratatui_textarea::{CursorMove, TextArea};
-use rpi_harness::Skill;
+use rpi_protocol::ResourceEntry;
 use std::{ops::Range, path::Path};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -22,7 +22,7 @@ const PANEL_WIDTH: u16 = 100;
 
 #[derive(Default)]
 pub(super) struct Skills {
-    catalog: Vec<Skill>,
+    catalog: Vec<ResourceEntry>,
     panel: Option<Panel>,
     completion: Completion,
 }
@@ -46,7 +46,7 @@ struct Completion {
 }
 
 impl Skills {
-    pub fn new(mut catalog: Vec<Skill>) -> Self {
+    pub fn new(mut catalog: Vec<ResourceEntry>) -> Self {
         catalog.sort_by(|a, b| a.name.cmp(&b.name));
         Self {
             catalog,
@@ -54,7 +54,7 @@ impl Skills {
         }
     }
 
-    pub fn open(&mut self, catalog: Vec<Skill>) {
+    pub fn open(&mut self, catalog: Vec<ResourceEntry>) {
         *self = Self::new(catalog);
         self.panel = Some(Panel {
             search: TextArea::default(),
@@ -288,8 +288,7 @@ impl Skills {
                 .take(capacity)
                 .map(|(row, index)| {
                     let skill = &self.catalog[*index];
-                    let source = skill
-                        .path
+                    let source = Path::new(&skill.path)
                         .parent()
                         .and_then(Path::parent)
                         .map_or_else(String::new, |path| display_path(path, cwd));
@@ -310,14 +309,15 @@ impl Skills {
                 sanitize(&skill.name),
                 Style::default().bold().fg(ACCENT),
             )];
-            let description = if skill.description.trim().is_empty() {
+            let desc = skill.description.as_deref().unwrap_or("");
+            let description = if desc.trim().is_empty() {
                 "No description provided.".into()
             } else {
-                sanitize(&skill.description)
+                sanitize(desc)
             };
             lines.extend(description.lines().map(|line| Line::from(line.to_owned())));
             lines.push(Line::styled(
-                format!("Path  {}", sanitize(&skill.path.display().to_string())),
+                format!("Path  {}", sanitize(&skill.path)),
                 Style::default().fg(MUTED),
             ));
             let details = Paragraph::new(lines).wrap(Wrap { trim: false });
@@ -373,7 +373,7 @@ impl Skills {
                 let skill = &self.catalog[*index];
                 skill_row(
                     &skill.name,
-                    &skill.description,
+                    skill.description.as_deref().unwrap_or(""),
                     row == self.completion.selected,
                     inner.width,
                     inner.width >= 50,
@@ -397,7 +397,7 @@ impl Panel {
         }
     }
 
-    fn filter(&mut self, catalog: &[Skill]) {
+    fn filter(&mut self, catalog: &[ResourceEntry]) {
         let previous = self.matches.get(self.selected).copied();
         let query = self.search.lines()[0].to_lowercase();
         self.matches = catalog
@@ -405,7 +405,12 @@ impl Panel {
             .enumerate()
             .filter(|(_, skill)| {
                 skill.name.to_lowercase().contains(&query)
-                    || skill.description.to_lowercase().contains(&query)
+                    || skill
+                        .description
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains(&query)
             })
             .map(|(index, _)| index)
             .collect();
@@ -509,7 +514,7 @@ fn ellipsize(text: &str, width: u16) -> String {
 }
 
 #[cfg(test)]
-pub(super) fn fixture() -> Vec<Skill> {
+pub(super) fn fixture() -> Vec<ResourceEntry> {
     [
         ("other", "Review Rust code carefully."),
         ("rust-best-practices", "Write robust Rust. 编写可靠代码。"),
@@ -517,12 +522,10 @@ pub(super) fn fixture() -> Vec<Skill> {
         ("rust-review", "Review existing Rust code."),
     ]
     .into_iter()
-    .map(|(name, description)| Skill {
+    .map(|(name, description)| ResourceEntry {
         name: name.into(),
-        description: description.into(),
-        path: Path::new("/workspace/.agents/skills")
-            .join(name)
-            .join("SKILL.md"),
+        description: Some(description.into()),
+        path: format!("/workspace/.agents/skills/{name}/SKILL.md"),
     })
     .collect()
 }
@@ -687,9 +690,9 @@ mod tests {
     #[test]
     fn unicode_name_completion_uses_character_cursor_and_byte_replacement_offsets() {
         let mut catalog = fixture();
-        catalog.push(Skill {
+        catalog.push(ResourceEntry {
             name: "中文-review".into(),
-            description: String::new(),
+            description: None,
             path: "/missing/SKILL.md".into(),
         });
         let mut skills = Skills::new(catalog);
@@ -703,7 +706,7 @@ mod tests {
     #[test]
     fn panel_layout_clamps_details_scroll_and_resizes_without_losing_search_or_selection() {
         let mut catalog = fixture();
-        catalog[0].description = "长描述 e\u{301} 👨‍👩‍👧‍👦 Rust\n".repeat(40);
+        catalog[0].description = Some("长描述 e\u{301} 👨‍👩‍👧‍👦 Rust\n".repeat(40));
         let mut skills = Skills::default();
         let mut editor = Editor::default();
         skills.open(catalog);
@@ -775,9 +778,9 @@ mod tests {
     #[test]
     fn completion_scrolls_with_selection_and_shows_at_most_six_candidates() {
         let catalog = (0..15)
-            .map(|index| Skill {
+            .map(|index| ResourceEntry {
                 name: format!("rust-{index:02}"),
-                description: "A long description with 中文 e\u{301} 👨‍👩‍👧‍👦".repeat(4),
+                description: Some("A long description with 中文 e\u{301} 👨‍👩‍👧‍👦".repeat(4)),
                 path: "/missing/SKILL.md".into(),
             })
             .collect();

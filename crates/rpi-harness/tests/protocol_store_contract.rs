@@ -788,6 +788,7 @@ async fn server_ready_metadata_patch_force_close_multimodal_and_approval_contrac
             title: Some("Renamed".into()),
             metadata: Some(meta_patch),
             archived: Some(true),
+            model_id: None,
             options: Some(ModelOptionsPatch {
                 max_tokens: Some(512),
                 temperature: Some(0.2),
@@ -811,6 +812,7 @@ async fn server_ready_metadata_patch_force_close_multimodal_and_approval_contrac
             title: None,
             metadata: Some(updated_meta),
             archived: Some(false),
+            model_id: None,
             options: None,
         })
         .await
@@ -837,6 +839,7 @@ async fn server_ready_metadata_patch_force_close_multimodal_and_approval_contrac
                 title: None,
                 metadata: None,
                 archived: None,
+                model_id: None,
                 options: Some(ModelOptionsPatch {
                     max_tokens: Some(64),
                     temperature: None,

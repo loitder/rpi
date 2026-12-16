@@ -307,8 +307,6 @@ pub struct ServerConfig {
     pub default_auto_compact: bool,
     /// Additional skill directories inherited by sessions.
     pub skill_directories: Vec<PathBuf>,
-    /// Additional prompt template directories inherited by sessions.
-    pub template_directories: Vec<PathBuf>,
     /// Compiled extensions (such as MCP tool extensions) attached to created/opened sessions.
     pub extensions: Vec<Extension>,
     /// Idle session auto-unload settings.
@@ -338,7 +336,6 @@ impl ServerConfig {
             default_context_budget: None,
             default_auto_compact: false,
             skill_directories: Vec::new(),
-            template_directories: Vec::new(),
             extensions: Vec::new(),
             idle_unload: IdleUnloadConfig::default(),
             event_replay_capacity: DEFAULT_EVENT_REPLAY_CAPACITY,

@@ -64,6 +64,10 @@ pub fn build_router(core: Arc<ServerCore>) -> Router {
             "/v1/sessions/{sessionId}/resources",
             get(routes::sessions::session_resources),
         )
+        .route(
+            "/v1/sessions/{sessionId}/skills/{name}/expand",
+            post(routes::sessions::expand_skill),
+        )
         // Items, compaction & tree
         .route(
             "/v1/sessions/{sessionId}/items",

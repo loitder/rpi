@@ -1,0 +1,601 @@
+//! Black-box integration tests for the five orthogonal `rpi` CLI entrypoints.
+
+use rpi_protocol::{CloseSessionResponse, ListPage, ServerEvent, ServerEventPayload, Session};
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    path::Path,
+    process::{Child, Command, Stdio},
+    thread,
+    time::Duration,
+};
+
+fn binary() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rpi"));
+    // Isolate tests from ambient developer environment variables.
+    cmd.env_remove("RPI_SERVER")
+        .env_remove("RPI_SERVER_TOKEN")
+        .env_remove("RPI_CONFIG");
+    cmd
+}
+
+fn write_rpi_json(root: &Path, base_url: &str) {
+    std::fs::write(
+        root.join("rpi.json"),
+        json!({
+            "defaultModel": "fixture",
+            "models": [
+                {
+                    "id": "fixture",
+                    "provider": "local",
+                    "api": "openai-chat",
+                    "baseUrl": base_url,
+                    "model": "fixture",
+                    "apiKey": null,
+                    "maxTokens": 128
+                }
+            ],
+            "defaults": {
+                "permissions": {
+                    "mode": "ask",
+                    "rules": []
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn spawn_mock_llm(responses: Vec<Value>) -> (String, thread::JoinHandle<Vec<Value>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let handle = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for response in responses {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            loop {
+                let mut chunk = [0; 4096];
+                let n = socket.read(&mut chunk).unwrap();
+                assert_ne!(n, 0, "client closed before sending request");
+                bytes.extend_from_slice(&chunk[..n]);
+                if let Some(end) = bytes.windows(4).position(|s| s == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
+                    let size: usize = headers
+                        .lines()
+                        .find_map(|s| s.strip_prefix("content-length: "))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    if bytes.len() >= end + 4 + size {
+                        requests
+                            .push(serde_json::from_slice(&bytes[end + 4..end + 4 + size]).unwrap());
+                        break;
+                    }
+                }
+            }
+            let body = format!("data: {response}\n\ndata: [DONE]\n\n");
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        requests
+    });
+    (base_url, handle)
+}
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_rpi_serve(root: &Path, listen: &str, token: &str) -> (ChildGuard, String) {
+    let mut child = binary()
+        .args([
+            "serve",
+            "--cwd",
+            root.to_str().unwrap(),
+            "--listen",
+            listen,
+            "--token",
+            token,
+            "--allow-auto-approve",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stderr = child.stderr.take().unwrap();
+    let mut reader = BufReader::new(stderr);
+    let mut line = String::new();
+    let addr = loop {
+        line.clear();
+        let n = reader.read_line(&mut line).unwrap();
+        assert_ne!(n, 0, "rpi serve exited before printing listening address");
+        if let Some(rest) = line.trim().strip_prefix("rpi-server listening on ") {
+            break rest.to_owned();
+        }
+    };
+    // Drain stderr on a background thread so the child never blocks on a full pipe.
+    thread::spawn(move || {
+        let mut sink = Vec::new();
+        let _ = reader.read_to_end(&mut sink);
+    });
+    (ChildGuard(child), addr)
+}
+
+#[test]
+fn help_version_legacy_flags_and_nonterminal_tui_behavior() {
+    let root = tempfile::tempdir().unwrap();
+    for flag in ["--help", "--version"] {
+        let output = binary()
+            .arg(flag)
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+    }
+
+    for args in [
+        vec!["--tui"],
+        vec!["-p", "task"],
+        vec!["--print", "task"],
+        vec!["--api", "openai-chat"],
+        vec!["--base-url", "http://127.0.0.1:8000/v1"],
+        vec!["--max-tokens", "128"],
+        vec!["--model-retries", "1"],
+        vec!["--bash-timeout", "10"],
+        vec!["--tools", "read"],
+        vec!["-r", "ses_01", "-c"],
+        vec!["run", "-r", "ses_01", "-c", "hi"],
+    ] {
+        let output = binary()
+            .args(&args)
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "args: {args:?}");
+        assert!(output.stdout.is_empty());
+    }
+
+    // Default `rpi` without a terminal fails cleanly without creating `.rpi/`.
+    let output = binary().current_dir(root.path()).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("requires a terminal"));
+    assert!(!root.path().join(".rpi").exists());
+}
+
+#[test]
+fn serve_openapi_exports_valid_contract_offline() {
+    let root = tempfile::tempdir().unwrap();
+    let out_file = root.path().join("openapi.json");
+    let output = binary()
+        .args(["serve", "openapi", "--out", out_file.to_str().unwrap()])
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&out_file).unwrap()).unwrap();
+    assert_eq!(doc["openapi"], "3.1.0");
+    assert!(doc["paths"]["/v1/sessions/{sessionId}/skills/{name}/expand"].is_object());
+}
+
+#[test]
+fn embedded_run_supports_arg_piped_stdin_dash_json_and_approval_policies() {
+    let root = tempfile::tempdir().unwrap();
+    let (base_url, mock) = spawn_mock_llm(vec![
+        // 1. Positional arg prompt
+        json!({"choices":[{"index":0,"delta":{"content":"ARG_OK"},"finish_reason":"stop"}]}),
+        // 2. Piped stdin prompt
+        json!({"choices":[{"index":0,"delta":{"content":"PIPE_OK"},"finish_reason":"stop"}]}),
+        // 3. Explicit `-` stdin prompt + `--json`
+        json!({"choices":[{"index":0,"delta":{"content":"JSON_OK"},"finish_reason":"stop"}]}),
+        // 4. Fail-closed write tool attempt (denied under default `never`)
+        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"w1","type":"function","function":{"name":"write","arguments":"{\"path\":\"denied.txt\",\"content\":\"nope\"}"}}]},"finish_reason":"tool_calls"}]}),
+        json!({"choices":[{"index":0,"delta":{"content":"WRITE_DENIED"},"finish_reason":"stop"}]}),
+        // 5. `--approval auto-approve` allows write tool
+        json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"w2","type":"function","function":{"name":"write","arguments":"{\"path\":\"allowed.txt\",\"content\":\"yes\"}"}}]},"finish_reason":"tool_calls"}]}),
+        json!({"choices":[{"index":0,"delta":{"content":"WRITE_ALLOWED"},"finish_reason":"stop"}]}),
+    ]);
+    write_rpi_json(root.path(), &base_url);
+
+    // 1. Positional arg
+    let out1 = binary()
+        .args(["run", "-C", root.path().to_str().unwrap(), "say arg ok"])
+        .output()
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), "ARG_OK");
+
+    // 2. Piped stdin
+    let mut child2 = binary()
+        .args(["run", "-C", root.path().to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child2
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"from piped stdin")
+        .unwrap();
+    let out2 = child2.wait_with_output().unwrap();
+    assert!(
+        out2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "PIPE_OK");
+
+    // 3. Explicit `-` + `--json` (every line must deserialize directly as `rpi_protocol::ServerEvent`)
+    let mut child3 = binary()
+        .args(["run", "-C", root.path().to_str().unwrap(), "--json", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child3
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"from dash stdin")
+        .unwrap();
+    let out3 = child3.wait_with_output().unwrap();
+    assert!(
+        out3.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    let stdout3 = String::from_utf8_lossy(&out3.stdout);
+    let events: Vec<ServerEvent> = stdout3
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<ServerEvent>(line)
+                .unwrap_or_else(|err| panic!("line is not a valid raw ServerEvent: {err}\n{line}"))
+        })
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.payload, ServerEventPayload::StreamConnected { .. })),
+        "missing stream.connected"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.payload, ServerEventPayload::RunCompleted { .. })),
+        "missing run.completed"
+    );
+
+    // 4. Fail-closed write tool rejection
+    let out4 = binary()
+        .args([
+            "run",
+            "-C",
+            root.path().to_str().unwrap(),
+            "-v",
+            "try writing denied.txt",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out4.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out4.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out4.stdout).trim(), "WRITE_DENIED");
+    assert!(!root.path().join("denied.txt").exists());
+    assert!(String::from_utf8_lossy(&out4.stderr).contains("[write] failed"));
+
+    // 5. Explicit `--approval auto-approve`
+    let out5 = binary()
+        .args([
+            "run",
+            "-C",
+            root.path().to_str().unwrap(),
+            "--approval",
+            "auto-approve",
+            "write allowed.txt",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out5.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out5.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out5.stdout).trim(),
+        "WRITE_ALLOWED"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("allowed.txt")).unwrap(),
+        "yes"
+    );
+
+    let requests = mock.join().unwrap();
+    assert_eq!(requests.len(), 7);
+}
+
+fn exercise_remote_server_and_session_commands(root: &Path, listen: &str) {
+    let token = "secret-bearer-token";
+    let (base_url, mock) = spawn_mock_llm(vec![
+        json!({"choices":[{"index":0,"delta":{"content":"FIRST_TURN"},"finish_reason":"stop"}]}),
+        json!({"choices":[{"index":0,"delta":{"content":"CONTINUED_TURN"},"finish_reason":"stop"}]}),
+    ]);
+    write_rpi_json(root, &base_url);
+
+    let (_server, endpoint) = spawn_rpi_serve(root, listen, token);
+
+    // 1. Missing token is rejected
+    let unauth = binary()
+        .args([
+            "run",
+            "--server",
+            &endpoint,
+            "-C",
+            root.to_str().unwrap(),
+            "should fail",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(unauth.status.code(), Some(1));
+
+    // 2. Authenticated `rpi run` creates a session
+    let first = binary()
+        .args([
+            "run",
+            "--server",
+            &endpoint,
+            "--token",
+            token,
+            "-C",
+            root.to_str().unwrap(),
+            "hello remote",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&first.stdout).trim(), "FIRST_TURN");
+
+    // 3. `-c` continues the same session
+    let second = binary()
+        .args([
+            "run",
+            "--server",
+            &endpoint,
+            "--token",
+            token,
+            "-C",
+            root.to_str().unwrap(),
+            "-c",
+            "follow up remote",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&second.stdout).trim(),
+        "CONTINUED_TURN"
+    );
+
+    // 4. `rpi session ls --json`
+    let ls = binary()
+        .args([
+            "session", "--server", &endpoint, "--token", token, "ls", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ls.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ls.stderr)
+    );
+    let page: ListPage<Session> = serde_json::from_slice(&ls.stdout).unwrap();
+    assert_eq!(page.data.len(), 1);
+    let session_id = page.data[0].id.clone();
+
+    // 5. `rpi session show <id> --json`
+    let show = binary()
+        .args([
+            "session",
+            "--server",
+            &endpoint,
+            "--token",
+            token,
+            "show",
+            session_id.as_str(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        show.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let shown: Session = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(shown.id, session_id);
+
+    // 6. `rpi session fork <id> --title branch-a --json`
+    let fork = binary()
+        .args([
+            "session",
+            "--server",
+            &endpoint,
+            "--token",
+            token,
+            "fork",
+            session_id.as_str(),
+            "--title",
+            "branch-a",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        fork.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fork.stderr)
+    );
+    let forked: Session = serde_json::from_slice(&fork.stdout).unwrap();
+    assert_ne!(forked.id, session_id);
+    assert_eq!(forked.parent_session_id, Some(session_id.clone()));
+    assert_eq!(forked.title.as_deref(), Some("branch-a"));
+
+    // 7. `rpi session close <id> --json`
+    let close = binary()
+        .args([
+            "session",
+            "--server",
+            &endpoint,
+            "--token",
+            token,
+            "close",
+            session_id.as_str(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        close.status.success(),
+        "{}",
+        String::from_utf8_lossy(&close.stderr)
+    );
+    let closed: CloseSessionResponse = serde_json::from_slice(&close.stdout).unwrap();
+    assert_eq!(closed.id, session_id);
+    assert!(closed.closed);
+
+    let requests = mock.join().unwrap();
+    assert_eq!(requests.len(), 2);
+}
+
+#[test]
+fn serve_and_remote_cli_work_over_tcp_with_bearer_auth() {
+    let root = tempfile::tempdir().unwrap();
+    exercise_remote_server_and_session_commands(root.path(), "127.0.0.1:0");
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_and_remote_cli_work_over_unix_domain_socket_with_bearer_auth() {
+    let root = tempfile::tempdir().unwrap();
+    let sock_path = root.path().join("rpi.sock");
+    let listen = format!("unix://{}", sock_path.display());
+    exercise_remote_server_and_session_commands(root.path(), &listen);
+}
+
+#[cfg(unix)]
+#[test]
+fn default_tui_pty_restores_terminal_mode_after_commands_and_exit() {
+    let root = tempfile::tempdir().unwrap();
+    write_rpi_json(root.path(), "http://127.0.0.1:1/v1");
+    let script = r#"
+import errno, fcntl, os, pty, select, struct, subprocess, sys, termios, time
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 100, 0, 0))
+before = termios.tcgetattr(slave)
+env = dict(os.environ)
+env.pop('RPI_SERVER', None)
+env.pop('RPI_SERVER_TOKEN', None)
+env.pop('RPI_CONFIG', None)
+child = subprocess.Popen(
+    [sys.argv[1], '-C', sys.argv[2]],
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    env=env,
+    start_new_session=True,
+)
+output = bytearray()
+def read_for(seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        ready, _, _ = select.select([master], [], [], min(0.02, max(0, end - time.monotonic())))
+        if ready:
+            try:
+                chunk = os.read(master, 65536)
+                if not chunk:
+                    break
+                output.extend(chunk)
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+                break
+def until(predicate, label):
+    end = time.monotonic() + 10
+    while not predicate() and time.monotonic() < end:
+        read_for(0.03)
+    assert predicate(), label + ': ' + repr(output[-1500:])
+try:
+    until(lambda: b'\x1b[?1049h' in output and b'Welcome to rpi' in output, 'initial welcome frame missing')
+    os.write(master, b'/help\r')
+    until(lambda: b'checkout' in output and b'models' in output, 'command help missing')
+    os.write(master, b'/new\r')
+    until(lambda: b'Sessions' in output and b'Tab' in output, 'session switcher missing')
+    os.write(master, b'/status\r')
+    until(lambda: b'recordSeq' in output, 'status output missing')
+    os.write(master, b'/exit\r')
+    until(lambda: child.poll() is not None, 'TUI did not exit before the deadline')
+    assert child.wait() == 0, repr(output)
+    while select.select([master], [], [], 0)[0]:
+        try:
+            chunk = os.read(master, 65536)
+            if not chunk:
+                break
+            output.extend(chunk)
+        except OSError:
+            break
+    assert termios.tcgetattr(slave) == before, 'TUI did not restore the terminal mode'
+    assert b'\x1b[?1049h' in output and b'\x1b[?1049l' in output, 'alternate screen was not restored'
+finally:
+    if child.poll() is None:
+        child.kill()
+        child.wait()
+    os.close(master)
+    os.close(slave)
+"#;
+    let output = Command::new("python3")
+        .args([
+            "-c",
+            script,
+            env!("CARGO_BIN_EXE_rpi"),
+            root.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

@@ -1,9 +1,13 @@
-use crate::{args::nonblank, error::invalid, sessions::SessionSource};
+//! TUI slash command parsing and pure [`rpi_client::Client`] execution.
+
+use crate::{args::nonblank, error::CliError};
 use clap::{CommandFactory, Parser, Subcommand};
-use rpi_harness::{PromptTemplate, Runtime, SessionHandle, SessionView, Skill};
+use rpi_client::{Client, ListSessionsQuery, PageQuery, TreeItems};
 use rpi_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalReply, ApprovalRequest, Input as ProtocolInput, Item,
-    ItemId, RunId, SessionId, SessionTreeView,
+    ApprovalId, CheckoutRequest, CheckoutResponse, CompactSessionRequest, CompactSessionResponse,
+    CreateSessionRequest, EnqueueInputRequest, ExpandSkillRequest, ForkSessionRequest,
+    Input as ProtocolInput, InputDelivery, ItemId, ModelInfo, OpenSessionRequest, ResourceEntry,
+    RunId, Session, SessionId, SessionTreeView, StartRunRequest, UpdateSessionRequest,
 };
 
 #[derive(Debug, Parser)]
@@ -15,23 +19,33 @@ struct Schema {
 
 #[derive(Debug, Subcommand)]
 enum Slash {
-    /// Show pending tool approval requests
-    Approvals,
-    /// Resolve a pending request: allow-once (once), allow-session (session), deny, or cancel-run (cancel)
-    Approve {
-        id: ApprovalId,
-        decision: ApprovalChoice,
-        #[arg(default_value = "", allow_hyphen_values = true)]
-        reason: String,
-    },
     /// Create and switch to a new session
     New,
-    /// Switch to a saved session
+    /// List available sessions
+    Sessions,
+    /// Switch to an existing session by ID
     Resume { session: SessionId },
+    /// Fork the current session (optionally from ITEM_ID) and switch to the fork
+    Fork { item: Option<ItemId> },
+    /// List available model profiles
+    Models,
+    /// Switch the current session's model profile (while idle)
+    Model {
+        #[arg(value_parser = nonblank)]
+        id: String,
+    },
+    /// Show the authoritative session snapshot
+    Status,
+    /// Cancel the active run and wait for cleanup
+    Cancel,
+    /// Queue text after the active run
+    FollowUp {
+        #[arg(value_parser = nonblank, allow_hyphen_values = true)]
+        text: String,
+    },
     /// Show committed history and branches
     Tree,
     /// Check out ITEM (or root) as the active branch head
-    #[command(alias = "branch")]
     Checkout { item: String },
     /// Commit SUMMARY and retain history starting at ITEM
     Compact {
@@ -39,34 +53,17 @@ enum Slash {
         #[arg(value_parser = nonblank, allow_hyphen_values = true)]
         summary: String,
     },
-    /// Show the authoritative session snapshot
-    Status,
-    /// Cancel the active run and wait for cleanup
-    Cancel,
-    /// Queue text after the active task
-    FollowUp {
-        #[arg(value_parser = nonblank, allow_hyphen_values = true)]
-        text: String,
-    },
-    /// List available skills
+    /// List available workspace skills
     Skills,
-    /// Activate a skill with optional arguments
+    /// Expand and submit a skill with optional arguments
     Skill {
         name: String,
         #[arg(default_value = "", allow_hyphen_values = true)]
         arguments: String,
     },
-    /// List prompt templates
-    Templates,
-    /// Expand a prompt template
-    Template {
-        name: String,
-        #[arg(default_value = "", allow_hyphen_values = true)]
-        arguments: String,
-    },
-    /// Show commands
+    /// Show available commands
     Help,
-    /// Cancel and settle every session before exiting
+    /// Exit the TUI
     #[command(alias = "quit")]
     Exit,
 }
@@ -81,10 +78,10 @@ enum InputKind {
 }
 
 impl Input {
-    pub fn parse(line: &str) -> anyhow::Result<Self> {
+    pub(crate) fn parse(line: &str) -> anyhow::Result<Self> {
         let Some(line) = line.strip_prefix('/') else {
             return Ok(Self(InputKind::Prompt(
-                nonblank(line).map_err(|e| invalid(&e))?,
+                nonblank(line).map_err(CliError::invalid_input)?,
             )));
         };
         let (verb, rest) = field(line);
@@ -97,20 +94,7 @@ impl Input {
                     argv.push(rest);
                 }
             }
-            "approve" => {
-                let (id, rest) = field(rest.trim_start());
-                let (decision, reason) = field(rest.trim_start());
-                if !id.is_empty() {
-                    argv.push(id);
-                }
-                if !decision.is_empty() {
-                    argv.push(decision);
-                }
-                if !reason.is_empty() {
-                    argv.push(reason);
-                }
-            }
-            "compact" | "skill" | "template" => {
+            "compact" | "skill" => {
                 let (first, tail) = field(rest.trim_start());
                 if !first.is_empty() {
                     argv.push(first);
@@ -126,11 +110,11 @@ impl Input {
         )))
     }
 
-    pub fn exits(&self) -> bool {
+    pub(crate) fn exits(&self) -> bool {
         matches!(self.0, InputKind::Slash(Slash::Exit))
     }
 
-    pub fn cancels(&self) -> bool {
+    pub(crate) fn cancels(&self) -> bool {
         matches!(self.0, InputKind::Slash(Slash::Cancel))
     }
 }
@@ -140,167 +124,220 @@ fn field(text: &str) -> (&str, &str) {
 }
 
 pub(crate) enum Outcome {
-    Approvals(Vec<ApprovalRequest>),
     ApprovalResponded(ApprovalId),
     Started {
+        #[allow(dead_code)]
         session_id: SessionId,
+        #[allow(dead_code)]
         run_id: RunId,
     },
-    Steering(RunId),
-    Queued(RunId),
-    Cancelled(RunId),
-    Switched(SessionHandle),
-    Snapshot(Box<SessionView>),
-    CheckedOut(Box<SessionView>),
+    Steering(#[allow(dead_code)] RunId),
+    Queued(#[allow(dead_code)] RunId),
+    Cancelled(#[allow(dead_code)] RunId),
+    Switched(Box<Session>),
+    SessionUpdated(Box<Session>),
+    Snapshot(Box<Session>),
+    Sessions(Vec<Session>),
+    Models(Vec<ModelInfo>),
+    CheckedOut(CheckoutResponse),
     Tree(SessionTreeView),
     Compacted {
         item: ItemId,
-        compaction_item: Box<Item>,
-        snapshot: Box<SessionView>,
+        #[allow(dead_code)]
+        response: Box<CompactSessionResponse>,
     },
-    Skills(Vec<Skill>),
-    Templates(Vec<PromptTemplate>),
+    Skills(Vec<ResourceEntry>),
     Help(String),
     ExitRequested,
 }
 
-pub(crate) async fn execute(
-    runtime: &Runtime,
-    source: &SessionSource,
-    handle: &SessionHandle,
-    input: Input,
-) -> anyhow::Result<Outcome> {
+/// Context passed when executing a TUI command against the control plane.
+#[derive(Clone)]
+pub(crate) struct CommandContext {
+    pub client: Client,
+    pub session_id: SessionId,
+    pub active_run_id: Option<RunId>,
+    pub default_cwd: String,
+    pub default_model_id: Option<String>,
+}
+
+pub(crate) async fn execute(ctx: CommandContext, input: Input) -> anyhow::Result<Outcome> {
     let command = match input.0 {
-        InputKind::Prompt(text) => return submit(handle, text).await,
+        InputKind::Prompt(text) => return submit(&ctx, text).await,
         InputKind::Slash(command) => command,
     };
     Ok(match command {
-        Slash::Approvals => Outcome::Approvals(handle.snapshot().pending_approvals),
-        Slash::Approve {
-            id,
-            decision,
-            reason,
-        } => {
-            handle
-                .respond_approval(
-                    &id,
-                    ApprovalReply {
-                        decision: decision.into(),
-                        reason: (!reason.is_empty()).then_some(reason),
+        Slash::Exit => Outcome::ExitRequested,
+        Slash::Help => Outcome::Help(Schema::command().render_long_help().to_string()),
+        Slash::Status => {
+            Outcome::Snapshot(Box::new(ctx.client.get_session(&ctx.session_id).await?))
+        }
+        Slash::Sessions => {
+            let page = ctx.client.list_sessions(ListSessionsQuery::new()).await?;
+            Outcome::Sessions(page.data)
+        }
+        Slash::Models => {
+            let page = ctx.client.list_models(PageQuery::new()).await?;
+            Outcome::Models(page.data)
+        }
+        Slash::Model { id } => {
+            let updated = ctx
+                .client
+                .update_session(
+                    &ctx.session_id,
+                    UpdateSessionRequest {
+                        model_id: Some(id),
+                        ..UpdateSessionRequest::default()
                     },
                 )
                 .await?;
-            Outcome::ApprovalResponded(id)
+            Outcome::SessionUpdated(Box::new(updated))
         }
-        Slash::Exit => Outcome::ExitRequested,
-        Slash::Help => Outcome::Help(Schema::command().render_long_help().to_string()),
-        Slash::Status => Outcome::Snapshot(Box::new(handle.snapshot())),
         Slash::Cancel => {
-            let run = active(handle)?;
-            handle.cancel(&run).await?;
-            Outcome::Cancelled(run)
+            let run_id = active_run(&ctx)?;
+            ctx.client.cancel_run(&ctx.session_id, &run_id).await?;
+            Outcome::Cancelled(run_id)
         }
         Slash::FollowUp { text } => {
-            let run = active(handle)?;
-            handle.follow_up(&run, ProtocolInput::text(text)).await?;
-            Outcome::Queued(run)
+            let run_id = active_run(&ctx)?;
+            ctx.client
+                .enqueue_input(
+                    &ctx.session_id,
+                    &run_id,
+                    EnqueueInputRequest {
+                        delivery: InputDelivery::FollowUp,
+                        input: ProtocolInput::text(text),
+                    },
+                )
+                .await?;
+            Outcome::Queued(run_id)
         }
-        Slash::New => Outcome::Switched(source.open(runtime, None).await?),
+        Slash::New => {
+            let created = ctx
+                .client
+                .create_session(CreateSessionRequest {
+                    cwd: Some(ctx.default_cwd),
+                    model_id: ctx.default_model_id,
+                    ..CreateSessionRequest::default()
+                })
+                .await?;
+            Outcome::Switched(Box::new(created))
+        }
         Slash::Resume { session } => {
-            Outcome::Switched(source.open(runtime, Some(session.as_str())).await?)
+            let opened = ctx
+                .client
+                .open_session(&session, OpenSessionRequest::default())
+                .await?;
+            Outcome::Switched(Box::new(opened.session))
         }
-        Slash::Tree => Outcome::Tree(handle.tree(false).await?),
+        Slash::Fork { item } => {
+            let forked = ctx
+                .client
+                .fork_session(
+                    &ctx.session_id,
+                    ForkSessionRequest {
+                        from_item_id: item,
+                        title: None,
+                        metadata: None,
+                    },
+                )
+                .await?;
+            let opened = ctx
+                .client
+                .open_session(&forked.id, OpenSessionRequest::default())
+                .await?;
+            Outcome::Switched(Box::new(opened.session))
+        }
+        Slash::Tree => Outcome::Tree(
+            ctx.client
+                .session_tree(&ctx.session_id, TreeItems::Omit)
+                .await?,
+        ),
         Slash::Checkout { item } => {
-            let item = if item == "root" {
+            let item_id = if item == "root" {
                 None
             } else {
                 Some(item.parse()?)
             };
-            handle.checkout(item).await?;
-            Outcome::CheckedOut(Box::new(handle.snapshot()))
+            let resp = ctx
+                .client
+                .checkout_session(&ctx.session_id, CheckoutRequest { item_id })
+                .await?;
+            Outcome::CheckedOut(resp)
         }
         Slash::Compact { item, summary } => {
-            let (compaction_item, _) = handle.compact(Some(summary), Some(item.clone())).await?;
+            let resp = ctx
+                .client
+                .compact_session(
+                    &ctx.session_id,
+                    CompactSessionRequest {
+                        summary: Some(summary),
+                        retained_from_item_id: Some(item.clone()),
+                    },
+                )
+                .await?;
             Outcome::Compacted {
                 item,
-                compaction_item: Box::new(compaction_item),
-                snapshot: Box::new(handle.snapshot()),
+                response: Box::new(resp),
             }
         }
-        Slash::Skills => Outcome::Skills(source.resources.skills.clone()),
-        Slash::Templates => Outcome::Templates(source.resources.templates.clone()),
-        Slash::Skill { name, arguments } => {
-            let skill = source
-                .resources
-                .skills
-                .iter()
-                .find(|skill| skill.name == name)
-                .ok_or_else(|| invalid("unknown skill; use /skills"))?;
-            let text = format!(
-                "Use skill {} from {}:\n\n{}\n\n{}",
-                skill.name,
-                skill.path.display(),
-                skill.load().await?,
-                arguments
-            );
-            return submit(handle, text).await;
+        Slash::Skills => {
+            let resources = ctx.client.session_resources(&ctx.session_id).await?;
+            Outcome::Skills(resources.skills)
         }
-        Slash::Template { name, arguments } => {
-            let template = source
-                .resources
-                .templates
-                .iter()
-                .find(|template| template.name == name)
-                .ok_or_else(|| invalid("unknown template; use /templates"))?;
-            return submit(handle, template.expand(&arguments)).await;
+        Slash::Skill { name, arguments } => {
+            let expanded = ctx
+                .client
+                .expand_skill(
+                    &ctx.session_id,
+                    &name,
+                    ExpandSkillRequest {
+                        arguments: (!arguments.is_empty()).then_some(arguments),
+                    },
+                )
+                .await?;
+            return submit(&ctx, expanded.expanded_text).await;
         }
     })
 }
 
-fn active(handle: &SessionHandle) -> anyhow::Result<RunId> {
-    handle
-        .watch()
-        .borrow()
-        .session
-        .active_run_id
+fn active_run(ctx: &CommandContext) -> anyhow::Result<RunId> {
+    ctx.active_run_id
         .clone()
-        .ok_or_else(|| invalid("no active run").into())
+        .ok_or_else(|| CliError::invalid_input("no active run").into())
 }
 
-async fn submit(handle: &SessionHandle, text: String) -> anyhow::Result<Outcome> {
+async fn submit(ctx: &CommandContext, text: String) -> anyhow::Result<Outcome> {
     let input = ProtocolInput::text(text);
-    let active = handle.watch().borrow().session.active_run_id.clone();
-    if let Some(run_id) = active {
-        handle.steer(&run_id, input).await?;
-        Ok(Outcome::Steering(run_id))
+    if let Some(run_id) = &ctx.active_run_id {
+        ctx.client
+            .enqueue_input(
+                &ctx.session_id,
+                run_id,
+                EnqueueInputRequest {
+                    delivery: InputDelivery::Steer,
+                    input,
+                },
+            )
+            .await?;
+        Ok(Outcome::Steering(run_id.clone()))
     } else {
-        let run = handle.submit(input).await?;
+        let run = ctx
+            .client
+            .start_run(
+                &ctx.session_id,
+                StartRunRequest {
+                    input,
+                    max_steps: None,
+                    options: None,
+                },
+                None,
+            )
+            .await?;
         Ok(Outcome::Started {
-            session_id: handle.session_id().clone(),
+            session_id: ctx.session_id.clone(),
             run_id: run.id,
         })
-    }
-}
-
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
-enum ApprovalChoice {
-    #[value(alias = "once")]
-    AllowOnce,
-    #[value(alias = "session")]
-    AllowSession,
-    Deny,
-    #[value(alias = "cancel")]
-    CancelRun,
-}
-
-impl From<ApprovalChoice> for ApprovalDecision {
-    fn from(value: ApprovalChoice) -> Self {
-        match value {
-            ApprovalChoice::AllowOnce => Self::AllowOnce,
-            ApprovalChoice::AllowSession => Self::AllowSession,
-            ApprovalChoice::Deny => Self::Deny,
-            ApprovalChoice::CancelRun => Self::CancelRun,
-        }
     }
 }
 
@@ -315,7 +352,6 @@ mod tests {
             format!("/follow-up {tail}"),
             format!("/compact itm_000012 {tail}"),
             format!("/skill test {tail}"),
-            format!("/template test {tail}"),
         ] {
             let Input(InputKind::Slash(command)) = Input::parse(&line).unwrap() else {
                 panic!("expected slash command: {line}");
@@ -323,7 +359,7 @@ mod tests {
             let actual = match command {
                 Slash::FollowUp { text } => text,
                 Slash::Compact { summary, .. } => summary,
-                Slash::Skill { arguments, .. } | Slash::Template { arguments, .. } => arguments,
+                Slash::Skill { arguments, .. } => arguments,
                 _ => panic!("unexpected command for {line}"),
             };
             assert_eq!(actual, tail, "input {line:?}");
@@ -331,18 +367,31 @@ mod tests {
     }
 
     #[test]
-    fn commands_validate_arity_and_share_help() {
+    fn commands_validate_arity_and_reject_removed_legacy_commands() {
         for input in [
             "/new extra",
             "/resume",
             "/compact itm_000001",
             "/follow-up   ",
             "/status extra",
+            "/model",
+            "/models extra",
+            "/sessions extra",
+            "/approvals",
+            "/approve apr_01 allow-once",
+            "/branch itm_000001",
+            "/templates",
+            "/template foo",
             "/unknown",
         ] {
             assert!(Input::parse(input).is_err(), "input {input:?}");
         }
         assert!(Input::parse("/quit").unwrap().exits());
+        assert!(Input::parse("/fork").is_ok());
+        assert!(Input::parse("/fork itm_000001").is_ok());
+        assert!(Input::parse("/model claude-sonnet").is_ok());
+        assert!(Input::parse("/models").is_ok());
+        assert!(Input::parse("/sessions").is_ok());
         let help = Schema::command().render_long_help().to_string();
         for command in Schema::command().get_subcommands() {
             assert!(help.contains(command.get_name()));

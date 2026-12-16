@@ -1,8 +1,8 @@
 # rpi-server 设计与 API 规范
 
-本文定义 `rpi-server` 的线协议格式、HTTP REST 控制面、SSE 实时事件流、安全边界与传输扩展边界。整体分层与四层核心概念（`Session → Run → Step → Item`）见 [整体架构](architecture.md)。
+本文定义 `rpi-server` 的线协议格式、HTTP REST 控制面、SSE 实时事件流、统一配置加载（`rpi.json` / `ServerHost`）、安全边界以及官方 `rpi-client` SDK 接入方式。整体分层与四层核心概念（`Session → Run → Step → Item`）见 [整体架构](architecture.md)。
 
-## 1. 架构与传输解耦
+## 1. 架构、宿主封装与客户端解耦
 
 - **传输无关核心（`rpi_server::core::ServerCore`）**：严禁引入任何 `axum` / `http` / `hyper` / `tower` 依赖，以 Rust `async fn` 暴露全部业务用例，返回 `rpi-protocol` 类型与 `ServerError`。
   - `ModelRegistry`：托管多 Provider / 多 Model Profile 与凭证，任何查询接口绝不暴露 API Key。
@@ -10,8 +10,13 @@
   - `ApprovalIndex`：维护全局 `ApprovalId → SessionId` 索引，支撑扁平路由 `/v1/approvals/{approvalId}/reply`。
   - `IdempotencyStore`：基于 `(sessionId, Idempotency-Key)` + SHA-256 请求指纹去重与冲突检测。
   - `lifecycle`：后台空闲卸载（`idle` 且 0 活跃 SSE 订阅超时后以 `idle_timeout` 关闭并释放写锁）与优雅关闭编排。
+- **统一配置与宿主生命周期（`rpi_server::bootstrap`）**：
+  - `ConfigFile` 是全仓唯一配置文件解析器，严格解析 `camelCase` 格式的 `rpi.json`（`#[serde(deny_unknown_fields)]`），按 `--config` → `RPI_CONFIG` → `<cwd>/rpi.json` → `$XDG_CONFIG_HOME/rpi/config.json`（回退 `$HOME/.config/rpi/config.json`）顺序发现配置。
+  - `models[].apiKey` 与 `server.token` 支持 `${ENV_VAR}` 占位符展开（未设置或为空时启动阶段即报错），所有 API、`Debug` 与日志严格脱敏。
+  - `ServerHost` 集中持有 `Arc<ServerCore>`、已连接的 stdio `McpConnection` 列表与后台空闲卸载任务，提供 `ServerHost::from_config_file` 与 `ServerHost::shutdown`，由本地嵌入式 `rpi` 与常驻 `rpi serve` 共用。
 - **路线 1（已落地，`rpi_server::http`）**：`axum` HTTP REST + SSE + OpenAPI 3.1（`utoipa`），支持本地 TCP、强制鉴权的非 loopback TCP 以及 `0600` 权限的 Unix Domain Socket。
 - **路线 2（扩展预留）**：未来新增 JSON-RPC 2.0 / ACP（`stdio://` / `ws://`）时，仅需在 `crates/rpi-server/src/` 下新增传输适配模块，直接调用同一 `Arc<ServerCore>` 与 `rpi-protocol`。
+- **官方客户端 SDK（`rpi-client`）**：提供统一的 `RpiClient` trait 与 `Client` 句柄，支持 `LocalClient`（`embedded` feature，零网络直调 `Arc<ServerCore>`）与 `HttpClient`（TCP / Unix Socket / Bearer / `Idempotency-Key` / SSE `Last-Event-ID` 自动重连），保证双传输语义完全等价。详见 [`crates/rpi-client/README.md`](../crates/rpi-client/README.md)。
 
 ## 2. 线格式契约（`rpi-protocol`）
 
@@ -28,6 +33,7 @@
   - `Item`（6 变体判别联合，tag `type`）：`user_message` / `assistant_message`（`phase: commentary|final`）/ `reasoning` / `tool_call` / `compaction` / `custom`。
   - `ItemDelta`（4 变体，tag `type`）：`text_delta` / `reasoning_delta` / `tool_arguments_delta` / `tool_output_delta`。
   - `ApprovalRequest`：`id`, `sessionId`, `runId`, `stepIndex`, `itemId`, `callId`, `kind`（`command_execution|file_change|file_read|mcp_tool|tool_execution`）, `toolName`, `origin`, `arguments`, `cwd`, `targetPath`, `reason`, `ruleId`, `sessionScope`, `allowedDecisions`, `status`, `createdAt`, `expiresAt`。
+  - `SessionResources`：`instructions`（`AGENTS.md`）、`skills`（`SKILL.md`）与 `tools`（内置 / 扩展 / MCP 工具声明）。
 - **统一错误信封**：`{ "error": { "type", "code", "message", "param"?, "retryable", "requestId"?, "details"? } }`。
 
 完整字段定义以 [`crates/rpi-protocol/src/`](../crates/rpi-protocol/src/lib.rs) 与 `rpi serve openapi` 导出的 OpenAPI 3.1 Schema 为准。
@@ -35,7 +41,7 @@
 ## 3. 监听、鉴权与安全边界
 
 - **监听地址**：`--listen 127.0.0.1:4096`（默认）、`--listen unix:///tmp/rpi.sock`（检测活跃监听避免误删，清理失效残余文件，绑定后立即 `chmod 0600`，退出时删除）、`--listen 0.0.0.0:4096`。
-- **认证**：配置 `--token`（或 `RPI_SERVER_TOKEN`）时，`/v1/*` 与 `/openapi.json` 要求 `Authorization: Bearer <token>`（常量时间比对），`/healthz` 与 `/readyz` 保持开放供探针检查。**非 loopback TCP 监听强制要求有效 Token**，缺失时拒绝启动。
+- **认证**：配置 `--token`（或 `RPI_SERVER_TOKEN` / `rpi.json` `server.token`）时，`/v1/*` 与 `/openapi.json` 要求 `Authorization: Bearer <token>`（常量时间比对），`/healthz` 与 `/readyz` 保持开放供探针检查。**非 loopback TCP 监听强制要求有效 Token**，缺失时拒绝启动。
 - **浏览器 Origin 校验**：存在 `Origin` 请求头时严格校验同源或 `--allowed-origins` 白名单，非法来源返回 `403 forbidden`。
 - **目录与策略上限**：
   - `--allowed-roots` 对 `cwd` 做 `canonicalize` 白名单 containment 校验，越界返回 `403 workspace_not_allowed`。
@@ -54,21 +60,25 @@
 | `GET /v1/config` | 脱敏默认配置与策略上限 | `200`: `PublicConfig` |
 | `GET /v1/models` | 可用模型 Profile 列表（无密钥） | `200`: `ListPage<ModelInfo>` |
 
-### 会话、历史、压缩与对话树
+### 会话、资源、历史、压缩与对话树
 | 方法与路径 | 说明 | 关键参数 / 请求体 | 返回 |
 | --- | --- | --- | --- |
 | `GET /v1/sessions` | 分页列出会话（未加载走只读 `SessionStore`） | `scope=all\|loaded\|persisted`, `cwd?`, `archived=false\|true\|all`, `cursor?`, `limit?` | `200`: `ListPage<Session>` |
 | `POST /v1/sessions` | 创建并加载新会话 | `title?`, `cwd?`, `modelId?`, `persistence?`, `options?`, `permissions?`, `approvalTimeoutMs?`, `builtinTools?`, `maxSteps?`, `contextBudget?`, `autoCompact?`, `metadata?` | `201`: `Session` |
 | `GET /v1/sessions/{sessionId}` | 只读获取会话详情（不强制加载） | — | `200`: `Session` |
-| `PATCH /v1/sessions/{sessionId}` | 局部更新 `title`、`metadata`、`archived` 或空闲时 `options` | `{ title?, metadata?, archived?, options? }` | `200`: `Session` |
+| `PATCH /v1/sessions/{sessionId}` | 局部更新 `title`、`metadata`、`archived`，或空闲时原子切换 `modelId` / 更新 `options` | `{ title?, metadata?, archived?, modelId?, options? }` | `200`: `Session` |
 | `POST /v1/sessions/{sessionId}/open` | 加载/恢复已有会话（已加载幂等） | `{ options?, approvalTimeoutMs? }` | `200`: `{ session, recovered? }` |
 | `POST /v1/sessions/{sessionId}/close` | 关闭并卸载会话，释放文件写锁 | `{ force?: boolean }`（默认 `false`） | `200`: `{ id, closed: true }` |
 | `POST /v1/sessions/{sessionId}/fork` | 从指定 `fromItemId`（默认末尾）分叉新会话 | `{ fromItemId?, title?, metadata? }` | `201`: `Session` |
-| `GET /v1/sessions/{sessionId}/resources` | 查询已加载 `AGENTS.md`、Skills、Templates 与 Tools | — | `200`: `SessionResources` |
+| `GET /v1/sessions/{sessionId}/resources` | 查询会话可见的 `AGENTS.md`、Skills 与 Tools | — | `200`: `SessionResources` |
+| `POST /v1/sessions/{sessionId}/skills/{name}/expand` | 按名称权威展开工作区 Skill（已加载用内存目录，未加载只读发现） | `{ arguments?: string }`（请求体可省略） | `200`: `ExpandSkillResponse` |
 | `GET /v1/sessions/{sessionId}/items` | 分页读取当前活动路径 `Item`（未加载可只读） | `runId?`, `stepIndex?`, `order=asc\|desc`, `cursor?`, `limit?` | `200`: `ListPage<Item>` |
 | `POST /v1/sessions/{sessionId}/compact` | 空闲时压缩上下文并保留原始日志 | `{ summary?, retainedFromItemId? }` | `200`: `{ compactionItem, recordSeq }` |
 | `GET /v1/sessions/{sessionId}/tree` | 读取完整不可变对话树与当前指针 | `includeItems=false\|true` | `200`: `SessionTreeView` |
 | `POST /v1/sessions/{sessionId}/checkout` | 空闲时原地切换分支指针（`null` 为空上下文） | `{ itemId: ItemId \| null }` | `200`: `{ headItemId, recordSeq }` |
+
+- **`PATCH /v1/sessions/{sessionId}` 空闲切模型语义**：当 `modelId` 或 `options` 非空且会话非 `idle` 时返回 `409 session_busy`；`modelId` 不在 `ModelRegistry` 中时返回 `404 model_not_found`。切换时以目标 Profile 的默认 `RequestOptions` 为基底叠加本次 `options` patch，原子替换会话模型并落盘 `SessionMetadataUpdated`、广播 `session.updated`。
+- **`POST /v1/sessions/{sessionId}/skills/{name}/expand` 语义**：返回 `{ name, path, expandedText }`；会话不存在返回 `404 session_not_found`，技能不存在返回 `404 skill_not_found`（`ErrorCode::SkillNotFound`）。
 
 ### 任务与多步控制
 | 方法与路径 | 说明 | 请求头 / 参数 / 请求体 | 返回 |
@@ -95,7 +105,7 @@
 | `400` | `invalid_request_error` | `malformed_json`, `invalid_parameter`, `blank_input` | `false` |
 | `401` | `authentication_error` | `unauthenticated`, `invalid_token` | `false` |
 | `403` | `permission_error` | `forbidden`, `workspace_not_allowed`, `policy_ceiling_exceeded` | `false` |
-| `404` | `not_found_error` | `session_not_found`, `run_not_found`, `item_not_found`, `approval_not_found`, `model_not_found` | `false` |
+| `404` | `not_found_error` | `session_not_found`, `run_not_found`, `item_not_found`, `approval_not_found`, `model_not_found`, `skill_not_found` | `false` |
 | `408` | `timeout_error` | `wait_timeout` | `true` |
 | `409` | `conflict_error` | `session_busy`, `session_already_exists`, `stale_run`, `approval_conflict`, `idempotency_conflict` | `false` |
 | `422` | `invalid_request_error` | `invalid_approval_decision`, `invalid_cursor`, `invalid_compaction_boundary` | `false` |
@@ -119,4 +129,4 @@
 | **Item** | `item.started` / `item.delta` / `item.completed` | `runId`, `stepIndex`, `item`（或 `itemId` + `delta: ItemDelta`） |
 | **Approval** | `approval.requested` / `approval.resolved` | `approval: ApprovalRequest` |
 
-**无头 SDK 最简链路（无需开 SSE）**：`POST /v1/sessions` → `POST /v1/sessions/{id}/runs`（带 `Idempotency-Key`）→ `GET /v1/sessions/{id}/runs/{runId}/wait`。可运行示例见 [`sdk_client.rs`](../crates/rpi-server/examples/sdk_client.rs)。
+**SDK 接入示例**：使用官方 [`rpi-client`](../crates/rpi-client/README.md)（支持 `HttpClient` 与嵌入式 `LocalClient`）即可零样板完成创建会话、幂等启动 Run、消费 SSE 与等待完成；离线可运行示例见 [`sdk_client.rs`](../crates/rpi-server/examples/sdk_client.rs)。

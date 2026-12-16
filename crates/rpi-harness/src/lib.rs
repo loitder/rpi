@@ -41,5 +41,5 @@ pub use prompt::PromptSnapshot;
 pub use resources::InstructionSource;
 pub use runtime::Runtime;
 pub use session::{SessionHandle, SessionStatus, SessionView};
-pub use skills::{PromptTemplate, ResourceCatalog, Skill};
+pub use skills::{ResourceCatalog, Skill};
 pub use store::{ForkOptions, ItemQuery, RunQuery, SessionListFilter, SessionStore};

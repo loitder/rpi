@@ -28,11 +28,12 @@ use rpi_protocol::{
     ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ArchivedFilter,
     CheckoutRequest, CheckoutResponse, ClearInputsResponse, CloseSessionRequest,
     CloseSessionResponse, CompactSessionRequest, CompactSessionResponse, CreateSessionRequest,
-    EnqueueInputRequest, EnqueueInputResponse, ForkSessionRequest, HealthResponse, InputDelivery,
-    Item, ListPage, ModelInfo, OpenSessionRequest, OpenSessionResponse, PersistenceMode,
-    PublicConfig, ReadyResponse, ResourceEntry, Run, RunId, ServerInfo, Session,
-    SessionCloseReason, SessionId, SessionResources, SessionScopeFilter, SessionStatus,
-    SessionTreeView, SortOrder, StartRunRequest, StepSummary, UpdateSessionRequest,
+    EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest, ExpandSkillResponse,
+    ForkSessionRequest, HealthResponse, InputDelivery, Item, ListPage, ModelInfo,
+    OpenSessionRequest, OpenSessionResponse, PersistenceMode, PublicConfig, ReadyResponse,
+    ResourceEntry, Run, RunId, ServerInfo, Session, SessionCloseReason, SessionId,
+    SessionResources, SessionScopeFilter, SessionStatus, SessionTreeView, SortOrder,
+    StartRunRequest, StepSummary, UpdateSessionRequest,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -527,7 +528,6 @@ impl ServerCore {
         workspace.context_budget = context_budget;
         workspace.auto_compact = auto_compact;
         workspace.skill_directories = self.config.skill_directories.clone();
-        workspace.template_directories = self.config.template_directories.clone();
         workspace.extensions = self.config.extensions.clone();
 
         let request_options = match req.options.as_ref() {
@@ -565,11 +565,12 @@ impl ServerCore {
             .map_err(ServerError::from)
     }
 
-    /// Applies partial metadata, archive, or idle-only model option updates (`PATCH /v1/sessions/{id}`).
+    /// Applies partial metadata, archive, or idle-only model / option updates (`PATCH /v1/sessions/{id}`).
     ///
     /// # Errors
-    /// Returns [`ServerError::SessionBusy`] if `options` is patched while busy,
-    /// [`ServerError::SessionNotFound`] if unknown, or [`ServerError::InvalidParameter`] if unloaded.
+    /// Returns [`ServerError::SessionBusy`] if `options` or `model_id` is patched while busy,
+    /// [`ServerError::ModelNotFound`] if `model_id` is unknown, [`ServerError::SessionNotFound`]
+    /// if unknown, or [`ServerError::InvalidParameter`] if unloaded.
     pub async fn update_session(
         &self,
         session_id: &SessionId,
@@ -577,8 +578,21 @@ impl ServerCore {
     ) -> Result<Session, ServerError> {
         self.ensure_accepting()?;
         let handle = self.require_loaded_handle(session_id).await?;
+        let model_switch = if let Some(ref model_id) = req.model_id {
+            let profile = self.models.resolve(Some(model_id))?;
+            let opts = match req.options.as_ref() {
+                Some(patch) => apply_model_options_patch(&profile.default_options, patch),
+                None => profile.default_options.clone(),
+            };
+            Some((profile.client.clone(), profile.model.clone(), opts))
+        } else {
+            None
+        };
         self.events.touch_activity(session_id);
-        handle.update_metadata(req).await.map_err(ServerError::from)
+        handle
+            .update_session(req, model_switch)
+            .await
+            .map_err(ServerError::from)
     }
 
     /// Loads or recovers a persisted session into memory, idempotently returning an already loaded session.
@@ -630,7 +644,6 @@ impl ServerCore {
         workspace.context_budget = self.config.default_context_budget;
         workspace.auto_compact = self.config.default_auto_compact;
         workspace.skill_directories = self.config.skill_directories.clone();
-        workspace.template_directories = self.config.template_directories.clone();
         workspace.extensions = self.config.extensions.clone();
 
         let request_options = match req.options.as_ref() {
@@ -730,7 +743,7 @@ impl ServerCore {
             .map_err(ServerError::from)
     }
 
-    /// Queries workspace instructions, skills, prompt templates, and registered tool declarations.
+    /// Queries workspace instructions, skills, and registered tool declarations.
     ///
     /// # Errors
     /// Returns [`ServerError::SessionNotFound`] if the session does not exist.
@@ -744,7 +757,6 @@ impl ServerCore {
         let persisted = self.store.read_session(session_id)?;
         let mut workspace = WorkspaceOptions::new(&persisted.cwd);
         workspace.skill_directories = self.config.skill_directories.clone();
-        workspace.template_directories = self.config.template_directories.clone();
         let catalog = ResourceCatalog::discover(&workspace).await?;
         Ok(SessionResources {
             instructions: Vec::new(),
@@ -754,19 +766,50 @@ impl ServerCore {
                 .map(|s| ResourceEntry {
                     name: s.name.clone(),
                     path: s.path.display().to_string(),
-                    description: Some(s.description.clone()),
-                })
-                .collect(),
-            prompt_templates: catalog
-                .templates
-                .iter()
-                .map(|t| ResourceEntry {
-                    name: t.name.clone(),
-                    path: t.path.display().to_string(),
-                    description: None,
+                    description: (!s.description.is_empty()).then(|| s.description.clone()),
                 })
                 .collect(),
             tools: Vec::new(),
+        })
+    }
+
+    /// Expands a workspace skill by name for a loaded or unloaded session
+    /// (`POST /v1/sessions/{id}/skills/{name}/expand`).
+    ///
+    /// For loaded sessions, expands via the in-memory session catalog. For unloaded sessions,
+    /// reads persisted session metadata and discovers skills on disk without opening the session
+    /// or taking a write lock.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`] if the session does not exist, or
+    /// [`ServerError::SkillNotFound`] if the named skill is not available.
+    pub async fn expand_skill(
+        &self,
+        session_id: &SessionId,
+        name: &str,
+        req: ExpandSkillRequest,
+    ) -> Result<ExpandSkillResponse, ServerError> {
+        if let Ok(handle) = self.loaded_handle(session_id).await {
+            self.events.touch_activity(session_id);
+            return handle
+                .expand_skill(name, req.arguments.as_deref())
+                .await
+                .map_err(ServerError::from);
+        }
+        let persisted = self.store.read_session(session_id)?;
+        let mut workspace = WorkspaceOptions::new(&persisted.cwd);
+        workspace.skill_directories = self.config.skill_directories.clone();
+        let catalog = ResourceCatalog::discover(&workspace).await?;
+        let skill = catalog
+            .skills
+            .iter()
+            .find(|s| s.name == name)
+            .ok_or_else(|| ServerError::SkillNotFound(name.to_owned()))?;
+        let expanded_text = skill.expand(req.arguments.as_deref()).await?;
+        Ok(ExpandSkillResponse {
+            name: skill.name.clone(),
+            path: skill.path.display().to_string(),
+            expanded_text,
         })
     }
 

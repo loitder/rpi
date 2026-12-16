@@ -6,9 +6,8 @@ mod tests;
 
 use crate::Extension;
 pub use error::McpError;
-use rpi_agent::{
-    AgentToolResult, CancellationToken, DynamicTool, ToolContext, ToolError, ToolExecutionMode,
-};
+pub use rpi_agent::CancellationToken;
+use rpi_agent::{AgentToolResult, DynamicTool, ToolContext, ToolError, ToolExecutionMode};
 use rpi_ai::{Tool, ToolCall};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, process::Stdio, sync::Arc, time::Duration};

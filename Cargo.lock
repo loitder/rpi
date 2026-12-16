@@ -1844,9 +1844,7 @@ dependencies = [
  "pulldown-cmark",
  "ratatui",
  "ratatui-textarea",
- "rpi-agent",
- "rpi-ai",
- "rpi-harness",
+ "rpi-client",
  "rpi-protocol",
  "rpi-server",
  "serde",
@@ -1855,6 +1853,29 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "rpi-client"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "percent-encoding",
+ "reqwest",
+ "rpi-ai",
+ "rpi-protocol",
+ "rpi-server",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -1897,6 +1918,7 @@ dependencies = [
  "hyper-util",
  "reqwest",
  "rpi-ai",
+ "rpi-client",
  "rpi-harness",
  "rpi-protocol",
  "serde",

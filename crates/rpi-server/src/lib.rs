@@ -5,10 +5,16 @@
 //! ACP over `stdio://` or `ws://`) can invoke every operation on [`ServerCore`] directly without
 //! touching `rpi-harness`, `rpi-agent`, or `rpi-ai`.
 
+pub mod bootstrap;
 pub mod config;
 pub mod core;
 pub mod error;
 pub mod http;
+
+pub use bootstrap::{
+    BootstrapOverrides, ConfigFile, DefaultsConfig, McpEntryConfig, ModelEntryConfig, ServerHost,
+    ServerSectionConfig, discover_config_path, expand_env_vars,
+};
 
 pub use config::{
     AuthConfig, AuthToken, DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_EVENT_REPLAY_CAPACITY,
@@ -24,3 +30,4 @@ pub use core::{
 };
 pub use error::{ParseListenAddrError, ServerError, StartupError};
 pub use http::{BoundAddr, HttpServer, build_router, openapi::openapi_doc};
+pub use rpi_harness::{ItemQuery, RunQuery};

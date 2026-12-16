@@ -11,9 +11,8 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Paragraph, Widget, Wrap},
 };
-use rpi_harness::SessionView;
 use rpi_protocol::{
-    Item, ItemDelta, ItemId, ItemStatus, RunId, Sequence, ServerEvent, ServerEventPayload,
+    Item, ItemDelta, ItemId, ItemStatus, RunId, Sequence, ServerEvent, ServerEventPayload, Session,
     SessionId,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,35 +113,40 @@ impl Transcript {
             || !self.notices.is_empty()
     }
 
-    pub fn baseline(&mut self, snapshot: &SessionView) {
-        self.session = Some(snapshot.session.id.clone());
-        self.event = snapshot.session.event_seq.unwrap_or(Sequence::ZERO);
+    pub fn invalidate_history(&mut self) {
+        self.history_dirty = true;
+    }
+
+    pub fn baseline(&mut self, session: &Session, items: &[Item]) {
+        self.session = Some(session.id.clone());
+        self.event = session.event_seq.unwrap_or(Sequence::ZERO);
         self.thinking.clear();
         self.text.clear();
         self.dirty_tools.extend(self.live.keys().cloned());
         self.live.clear();
         self.temporary_dirty = true;
-        self.sync(snapshot);
-        self.fragment = snapshot.session.active_run_id.is_some();
+        self.history_dirty = true;
+        self.sync(session, items);
+        self.fragment = session.active_run_id.is_some();
     }
 
-    pub fn sync(&mut self, snapshot: &SessionView) {
-        if self.observed_record != Some(snapshot.session.record_seq)
-            || self.run != snapshot.session.active_run_id
-        {
+    pub fn sync(&mut self, session: &Session, items: &[Item]) {
+        if self.observed_record != Some(session.record_seq) || self.run != session.active_run_id {
             self.thinking.clear();
             self.text.clear();
             self.fragment = false;
             self.temporary_dirty = true;
         }
-        if self.run != snapshot.session.active_run_id {
+        if self.run != session.active_run_id {
             self.dirty_tools.extend(self.live.keys().cloned());
             self.live.clear();
         }
-        self.observed_record = Some(snapshot.session.record_seq);
-        self.run = snapshot.session.active_run_id.clone();
-        self.item_count = snapshot.items.len();
-        // Watch publishes deltas too; leave pending broadcast events consumable.
+        self.observed_record = Some(session.record_seq);
+        self.run = session.active_run_id.clone();
+        if self.item_count != items.len() {
+            self.history_dirty = true;
+        }
+        self.item_count = items.len();
     }
 
     pub fn notice(&mut self, text: &str) {
@@ -158,8 +162,8 @@ impl Transcript {
         self.history_dirty = true;
     }
 
-    pub fn lagged(&mut self, snapshot: &SessionView) {
-        self.baseline(snapshot);
+    pub fn lagged(&mut self, session: &Session, items: &[Item]) {
+        self.baseline(session, items);
         self.fragment = true;
         self.notice("Display updates skipped; committed history synchronized. Following draft is a fragment.");
     }
@@ -175,18 +179,18 @@ impl Transcript {
         }
     }
 
-    pub fn event(&mut self, event: &ServerEvent, snapshot: &SessionView) {
+    pub fn event(&mut self, event: &ServerEvent, session: &Session, items: &[Item]) {
         if self.session.as_ref() != Some(&event.session_id) || event.event_seq <= self.event {
             return;
         }
         if event.event_seq.value() != self.event.value().saturating_add(1) {
-            self.lagged(snapshot);
+            self.lagged(session, items);
             if event.event_seq <= self.event {
                 return;
             }
         }
         self.event = self.event.max(event.event_seq);
-        self.sync(snapshot);
+        self.sync(session, items);
         let run_id = match &event.payload {
             ServerEventPayload::ItemDelta { run_id, .. }
             | ServerEventPayload::StepRetrying { run_id, .. }
@@ -198,14 +202,14 @@ impl Transcript {
             }
             _ => return,
         };
-        if snapshot.session.active_run_id.as_ref() != Some(run_id) {
+        if session.active_run_id.as_ref() != Some(run_id) {
             return;
         }
         match &event.payload {
             ServerEventPayload::ItemDelta {
                 delta: ItemDelta::TextDelta { text },
                 ..
-            } if event.record_seq >= snapshot.session.record_seq => {
+            } if event.record_seq >= session.record_seq => {
                 if self.text.len() < 128 * 1024 {
                     self.text.push_str(text);
                 }
@@ -213,13 +217,13 @@ impl Transcript {
             ServerEventPayload::ItemDelta {
                 delta: ItemDelta::ReasoningDelta { text },
                 ..
-            } if event.record_seq >= snapshot.session.record_seq => {
+            } if event.record_seq >= session.record_seq => {
                 if self.thinking.len() < 128 * 1024 {
                     self.thinking.push_str(text);
                 }
             }
             ServerEventPayload::StepRetrying { attempt, error, .. }
-                if event.record_seq >= snapshot.session.record_seq =>
+                if event.record_seq >= session.record_seq =>
             {
                 self.thinking.clear();
                 self.text.clear();
@@ -230,7 +234,7 @@ impl Transcript {
                 delta: ItemDelta::ToolOutputDelta { update },
                 ..
             } => {
-                let is_active_tool = snapshot.items.iter().any(|item| {
+                let is_active_tool = items.iter().any(|item| {
                     matches!(
                         item,
                         Item::ToolCall { id, status, .. }
@@ -251,21 +255,19 @@ impl Transcript {
         self.temporary_dirty = true;
     }
 
-    fn reconcile(&mut self, snapshot: &SessionView) {
+    fn reconcile(&mut self, session: &Session, items: &[Item]) {
         let mut specs = Vec::new();
         let mut notices: Vec<_> = self.notices.iter().collect();
-        notices.sort_by_key(|notice| notice.after_item.min(snapshot.items.len()));
+        notices.sort_by_key(|notice| notice.after_item.min(items.len()));
         let mut notices = notices.into_iter().peekable();
-        for index in 0..=snapshot.items.len() {
-            while let Some(notice) =
-                notices.next_if(|n| n.after_item.min(snapshot.items.len()) == index)
-            {
+        for index in 0..=items.len() {
+            while let Some(notice) = notices.next_if(|n| n.after_item.min(items.len()) == index) {
                 specs.push((
                     BlockKey::Notice(notice.id),
                     Content::Text(notice.text.clone(), Style::default()),
                 ));
             }
-            let Some(item) = snapshot.items.get(index) else {
+            let Some(item) = items.get(index) else {
                 break;
             };
             match item {
@@ -319,8 +321,8 @@ impl Transcript {
                         ItemStatus::InProgress | ItemStatus::AwaitingApproval
                     ) && run_id
                         .as_ref()
-                        .map_or(snapshot.session.active_run_id.is_some(), |run| {
-                            snapshot.session.active_run_id.as_ref() == Some(run)
+                        .map_or(session.active_run_id.is_some(), |run| {
+                            session.active_run_id.as_ref() == Some(run)
                         });
                     specs.push((
                         BlockKey::Tool(key.clone()),
@@ -413,14 +415,14 @@ impl Transcript {
         }
     }
 
-    pub fn prepare(&mut self, snapshot: &SessionView, width: u16) {
+    pub fn prepare(&mut self, session: &Session, items: &[Item], width: u16) {
         if width == 0 {
             return;
         }
         let resized = self.width != width;
         let changing = resized
             || self.temporary_dirty
-            || self.record != Some(snapshot.session.record_seq)
+            || self.record != Some(session.record_seq)
             || self.history_dirty
             || !self.dirty_tools.is_empty();
         let reading_anchor = (self.anchor.is_none() && changing)
@@ -428,7 +430,7 @@ impl Transcript {
             .flatten();
         if self.anchor.is_none()
             && (resized
-                || self.record != Some(snapshot.session.record_seq)
+                || self.record != Some(session.record_seq)
                 || self.history_dirty
                 || !self.dirty_tools.is_empty())
             && let Some(top) = self.top
@@ -439,10 +441,10 @@ impl Transcript {
                 self.offsets[index] as isize - top as isize,
             ));
         }
-        if self.record != Some(snapshot.session.record_seq) || self.history_dirty {
-            self.sync(snapshot);
-            self.reconcile(snapshot);
-            self.record = Some(snapshot.session.record_seq);
+        if self.record != Some(session.record_seq) || self.history_dirty {
+            self.sync(session, items);
+            self.reconcile(session, items);
+            self.record = Some(session.record_seq);
             self.history_dirty = false;
             #[cfg(test)]
             {
@@ -925,27 +927,20 @@ pub(super) fn wrap(text: &str, width: u16) -> Vec<Line<'static>> {
 }
 
 #[cfg(test)]
-pub(super) fn fixture() -> SessionView {
+pub(super) fn fixture_session() -> Session {
     serde_json::from_value(serde_json::json!({
-        "session": {
-            "id": "ses_test",
-            "cwd": "/workspace",
-            "loaded": true,
-            "status": "busy",
-            "model": {"id": "fixture", "provider": "local"},
-            "activeRunId": "run_000001",
-            "recordSeq": "1",
-            "eventSeq": "0",
-            "usage": {},
-            "metadata": {},
-            "createdAt": "2026-12-15T10:00:00.000Z",
-            "updatedAt": "2026-12-15T10:00:00.000Z"
-        },
-        "items": [],
-        "pending_approvals": [],
-        "head_item_id": null,
-        "latest_run": null,
-        "recovered": null
+        "id": "ses_test",
+        "cwd": "/workspace",
+        "loaded": true,
+        "status": "busy",
+        "model": {"id": "fixture", "provider": "local"},
+        "activeRunId": "run_000001",
+        "recordSeq": "1",
+        "eventSeq": "0",
+        "usage": {},
+        "metadata": {},
+        "createdAt": "2026-12-15T10:00:00.000Z",
+        "updatedAt": "2026-12-15T10:00:00.000Z"
     }))
     .unwrap()
 }
@@ -1059,8 +1054,13 @@ mod tests {
         )
     }
 
-    fn output(transcript: &mut Transcript, snapshot: &SessionView, width: u16) -> String {
-        transcript.prepare(snapshot, width);
+    fn output(
+        transcript: &mut Transcript,
+        session: &Session,
+        items: &[Item],
+        width: u16,
+    ) -> String {
+        transcript.prepare(session, items, width);
         transcript
             .window(u16::MAX)
             .iter()
@@ -1071,8 +1071,8 @@ mod tests {
 
     #[test]
     fn disclosures_survive_resize_resync_and_detail_mode_without_reusing_item_ids() {
-        let mut snapshot = fixture();
-        snapshot.items = vec![
+        let mut session = fixture_session();
+        let mut items = vec![
             tool_item(
                 "itm_000001",
                 "same",
@@ -1093,29 +1093,29 @@ mod tests {
             ),
         ];
         let mut transcript = Transcript::default();
-        transcript.baseline(&snapshot);
-        transcript.prepare(&snapshot, 80);
+        transcript.baseline(&session, &items);
+        transcript.prepare(&session, &items, 80);
         transcript.window(20);
         transcript.toggle_browse();
         transcript.toggle_selected();
-        let text = output(&mut transcript, &snapshot, 80);
+        let text = output(&mut transcript, &session, &items, 80);
         assert!(text.contains("FIRST_BODY"));
         assert!(!text.contains("SECOND_BODY"));
         let reflows = transcript.reflows;
-        transcript.prepare(&snapshot, 80);
+        transcript.prepare(&session, &items, 80);
         assert_eq!(
             transcript.reflows, reflows,
             "unchanged frames reuse block caches"
         );
         transcript.toggle_details();
-        let text = output(&mut transcript, &snapshot, 80);
+        let text = output(&mut transcript, &session, &items, 80);
         assert!(text.contains("FIRST_BODY") && text.contains("SECOND_BODY"));
         transcript.toggle_details();
-        transcript.baseline(&snapshot);
-        let text = output(&mut transcript, &snapshot, 35);
+        transcript.baseline(&session, &items);
+        let text = output(&mut transcript, &session, &items, 35);
         assert!(text.contains("FIRST_BODY"));
         assert!(!text.contains("SECOND_BODY"));
-        snapshot.items = vec![tool_item(
+        items = vec![tool_item(
             "itm_000005",
             "same",
             "read",
@@ -1124,8 +1124,8 @@ mod tests {
             Some("BRANCH_BODY"),
             Some(false),
         )];
-        snapshot.session.record_seq = snapshot.session.record_seq.next();
-        let text = output(&mut transcript, &snapshot, 80);
+        session.record_seq = session.record_seq.next();
+        let text = output(&mut transcript, &session, &items, 80);
         assert!(
             !text.contains("BRANCH_BODY"),
             "a different declaring item starts collapsed"
@@ -1134,8 +1134,8 @@ mod tests {
 
     #[test]
     fn parallel_live_output_accumulates_across_commits_and_settles_in_call_order() {
-        let mut snapshot = fixture();
-        snapshot.items = vec![
+        let mut session = fixture_session();
+        let mut items = vec![
             user_item("itm_000001", "QUESTION"),
             tool_item(
                 "itm_000002",
@@ -1157,28 +1157,37 @@ mod tests {
             ),
         ];
         let mut transcript = Transcript::default();
-        transcript.baseline(&snapshot);
+        transcript.baseline(&session, &items);
         transcript.toggle_details();
-        transcript.prepare(&snapshot, 80);
+        transcript.prepare(&session, &items, 80);
         let reflows = transcript.reflows;
-        transcript.event(&progress(1, 1, "itm_000003", "stdout", "part"), &snapshot);
-        transcript.prepare(&snapshot, 80);
+        transcript.event(
+            &progress(1, 1, "itm_000003", "stdout", "part"),
+            &session,
+            &items,
+        );
+        transcript.prepare(&session, &items, 80);
         assert_eq!(
             transcript.reflows,
             reflows + 1,
             "only the changed tool reflows"
         );
-        snapshot.session.record_seq = Sequence::new(2);
-        transcript.sync(&snapshot);
-        transcript.event(&progress(2, 1, "itm_000003", "stdout", "-two\n"), &snapshot);
+        session.record_seq = Sequence::new(2);
+        transcript.sync(&session, &items);
+        transcript.event(
+            &progress(2, 1, "itm_000003", "stdout", "-two\n"),
+            &session,
+            &items,
+        );
         transcript.event(
             &progress(3, 2, "itm_000002", "stderr", "first error\n"),
-            &snapshot,
+            &session,
+            &items,
         );
-        let text = output(&mut transcript, &snapshot, 80);
+        let text = output(&mut transcript, &session, &items, 80);
         assert!(text.contains("part-two"));
         assert!(text.find("FIRST_COMMAND") < text.find("SECOND_COMMAND"));
-        snapshot.items[1] = tool_item(
+        items[1] = tool_item(
             "itm_000002",
             "z",
             "bash",
@@ -1187,12 +1196,12 @@ mod tests {
             Some("FIRST_FINAL"),
             Some(true),
         );
-        snapshot.session.record_seq = Sequence::new(3);
-        let text = output(&mut transcript, &snapshot, 80);
+        session.record_seq = Sequence::new(3);
+        let text = output(&mut transcript, &session, &items, 80);
         assert!(text.contains("FIRST_FINAL"));
         assert!(text.contains("part-two"));
         assert!(!text.contains("first error"));
-        snapshot.items[2] = tool_item(
+        items[2] = tool_item(
             "itm_000003",
             "a",
             "bash",
@@ -1201,17 +1210,18 @@ mod tests {
             Some("SECOND_FINAL"),
             Some(false),
         );
-        snapshot.session.record_seq = Sequence::new(4);
-        let text = output(&mut transcript, &snapshot, 80);
+        session.record_seq = Sequence::new(4);
+        let text = output(&mut transcript, &session, &items, 80);
         assert!(text.find("FIRST_FINAL") < text.find("SECOND_FINAL"));
         assert!(!text.contains("part-two"));
     }
 
     #[test]
     fn reasoning_deltas_and_committed_reasoning_items_render() {
-        let mut snapshot = fixture();
+        let mut session = fixture_session();
+        let mut items = Vec::new();
         let mut transcript = Transcript::default();
-        transcript.baseline(&snapshot);
+        transcript.baseline(&session, &items);
         let reasoning_evt = ServerEvent::new(
             "evt_1",
             ts(),
@@ -1227,12 +1237,12 @@ mod tests {
                 },
             },
         );
-        transcript.event(&reasoning_evt, &snapshot);
-        let streamed = output(&mut transcript, &snapshot, 80);
+        transcript.event(&reasoning_evt, &session, &items);
+        let streamed = output(&mut transcript, &session, &items, 80);
         assert!(streamed.contains("Thinking:"));
         assert!(streamed.contains("checking constraints"));
 
-        snapshot.items.push(Item::Reasoning {
+        items.push(Item::Reasoning {
             id: ItemId::try_new("itm_000001").unwrap(),
             session_id: SessionId::try_new("ses_test").unwrap(),
             run_id: Some(RunId::try_new("run_000001").unwrap()),
@@ -1243,16 +1253,16 @@ mod tests {
             redacted: Some(false),
             created_at: ts(),
         });
-        snapshot.session.record_seq = Sequence::new(2);
-        snapshot.session.active_run_id = None;
-        let committed = output(&mut transcript, &snapshot, 80);
+        session.record_seq = Sequence::new(2);
+        session.active_run_id = None;
+        let committed = output(&mut transcript, &session, &items, 80);
         assert!(committed.contains("checking constraints"));
     }
 
     #[test]
     fn mouse_disclosure_keeps_header_at_its_viewport_row_and_ignores_other_areas() {
-        let mut snapshot = fixture();
-        snapshot.items = vec![
+        let session = fixture_session();
+        let items = vec![
             user_item("itm_000001", "before\nmore context"),
             tool_item(
                 "itm_000002",
@@ -1271,8 +1281,8 @@ mod tests {
             assistant_item("itm_000003", &"following\n".repeat(40)),
         ];
         let mut transcript = Transcript::default();
-        transcript.baseline(&snapshot);
-        transcript.prepare(&snapshot, 76);
+        transcript.baseline(&session, &items);
+        transcript.prepare(&session, &items, 76);
         transcript.viewport(Rect::new(2, 3, 76, 10));
         transcript.top = Some(1);
         transcript.window(10);
@@ -1286,7 +1296,7 @@ mod tests {
         assert!(transcript.expanded.is_empty());
         transcript.click(3, 3 + header_row as u16);
         assert!(transcript.browsing());
-        transcript.prepare(&snapshot, 76);
+        transcript.prepare(&session, &items, 76);
         transcript.window(10);
         assert_eq!(
             transcript.offsets[index] - transcript.visible_top,
@@ -1298,7 +1308,7 @@ mod tests {
                 .any(|span| span.content.contains("body 0"))
         }));
         transcript.click(3, 3 + header_row as u16);
-        transcript.prepare(&snapshot, 76);
+        transcript.prepare(&session, &items, 76);
         transcript.window(10);
         assert_eq!(
             transcript.offsets[index] - transcript.visible_top,
@@ -1335,26 +1345,31 @@ mod tests {
 
     #[test]
     fn events_reconcile_commits_retries_gaps_and_session_run_identity() {
-        let mut snapshot = fixture();
+        let mut session = fixture_session();
+        let items = Vec::new();
         let mut transcript = Transcript::default();
-        transcript.baseline(&snapshot);
+        transcript.baseline(&session, &items);
         assert!(transcript.fragment);
-        transcript.prepare(&snapshot, 30);
-        transcript.event(&delta(1, 1, "run_000001", "first"), &snapshot);
-        snapshot.session.event_seq = Some(Sequence::new(2));
-        transcript.sync(&snapshot);
-        transcript.event(&delta(2, 1, "run_000001", " second"), &snapshot);
+        transcript.prepare(&session, &items, 30);
+        transcript.event(&delta(1, 1, "run_000001", "first"), &session, &items);
+        session.event_seq = Some(Sequence::new(2));
+        transcript.sync(&session, &items);
+        transcript.event(&delta(2, 1, "run_000001", " second"), &session, &items);
         assert_eq!(transcript.text, "first second");
         let mut foreign = delta(3, 1, "run_000001", "foreign");
         foreign.session_id = SessionId::try_new("ses_other").unwrap();
-        transcript.event(&foreign, &snapshot);
-        transcript.event(&delta(3, 1, "run_000002", "stale run"), &snapshot);
+        transcript.event(&foreign, &session, &items);
+        transcript.event(&delta(3, 1, "run_000002", "stale run"), &session, &items);
         assert_eq!(transcript.text, "first second");
-        snapshot.session.record_seq = Sequence::new(2);
-        transcript.sync(&snapshot);
-        transcript.event(&delta(4, 1, "run_000001", "late committed text"), &snapshot);
+        session.record_seq = Sequence::new(2);
+        transcript.sync(&session, &items);
+        transcript.event(
+            &delta(4, 1, "run_000001", "late committed text"),
+            &session,
+            &items,
+        );
         assert!(transcript.text.is_empty());
-        transcript.event(&delta(5, 2, "run_000001", "new"), &snapshot);
+        transcript.event(&delta(5, 2, "run_000001", "new"), &session, &items);
         let retry = ServerEvent::new(
             "evt_6",
             ts(),
@@ -1368,35 +1383,35 @@ mod tests {
                 error: ApiErrorBody::custom(ErrorType::ServerError, "retry", "retry", true),
             },
         );
-        transcript.event(&retry, &snapshot);
+        transcript.event(&retry, &session, &items);
         assert!(transcript.text.is_empty());
-        transcript.event(&delta(8, 2, "run_000001", "fragment"), &snapshot);
+        transcript.event(&delta(8, 2, "run_000001", "fragment"), &session, &items);
         assert_eq!(transcript.text, "fragment");
         assert!(transcript.fragment);
-        snapshot.session.active_run_id = None;
-        transcript.sync(&snapshot);
-        transcript.event(&delta(9, 2, "run_000001", "late"), &snapshot);
+        session.active_run_id = None;
+        transcript.sync(&session, &items);
+        transcript.event(&delta(9, 2, "run_000001", "late"), &session, &items);
         assert!(transcript.text.is_empty());
     }
 
     #[test]
     fn cached_history_is_reused_during_dense_updates_and_scrolling_stays_anchored() {
-        let mut snapshot = fixture();
-        snapshot.items = (1..=2_000)
+        let session = fixture_session();
+        let items: Vec<_> = (1..=2_000)
             .map(|i| user_item(&format!("itm_{i:06}"), "A long history row 你好 é 👨‍👩‍👧‍👦"))
             .collect();
         let mut transcript = Transcript::default();
-        transcript.baseline(&snapshot);
+        transcript.baseline(&session, &items);
         let start = Instant::now();
-        transcript.prepare(&snapshot, 60);
+        transcript.prepare(&session, &items, 60);
         let initial = start.elapsed();
         transcript.window(20);
         transcript.scroll(true);
         let anchored = transcript.top;
         let start = Instant::now();
         for sequence in 1..=1_000 {
-            transcript.event(&delta(sequence, 1, "run_000001", "x"), &snapshot);
-            transcript.prepare(&snapshot, 60);
+            transcript.event(&delta(sequence, 1, "run_000001", "x"), &session, &items);
+            transcript.prepare(&session, &items, 60);
             assert_eq!(transcript.window(20).len(), 20);
         }
         assert_eq!(transcript.rebuilds, 1);
@@ -1406,7 +1421,7 @@ mod tests {
             start.elapsed(),
             transcript.rebuilds
         );
-        transcript.prepare(&snapshot, 30);
+        transcript.prepare(&session, &items, 30);
         assert_eq!(transcript.rebuilds, 2);
         for _ in 0..1_000 {
             transcript.scroll(false);
@@ -1417,24 +1432,24 @@ mod tests {
     #[test]
     fn assistant_markdown_streams_and_commits_with_the_same_styled_body() {
         let body = "# 标题\n\n**bold** `inline`\n\n```rust\n\tlet x = 1;\n```";
-        let mut snapshot = fixture();
-        snapshot.items = vec![user_item("itm_000001", "**keep user source**")];
+        let mut session = fixture_session();
+        let mut items = vec![user_item("itm_000001", "**keep user source**")];
         let mut transcript = Transcript::default();
-        transcript.baseline(&snapshot);
-        transcript.event(&delta(1, 1, "run_000001", body), &snapshot);
-        transcript.prepare(&snapshot, 40);
+        transcript.baseline(&session, &items);
+        transcript.event(&delta(1, 1, "run_000001", body), &session, &items);
+        transcript.prepare(&session, &items, 40);
         let draft = transcript.transient.clone();
         let reflows = transcript.reflows;
-        transcript.prepare(&snapshot, 40);
+        transcript.prepare(&session, &items, 40);
         assert_eq!(transcript.reflows, reflows);
-        snapshot.items.push(assistant_item("itm_000002", body));
-        snapshot.session.record_seq = snapshot.session.record_seq.next();
-        snapshot.session.active_run_id = None;
-        transcript.prepare(&snapshot, 40);
+        items.push(assistant_item("itm_000002", body));
+        session.record_seq = session.record_seq.next();
+        session.active_run_id = None;
+        transcript.prepare(&session, &items, 40);
         let committed = transcript.blocks[1].rows.clone();
         assert_eq!(&draft[2..], &committed[1..]);
         assert!(transcript.transient.is_empty());
-        assert!(output(&mut transcript, &snapshot, 40).contains("**keep user source**"));
+        assert!(output(&mut transcript, &session, &items, 40).contains("**keep user source**"));
     }
 
     #[test]

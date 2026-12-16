@@ -125,7 +125,7 @@ pub struct SessionTreeView {
     pub nodes: Vec<SessionTreeNode>,
 }
 
-/// Metadata for a loaded workspace skill or Markdown prompt template.
+/// Metadata for a loaded workspace skill.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -155,7 +155,7 @@ pub struct ToolDeclaration {
     pub parameters: Option<serde_json::Value>,
 }
 
-/// Loaded workspace instructions, skills, prompt templates, and tool declarations for a session.
+/// Loaded workspace instructions, skills, and tool declarations for a session.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -166,9 +166,6 @@ pub struct SessionResources {
     /// Discovered workspace and configured skills.
     #[serde(default)]
     pub skills: Vec<ResourceEntry>,
-    /// Discovered Markdown prompt templates.
-    #[serde(default)]
-    pub prompt_templates: Vec<ResourceEntry>,
     /// Registered tools available to the session.
     #[serde(default)]
     pub tools: Vec<ToolDeclaration>,

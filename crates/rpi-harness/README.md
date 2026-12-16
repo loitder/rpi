@@ -1,6 +1,6 @@
 # rpi-harness
 
-Coding Agent 的原生执行宿主。对外对齐四层领域模型（`Session → Run → Step → Item`）与 `rpi-protocol` 契约，提供多会话 `Runtime`、JSONL Schema v3 持久化与崩溃恢复、无锁只读 `SessionStore`（含 `fork`）、权限审批屏障、内置工作区工具、Skills / 模板、扩展 Hooks 与 stdio MCP 接入。
+Coding Agent 的原生执行宿主。对外对齐四层领域模型（`Session → Run → Step → Item`）与 `rpi-protocol` 契约，提供多会话 `Runtime`、JSONL Schema v3 持久化与崩溃恢复、无锁只读 `SessionStore`（含 `fork`）、权限审批屏障、内置工作区工具、`AGENTS.md` + `Skill`（按需加载与 `Skill::expand`）、扩展 Hooks 与 stdio MCP 接入。
 
 ## 快速嵌入
 
@@ -37,7 +37,7 @@ async fn run_task(client: Client, model: Model) -> Result<(), Box<dyn std::error
 
 - **`Runtime` 与 `SessionHandle`**：
   - `Runtime::create_session` / `open_session` / `session` / `list` / `close_session` / `shutdown` 统一管理活跃会话任务与独占文件锁。
-  - `SessionHandle` 提供 `submit` / `submit_with_options`、`wait`、`steer` / `follow_up` / `clear_inputs`、`cancel`、`run` / `runs` / `steps` / `items` / `tree` / `resources`、`checkout`、`compact`、`update_metadata`、`approvals` / `respond_approval`、`watch()`（权威 `SessionView`）与 `subscribe()`（有界 `ServerEvent` 广播，含 `reasoning_delta` / `text_delta` / `step.completed`）。
+  - `SessionHandle` 提供 `submit` / `submit_with_options`、`wait`、`steer` / `follow_up` / `clear_inputs`、`cancel`、`run` / `runs` / `steps` / `items` / `tree` / `resources`、`checkout`、`compact`、`update_metadata`、`update_model`（空闲原子切换模型与请求选项）、`approvals` / `respond_approval`、`watch()`（权威 `SessionView`）与 `subscribe()`（有界 `ServerEvent` 广播，含 `reasoning_delta` / `text_delta` / `step.completed`）。
 - **步数、重试与预算**：
   - `WorkspaceOptions::max_steps`（默认 32）按 1-based `Step` 计数，超限以 `RunStatus::Incomplete(MaxSteps)` 结算；`model_retries`（默认 0）仅控制单步内瞬态模型流重试，**不消耗 `max_steps`**，也不重放工具。
   - `context_budget` 启用保守消息序列化字节预算，`auto_compact = true` 超限时由模型生成摘要并在满足边界与预算时提交。
@@ -48,7 +48,7 @@ async fn run_task(client: Client, model: Model) -> Result<(), Box<dyn std::error
   - 默认自动允许工作区内内置只读工具（`read` / `grep` / `find` / `ls`），其余调用按 `WorkspaceOptions::permissions` 求值（`deny > ask > allow`）。嵌入式 SDK 默认关闭审批通道（fail-closed）；启用 `ApprovalChannel::Handle` 后可通过 `watch()` + `respond_approval` 应答。详见 [工具权限与审批设计](../../docs/tool-approval-design.md)。
   - 工具以宿主权限串行执行，`cwd` 不构成 OS 沙箱。
 
-## 内置工具、扩展与 MCP
+## 内置工具、Skills 与 MCP
 
 | 工具 | 默认开启 | 行为要点 |
 | --- | --- | --- |
@@ -61,7 +61,7 @@ async fn run_task(client: Client, model: Model) -> Result<(), Box<dyn std::error
 | `ls` | 否 | 列举目录（含隐藏项、稳定字典序），默认 500 项 |
 
 - `WorkspaceOptions::builtin_tools` 默认 `BuiltinTool::coding()`（`read / edit / write / bash`），可选 `BuiltinTool::read_only()`（`read / grep / find / ls`）或空列表禁用；扩展通过 `Extension::add_tool` / `add_dynamic_tool` 注册，同名不静默覆盖。
-- 启动时按祖先到 `cwd` 发现 `AGENTS.md`、`.agents/skills/*/SKILL.md`、`.rpi/skills/*/SKILL.md` 与 `.rpi/prompts/*.md`（最近目录覆盖同名资源）。
+- **层级规范与 Agent Skills**：启动时按祖先到 `cwd` 发现 `AGENTS.md`、`.agents/skills/*/SKILL.md` 与 `.rpi/skills/*/SKILL.md`（外加 `WorkspaceOptions::skill_directories`，最近目录覆盖同名技能）。Skill 元数据注入系统提示供模型按需加载，也支持通过 `Skill::load` / `Skill::expand(arguments)` 展开完整指令文本。
 - `mcp::McpConnection::connect` 支持显式配置的 stdio MCP server（`2024-11-05` tools），工具以 `<server>_` 为前缀注册并共享同一执行与审批屏障。
 
 架构与执行链路见 [整体架构](../../docs/architecture.md)。

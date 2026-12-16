@@ -1,0 +1,36 @@
+[package]
+name = "rpi-client"
+description = "Official Rust SDK and dual-transport client (HTTP/SSE + Unix Socket + embedded LocalClient) for rpi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+embedded = ["dep:rpi-server"]
+
+[dependencies]
+bytes = "1"
+futures.workspace = true
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+percent-encoding = "2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+rpi-protocol = { path = "../rpi-protocol" }
+rpi-server = { path = "../rpi-server", optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url = "2"
+
+[dev-dependencies]
+rpi-ai = { path = "../rpi-ai", features = ["test-util"] }
+rpi-server = { path = "../rpi-server" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

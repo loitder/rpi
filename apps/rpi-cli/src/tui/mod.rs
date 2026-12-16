@@ -1,4 +1,5 @@
 mod app;
+mod approval_fmt;
 mod approvals;
 mod input;
 mod markdown;

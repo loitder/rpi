@@ -1,9 +1,9 @@
 use crate::{ContextProjection, ItemQuery, PromptSnapshot, SessionError};
-use rpi_ai::RequestOptions;
+use rpi_ai::{Client, Model, RequestOptions};
 use rpi_protocol::{
-    ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, Input, InputDelivery, Item,
-    ItemId, ListPage, Run, RunId, Sequence, Session, SessionCloseReason, SessionResources,
-    SessionTreeView, SortOrder, StepSummary, UpdateSessionRequest,
+    ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ExpandSkillResponse, Input,
+    InputDelivery, Item, ItemId, ListPage, Run, RunId, Sequence, Session, SessionCloseReason,
+    SessionResources, SessionTreeView, SortOrder, StepSummary, UpdateSessionRequest,
 };
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -85,6 +85,11 @@ pub(crate) enum Command {
     Resources {
         reply: Reply<SessionResources>,
     },
+    ExpandSkill {
+        name: String,
+        arguments: Option<String>,
+        reply: Reply<ExpandSkillResponse>,
+    },
     PromptSnapshot {
         reply: Reply<PromptSnapshot>,
     },
@@ -94,6 +99,7 @@ pub(crate) enum Command {
     },
     UpdateMetadata {
         patch: UpdateSessionRequest,
+        model_switch: Option<(Client, Model, RequestOptions)>,
         reply: Reply<Session>,
     },
     Checkout {

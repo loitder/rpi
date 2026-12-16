@@ -48,6 +48,10 @@ impl DisplayReceiver {
 }
 
 impl Fixture {
+    pub fn handle(&self) -> &SessionHandle {
+        &self.handle
+    }
+
     pub async fn new(
         client: Client,
         model: Model,

@@ -26,43 +26,46 @@ impl Skill {
     pub async fn load(&self) -> Result<String, SessionError> {
         read_resource(&self.path).await
     }
-}
 
-/// A reusable Markdown prompt with an optional argument placeholder.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PromptTemplate {
-    /// File stem used to invoke the template.
-    pub name: String,
-    /// Source file for inspection and diagnostics.
-    pub path: PathBuf,
-    /// Template text; `{{arguments}}` expands to the supplied text.
-    pub content: String,
-}
-
-impl PromptTemplate {
-    /// Expands a template. Arguments append when no placeholder was supplied.
-    pub fn expand(&self, arguments: &str) -> String {
-        if self.content.contains("{{arguments}}") {
-            self.content.replace("{{arguments}}", arguments)
-        } else if arguments.is_empty() {
-            self.content.clone()
-        } else {
-            format!("{}\n\n{arguments}", self.content)
-        }
+    /// Loads the skill instructions and formats them into the canonical prompt text.
+    ///
+    /// When `arguments` is provided and contains non-whitespace characters, it is
+    /// appended after a blank line.
+    ///
+    /// # Errors
+    /// Returns an error for inaccessible, oversized, or non-UTF-8 instructions.
+    pub async fn expand(&self, arguments: Option<&str>) -> Result<String, SessionError> {
+        let body = self.load().await?;
+        let trimmed_body = body.trim_end();
+        let args = arguments.filter(|arg| !arg.trim().is_empty());
+        let text = match args {
+            Some(args) => format!(
+                "Use skill {} from {}:\n\n{}\n\n{}",
+                self.name,
+                self.path.display(),
+                trimmed_body,
+                args
+            ),
+            None => format!(
+                "Use skill {} from {}:\n\n{}",
+                self.name,
+                self.path.display(),
+                trimmed_body
+            ),
+        };
+        Ok(text)
     }
 }
 
-/// Discovers project skills and prompt templates with nearest-directory precedence.
+/// Discovers project skills with nearest-directory precedence.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResourceCatalog {
     /// Skills ordered by name. Discovery does not activate their instructions.
     pub skills: Vec<Skill>,
-    /// Prompt templates ordered by name.
-    pub templates: Vec<PromptTemplate>,
 }
 
 impl ResourceCatalog {
-    /// Loads `.agents/skills`, `.rpi/skills` and `.rpi/prompts` in cwd ancestors,
+    /// Loads `.agents/skills` and `.rpi/skills` in cwd ancestors,
     /// followed by explicit directories in settings. Later sources override names.
     ///
     /// # Errors
@@ -71,11 +74,9 @@ impl ResourceCatalog {
         let mut ancestors: Vec<_> = settings.cwd.ancestors().collect();
         ancestors.reverse();
         let mut skill_dirs = Vec::new();
-        let mut template_dirs = Vec::new();
         for ancestor in ancestors {
             skill_dirs.push(ancestor.join(".agents/skills"));
             skill_dirs.push(ancestor.join(".rpi/skills"));
-            template_dirs.push(ancestor.join(".rpi/prompts"));
         }
         skill_dirs.extend(
             settings
@@ -83,14 +84,7 @@ impl ResourceCatalog {
                 .iter()
                 .map(|path| absolute(&settings.cwd, path)),
         );
-        template_dirs.extend(
-            settings
-                .template_directories
-                .iter()
-                .map(|path| absolute(&settings.cwd, path)),
-        );
         let mut skills = BTreeMap::new();
-        let mut templates = BTreeMap::new();
         for directory in skill_dirs {
             for path in children(&directory).await? {
                 let metadata = tokio::fs::metadata(&path)
@@ -118,38 +112,8 @@ impl ResourceCatalog {
                 );
             }
         }
-        for directory in template_dirs {
-            for path in children(&directory).await? {
-                if path.extension().is_none_or(|extension| extension != "md") {
-                    continue;
-                }
-                let metadata = tokio::fs::metadata(&path)
-                    .await
-                    .map_err(|source| error::io(&path, source))?;
-                if !metadata.is_file() {
-                    continue;
-                }
-                let name = path
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .ok_or_else(|| {
-                        SessionError::Invalid(format!("invalid template name: {}", path.display()))
-                    })?
-                    .to_owned();
-                let content = read_resource(&path).await?;
-                templates.insert(
-                    name.clone(),
-                    PromptTemplate {
-                        name,
-                        path,
-                        content,
-                    },
-                );
-            }
-        }
         Ok(Self {
             skills: skills.into_values().collect(),
-            templates: templates.into_values().collect(),
         })
     }
 }

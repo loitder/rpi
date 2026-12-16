@@ -30,6 +30,7 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 rpi-ai = { path = "../rpi-ai", features = ["test-util"] }
+rpi-client = { path = "../rpi-client" }
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }
 

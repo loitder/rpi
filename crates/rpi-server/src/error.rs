@@ -36,6 +36,40 @@ pub enum StartupError {
     /// Server configuration contained an invalid value.
     #[error("invalid server configuration: {0}")]
     InvalidConfig(String),
+    /// Configuration file could not be read from disk.
+    #[error("failed to read configuration file `{path}`: {source}")]
+    ConfigRead {
+        /// Path to the configuration file.
+        path: PathBuf,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Configuration file could not be parsed as valid JSON matching the schema.
+    #[error("failed to parse configuration file `{path}`: {reason}")]
+    ConfigParse {
+        /// Path to the configuration file.
+        path: PathBuf,
+        /// Underlying parse diagnostic.
+        reason: String,
+    },
+    /// Referenced environment variable placeholder in configuration was missing or empty.
+    #[error("environment variable `{var}` referenced by `{field}` is not set or empty")]
+    MissingEnvVar {
+        /// Environment variable name inside `${...}`.
+        var: String,
+        /// Configuration field path referencing the variable.
+        field: String,
+    },
+    /// Failed to connect to or discover tools from a configured MCP server.
+    #[error("failed to initialize MCP server `{name}`: {source}")]
+    McpConnect {
+        /// Configured MCP server name.
+        name: String,
+        /// Underlying MCP transport or protocol error.
+        #[source]
+        source: rpi_harness::mcp::McpError,
+    },
     /// Unix domain socket path is currently in use by another live listener.
     #[error("unix socket path `{0}` is already in use by an active listener")]
     UnixSocketInUse(PathBuf),
@@ -98,6 +132,9 @@ pub enum ServerError {
     /// Requested model profile is not registered on this server.
     #[error("model not found: {0}")]
     ModelNotFound(String),
+    /// Requested skill is not available in the session workspace.
+    #[error("skill not found: {0}")]
+    SkillNotFound(String),
     /// Requested HTTP route does not exist.
     #[error("endpoint not found: {0}")]
     RouteNotFound(String),
@@ -188,6 +225,7 @@ impl ServerError {
             | Self::ItemNotFound(_)
             | Self::ApprovalNotFound(_)
             | Self::ModelNotFound(_)
+            | Self::SkillNotFound(_)
             | Self::RouteNotFound(_) => 404,
             Self::WaitTimeout { .. } => 408,
             Self::SessionBusy { .. }
@@ -252,6 +290,9 @@ impl ServerError {
             }
             Self::ModelNotFound(_) => {
                 ApiErrorBody::new(ErrorCode::ModelNotFound, self.to_string()).with_param("modelId")
+            }
+            Self::SkillNotFound(_) => {
+                ApiErrorBody::new(ErrorCode::SkillNotFound, self.to_string()).with_param("name")
             }
             Self::RouteNotFound(msg) => {
                 ApiErrorBody::custom(ErrorType::NotFoundError, "not_found", msg.clone(), false)
@@ -352,6 +393,7 @@ impl From<SessionError> for ServerError {
             SessionError::UnknownRun(id) => Self::RunNotFound(id),
             SessionError::UnknownItem(id) => Self::ItemNotFound(id),
             SessionError::UnknownApproval(id) => Self::ApprovalNotFound(id),
+            SessionError::UnknownSkill(name) => Self::SkillNotFound(name),
             SessionError::ApprovalConflict(id) => Self::ApprovalConflict(id),
             SessionError::Busy { active_run_id } => Self::SessionBusy { active_run_id },
             SessionError::StaleRun { expected, actual } => Self::StaleRun { expected, actual },
@@ -374,6 +416,7 @@ impl From<SessionError> for ServerError {
                 SessionError::UnknownRun(id) => Self::RunNotFound(id.clone()),
                 SessionError::UnknownItem(id) => Self::ItemNotFound(id.clone()),
                 SessionError::UnknownApproval(id) => Self::ApprovalNotFound(id.clone()),
+                SessionError::UnknownSkill(name) => Self::SkillNotFound(name.clone()),
                 SessionError::ApprovalConflict(id) => Self::ApprovalConflict(id.clone()),
                 SessionError::Busy { active_run_id } => Self::SessionBusy {
                     active_run_id: active_run_id.clone(),

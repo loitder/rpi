@@ -139,6 +139,8 @@ pub enum ErrorCode {
     ApprovalNotFound,
     /// Requested model profile is not configured on the server.
     ModelNotFound,
+    /// Requested skill is not available in the session workspace.
+    SkillNotFound,
     /// Long-polling `/wait` call timed out before the run reached a terminal state.
     WaitTimeout,
     /// Session already has an active run and cannot accept another `/runs` request.
@@ -189,6 +191,7 @@ impl ErrorCode {
             Self::ItemNotFound => "item_not_found",
             Self::ApprovalNotFound => "approval_not_found",
             Self::ModelNotFound => "model_not_found",
+            Self::SkillNotFound => "skill_not_found",
             Self::WaitTimeout => "wait_timeout",
             Self::SessionBusy => "session_busy",
             Self::SessionAlreadyExists => "session_already_exists",
@@ -225,7 +228,8 @@ impl ErrorCode {
             | Self::RunNotFound
             | Self::ItemNotFound
             | Self::ApprovalNotFound
-            | Self::ModelNotFound => ErrorType::NotFoundError,
+            | Self::ModelNotFound
+            | Self::SkillNotFound => ErrorType::NotFoundError,
             Self::WaitTimeout => ErrorType::TimeoutError,
             Self::SessionBusy
             | Self::SessionAlreadyExists
@@ -261,7 +265,8 @@ impl ErrorCode {
             | Self::RunNotFound
             | Self::ItemNotFound
             | Self::ApprovalNotFound
-            | Self::ModelNotFound => 404,
+            | Self::ModelNotFound
+            | Self::SkillNotFound => 404,
             Self::WaitTimeout => 408,
             Self::SessionBusy
             | Self::SessionAlreadyExists
@@ -309,6 +314,7 @@ impl FromStr for ErrorCode {
             "item_not_found" => Ok(Self::ItemNotFound),
             "approval_not_found" => Ok(Self::ApprovalNotFound),
             "model_not_found" => Ok(Self::ModelNotFound),
+            "skill_not_found" => Ok(Self::SkillNotFound),
             "wait_timeout" => Ok(Self::WaitTimeout),
             "session_busy" => Ok(Self::SessionBusy),
             "session_already_exists" => Ok(Self::SessionAlreadyExists),

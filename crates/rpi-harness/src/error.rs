@@ -52,6 +52,9 @@ pub enum SessionError {
     /// Target approval request does not exist or is no longer pending.
     #[error("unknown approval: {0}")]
     UnknownApproval(ApprovalId),
+    /// Requested skill is not available in this session's workspace.
+    #[error("unknown skill: {0}")]
+    UnknownSkill(String),
     /// Approval request was already resolved with a conflicting decision.
     #[error("conflicting approval response: {0}")]
     ApprovalConflict(ApprovalId),
@@ -140,6 +143,7 @@ impl SessionError {
             Self::UnknownApproval(_) => {
                 ApiErrorBody::new(ErrorCode::ApprovalNotFound, self.to_string())
             }
+            Self::UnknownSkill(_) => ApiErrorBody::new(ErrorCode::SkillNotFound, self.to_string()),
             Self::ApprovalConflict(_) => {
                 ApiErrorBody::new(ErrorCode::ApprovalConflict, self.to_string())
             }

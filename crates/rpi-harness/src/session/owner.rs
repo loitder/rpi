@@ -19,13 +19,15 @@ use crate::{
     store::{paginate_items, paginate_runs, paginate_steps},
 };
 use rpi_agent::{AgentContext, AgentMessage, CancellationToken, LoopOutcome, ToolResultStage};
-use rpi_ai::{AssistantContent, Message, RequestOptions, StopReason, ToolResultMessage};
+use rpi_ai::{
+    AssistantContent, Client, Message, Model, RequestOptions, StopReason, ToolResultMessage,
+};
 use rpi_protocol::{
-    ApiErrorBody, ApprovalOutcome, IncompleteDetails, IncompleteReason, Input, InputDelivery, Item,
-    ItemId, RecoverySummary, ResourceEntry, Run, RunId, RunStatus, Sequence, ServerEvent,
-    ServerEventPayload, Session as ProtocolSession, SessionCloseReason, SessionModelRef,
-    SessionResources, StepFinishReason, StepStatus, StepSummary, ToolDeclaration, ToolOrigin,
-    UpdateSessionRequest, Usage,
+    ApiErrorBody, ApprovalOutcome, ExpandSkillResponse, IncompleteDetails, IncompleteReason, Input,
+    InputDelivery, Item, ItemId, RecoverySummary, ResourceEntry, Run, RunId, RunStatus, Sequence,
+    ServerEvent, ServerEventPayload, Session as ProtocolSession, SessionCloseReason,
+    SessionModelRef, SessionResources, StepFinishReason, StepStatus, StepSummary, ToolDeclaration,
+    ToolOrigin, UpdateSessionRequest, Usage,
 };
 use std::{
     collections::BTreeMap,
@@ -422,17 +424,6 @@ impl Session {
                     name: skill.name.clone(),
                     path: skill.path.display().to_string(),
                     description: (!skill.description.is_empty()).then(|| skill.description.clone()),
-                })
-                .collect(),
-            prompt_templates: self
-                .resources
-                .resources
-                .templates
-                .iter()
-                .map(|tmpl| ResourceEntry {
-                    name: tmpl.name.clone(),
-                    path: tmpl.path.display().to_string(),
-                    description: None,
                 })
                 .collect(),
             tools: self
@@ -937,6 +928,14 @@ impl Session {
             Command::Resources { reply } => {
                 let _ = reply.send(Ok(self.resources_view()));
             }
+            Command::ExpandSkill {
+                name,
+                arguments,
+                reply,
+            } => {
+                let result = self.expand_skill(&name, arguments.as_deref()).await;
+                let _ = reply.send(result);
+            }
             Command::PromptSnapshot { reply } => {
                 let _ = reply.send(Ok(self.resources.clone()));
             }
@@ -949,8 +948,12 @@ impl Session {
                 };
                 let _ = reply.send(result);
             }
-            Command::UpdateMetadata { patch, reply } => {
-                let result = self.update_metadata(patch).await;
+            Command::UpdateMetadata {
+                patch,
+                model_switch,
+                reply,
+            } => {
+                let result = self.update_metadata(patch, model_switch).await;
                 let _ = reply.send(result);
             }
             Command::Checkout { item_id, reply } => {
@@ -1005,19 +1008,51 @@ impl Session {
         }
     }
 
+    async fn expand_skill(
+        &mut self,
+        name: &str,
+        arguments: Option<&str>,
+    ) -> Result<ExpandSkillResponse, SessionError> {
+        self.check()?;
+        let skill = self
+            .resources
+            .resources
+            .skills
+            .iter()
+            .find(|skill| skill.name == name)
+            .ok_or_else(|| SessionError::UnknownSkill(name.to_owned()))?;
+        let expanded_text = skill.expand(arguments).await?;
+        Ok(ExpandSkillResponse {
+            name: skill.name.clone(),
+            path: skill.path.display().to_string(),
+            expanded_text,
+        })
+    }
+
     async fn update_metadata(
         &mut self,
         patch: UpdateSessionRequest,
+        model_switch: Option<(Client, Model, RequestOptions)>,
     ) -> Result<ProtocolSession, SessionError> {
         self.check()?;
-        if patch.options.is_some() && self.active.is_some() {
+        if (patch.options.is_some() || model_switch.is_some()) && self.active.is_some() {
             return Err(self.busy_error());
         }
-        if let Some(ref opts) = patch.options {
-            self.environment.options = apply_model_options_patch(&self.environment.options, opts);
+        if let Some((_, ref model, _)) = model_switch
+            && !model.capabilities.tool_calling
+        {
+            return Err(SessionError::Invalid(
+                "model must support tool calling".into(),
+            ));
         }
-        let metadata_changed =
-            patch.title.is_some() || patch.metadata.is_some() || patch.archived.is_some();
+        let new_model_ref = model_switch.as_ref().map(|(_, model, _)| SessionModelRef {
+            id: model.key.id.clone(),
+            provider: Some(model.key.provider.clone()),
+        });
+        let metadata_changed = patch.title.is_some()
+            || patch.metadata.is_some()
+            || patch.archived.is_some()
+            || new_model_ref.is_some();
         if metadata_changed {
             let new_title = patch.title.or_else(|| self.state.title.clone());
             let new_metadata = patch
@@ -1038,9 +1073,19 @@ impl Session {
                 title: new_title,
                 metadata: new_metadata,
                 archived_at: new_archived_at,
+                model: new_model_ref,
                 updated_at,
             })
             .await?;
+        }
+        if let Some((client, model, opts)) = model_switch {
+            self.environment.client = client;
+            self.environment.model = model;
+            self.environment.options = opts;
+        } else if let Some(ref opts) = patch.options {
+            self.environment.options = apply_model_options_patch(&self.environment.options, opts);
+        }
+        if metadata_changed {
             self.emit_session_updated();
         }
         Ok(self.session_snapshot())

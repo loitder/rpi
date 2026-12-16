@@ -1,6 +1,6 @@
 # rpi-protocol
 
-全仓共享的传输无关领域模型与线协议契约，服务于 `rpi-harness`、`rpi-server`、`rpi-cli`、OpenAPI 3.1 与多语言 SDK。
+全仓共享的传输无关领域模型与线协议契约，服务于 `rpi-harness`、`rpi-server`、`rpi-client`、`rpi-cli`、OpenAPI 3.1 与多语言 SDK。
 
 ## 设计约束
 
@@ -17,16 +17,16 @@
 | 模块 | 核心类型 |
 | --- | --- |
 | `id` | `SessionId`、`RunId`、`ItemId`、`ApprovalId`、`Sequence`、`Timestamp` |
-| `error` | `ParseIdError`、`ParseSequenceError`、`ParseTimestampError`、`ErrorType`、`ErrorCode`、`ApiErrorBody`、`ApiErrorEnvelope` |
+| `error` | `ParseIdError`、`ParseSequenceError`、`ParseTimestampError`、`ErrorType`、`ErrorCode`（含 `SkillNotFound` 等）、`ApiErrorBody`、`ApiErrorEnvelope` |
 | `content` | `ContentPart`（`text`/`file`/`image`/`custom`）、`Input`（`string \| ContentPart[]`）、`InputDelivery` |
 | `usage` | `Usage`（按 `Step` → `Run` → `Session` 逐级累加） |
 | `page` | `ListPage<T>`、`ListMeta`、`SortOrder` |
-| `session` | `Session`、`SessionStatus`、`SessionModelRef`、`SessionTreeNode`、`SessionTreeView`、`SessionResources`、`ResourceEntry`、`ToolDeclaration` |
+| `session` | `Session`、`SessionStatus`、`SessionModelRef`、`SessionTreeNode`、`SessionTreeView`、`SessionResources`（`instructions`、`skills`、`tools`）、`ResourceEntry`、`ToolDeclaration` |
 | `run` | `Run`、`RunStatus`、`IncompleteReason`、`IncompleteDetails`、`RequiredAction` |
 | `step` | `StepSummary`、`StepStatus`、`StepFinishReason` |
 | `item` | `Item`（6 标准变体）、`ItemStatus`、`MessagePhase`、`ItemDelta`（4 增量变体） |
 | `approval` | `ToolOrigin`、`ApprovalKind`、`ApprovalDecision`、`ApprovalOutcome`、`ApprovalStatus`、`ApprovalScope`、`ApprovalRequest`、`ApprovalReply` |
 | `event` | `ServerEvent`（`EventEnvelope`）、`ServerEventPayload`（全量 16 种 SSE 事件）、`ResyncReason`、`SessionCloseReason` |
-| `api` | `HealthResponse`、`ReadyResponse`、`ServerInfo`、`PublicConfig`、`ModelInfo`、`CreateSessionRequest`、`UpdateSessionRequest`、`StartRunRequest`、`EnqueueInputRequest` 等控制面 DTO |
+| `api` | `HealthResponse`、`ReadyResponse`、`ServerInfo`、`PublicConfig`、`ModelInfo`、`CreateSessionRequest`、`UpdateSessionRequest`（含空闲切模型 `modelId`）、`ExpandSkillRequest`、`ExpandSkillResponse`、`StartRunRequest`、`EnqueueInputRequest` 等控制面 DTO |
 
-详见[总体设计与 API 规范](../../docs/rpi-server-design.md)。
+详见 [rpi-server 设计与 API 规范](../../docs/rpi-server-design.md)。

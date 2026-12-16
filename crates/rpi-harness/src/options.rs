@@ -141,8 +141,6 @@ pub struct WorkspaceOptions {
     pub extensions: Vec<crate::Extension>,
     /// Additional directories containing skill subdirectories with SKILL.md files.
     pub skill_directories: Vec<PathBuf>,
-    /// Additional directories containing named Markdown prompt templates.
-    pub template_directories: Vec<PathBuf>,
     /// Optional conservative context byte budget checked before model requests.
     pub context_budget: Option<usize>,
     /// Generate and durably append summaries when the byte budget is exceeded.
@@ -163,7 +161,6 @@ impl WorkspaceOptions {
             builtin_tools: crate::tools::BuiltinTool::coding(),
             extensions: Vec::new(),
             skill_directories: Vec::new(),
-            template_directories: Vec::new(),
             context_budget: None,
             auto_compact: false,
         }

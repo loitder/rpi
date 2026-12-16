@@ -10,9 +10,9 @@ use rpi_harness::ItemQuery;
 use rpi_protocol::{
     ApiErrorEnvelope, ArchivedFilter, CheckoutRequest, CheckoutResponse, CloseSessionRequest,
     CloseSessionResponse, CompactSessionRequest, CompactSessionResponse, CreateSessionRequest,
-    ForkSessionRequest, Item, ListPage, OpenSessionRequest, OpenSessionResponse, RunId, Session,
-    SessionId, SessionResources, SessionScopeFilter, SessionTreeView, SortOrder,
-    UpdateSessionRequest,
+    ExpandSkillRequest, ExpandSkillResponse, ForkSessionRequest, Item, ListPage,
+    OpenSessionRequest, OpenSessionResponse, RunId, Session, SessionId, SessionResources,
+    SessionScopeFilter, SessionTreeView, SortOrder, UpdateSessionRequest,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -136,7 +136,7 @@ pub(crate) async fn get_session(
     Ok(Json(core.get_session(&session_id).await?))
 }
 
-/// Partially updates session title, metadata, archive state, or idle-only model options (`PATCH /v1/sessions/{sessionId}`).
+/// Partially updates session title, metadata, archive state, or idle-only model / options (`PATCH /v1/sessions/{sessionId}`).
 #[utoipa::path(
     patch,
     path = "/v1/sessions/{sessionId}",
@@ -149,8 +149,8 @@ pub(crate) async fn get_session(
         (status = 200, description = "Updated session snapshot", body = Session),
         (status = 400, description = "Invalid request or session not loaded", body = ApiErrorEnvelope),
         (status = 401, description = "Authentication failed", body = ApiErrorEnvelope),
-        (status = 404, description = "Session not found", body = ApiErrorEnvelope),
-        (status = 409, description = "Session is busy while patching options", body = ApiErrorEnvelope)
+        (status = 404, description = "Session or model not found", body = ApiErrorEnvelope),
+        (status = 409, description = "Session is busy while patching model or options", body = ApiErrorEnvelope)
     )
 )]
 pub(crate) async fn update_session(
@@ -236,7 +236,7 @@ pub(crate) async fn fork_session(
     Ok((StatusCode::CREATED, Json(forked)))
 }
 
-/// Queries loaded `AGENTS.md` instructions, skills, templates, and tool declarations (`GET /v1/sessions/{sessionId}/resources`).
+/// Queries loaded `AGENTS.md` instructions, skills, and tool declarations (`GET /v1/sessions/{sessionId}/resources`).
 #[utoipa::path(
     get,
     path = "/v1/sessions/{sessionId}/resources",
@@ -255,6 +255,31 @@ pub(crate) async fn session_resources(
     ApiPath(session_id): ApiPath<SessionId>,
 ) -> Result<Json<SessionResources>, ServerError> {
     Ok(Json(core.session_resources(&session_id).await?))
+}
+
+/// Expands a workspace skill by name (`POST /v1/sessions/{sessionId}/skills/{name}/expand`).
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{sessionId}/skills/{name}/expand",
+    tag = "sessions",
+    params(
+        ("sessionId" = SessionId, Path, description = "Session identifier (`ses_*`)"),
+        ("name" = String, Path, description = "Skill name")
+    ),
+    request_body = ExpandSkillRequest,
+    responses(
+        (status = 200, description = "Expanded skill instructions", body = ExpandSkillResponse),
+        (status = 400, description = "Invalid request", body = ApiErrorEnvelope),
+        (status = 401, description = "Authentication failed", body = ApiErrorEnvelope),
+        (status = 404, description = "Session or skill not found", body = ApiErrorEnvelope)
+    )
+)]
+pub(crate) async fn expand_skill(
+    State(core): State<Arc<ServerCore>>,
+    ApiPath((session_id, name)): ApiPath<(SessionId, String)>,
+    OptionalApiJson(req): OptionalApiJson<ExpandSkillRequest>,
+) -> Result<Json<ExpandSkillResponse>, ServerError> {
+    Ok(Json(core.expand_skill(&session_id, &name, req).await?))
 }
 
 /// Lists paginated active-path items without forcing unloaded sessions to load (`GET /v1/sessions/{sessionId}/items`).

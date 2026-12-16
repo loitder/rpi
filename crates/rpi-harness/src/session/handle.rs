@@ -1,11 +1,12 @@
 use super::{SessionStatus, SessionView, command::Command};
 use crate::{ContextProjection, ItemQuery, PromptSnapshot, SessionError};
 use rpi_agent::CancellationToken;
-use rpi_ai::RequestOptions;
+use rpi_ai::{Client, Model, RequestOptions};
 use rpi_protocol::{
-    ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, Input, InputDelivery, Item,
-    ItemId, ListPage, Run, RunId, Sequence, ServerEvent, Session, SessionCloseReason, SessionId,
-    SessionResources, SessionTreeView, SortOrder, StepSummary, UpdateSessionRequest,
+    ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ExpandSkillResponse, Input,
+    InputDelivery, Item, ItemId, ListPage, Run, RunId, Sequence, ServerEvent, Session,
+    SessionCloseReason, SessionId, SessionResources, SessionTreeView, SortOrder, StepSummary,
+    UpdateSessionRequest,
 };
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -263,13 +264,32 @@ impl SessionHandle {
         receive.await.map_err(|_| SessionError::Closed)?
     }
 
-    /// Queries loaded `AGENTS.md` instructions, skills, prompt templates, and tool declarations.
+    /// Queries loaded `AGENTS.md` instructions, skills, and tool declarations.
     ///
     /// # Errors
     /// Returns [`SessionError::Closed`] when the owner no longer accepts requests.
     pub async fn resources(&self) -> Result<SessionResources, SessionError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::Resources { reply }).await?;
+        receive.await.map_err(|_| SessionError::Closed)?
+    }
+
+    /// Expands a discovered skill by name with optional arguments.
+    ///
+    /// # Errors
+    /// Returns [`SessionError::UnknownSkill`] if the skill is not found, or an I/O / closed error.
+    pub async fn expand_skill(
+        &self,
+        name: &str,
+        arguments: Option<&str>,
+    ) -> Result<ExpandSkillResponse, SessionError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::ExpandSkill {
+            name: name.to_owned(),
+            arguments: arguments.map(str::to_owned),
+            reply,
+        })
+        .await?;
         receive.await.map_err(|_| SessionError::Closed)?
     }
 
@@ -316,8 +336,27 @@ impl SessionHandle {
         &self,
         patch: UpdateSessionRequest,
     ) -> Result<Session, SessionError> {
+        self.update_session(patch, None).await
+    }
+
+    /// Applies partial session metadata, archive status, generation options, and an optional
+    /// idle-only atomic model switch.
+    ///
+    /// # Errors
+    /// Returns [`SessionError::Busy`] if `patch.options` or `model_switch` is supplied while a run
+    /// is active, or [`SessionError::Invalid`] if the replacement model does not support tool calling.
+    pub async fn update_session(
+        &self,
+        patch: UpdateSessionRequest,
+        model_switch: Option<(Client, Model, RequestOptions)>,
+    ) -> Result<Session, SessionError> {
         let (reply, receive) = oneshot::channel();
-        self.send(Command::UpdateMetadata { patch, reply }).await?;
+        self.send(Command::UpdateMetadata {
+            patch,
+            model_switch,
+            reply,
+        })
+        .await?;
         receive.await.map_err(|_| SessionError::Closed)?
     }
 

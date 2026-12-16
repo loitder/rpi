@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-clap = { version = "4.6", features = ["derive"] }
+clap = { version = "4.6", features = ["derive", "env"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "unstable-rendered-line-info"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
 ratatui-textarea = "0.9"
@@ -20,10 +20,8 @@ pulldown-cmark = { version = "0.13", default-features = false }
 unicode-segmentation = "1"
 futures.workspace = true
 thiserror.workspace = true
-rpi-ai = { path = "../../crates/rpi-ai" }
-rpi-agent = { path = "../../crates/rpi-agent" }
-rpi-harness = { path = "../../crates/rpi-harness" }
 rpi-protocol = { path = "../../crates/rpi-protocol" }
+rpi-client = { path = "../../crates/rpi-client", features = ["embedded"] }
 rpi-server = { path = "../../crates/rpi-server" }
 serde.workspace = true
 serde_json.workspace = true
