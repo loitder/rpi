@@ -1,10 +1,10 @@
 # rpi-agent
 
-基于 `rpi-ai` 的内存态通用 Agent Core：驱动 `Run → Step` 四阶段循环、校验并调度工具、维护 `steer` / `follow_up` 队列与 Hooks，并通过 `ExecutionSink` 为宿主提供可靠提交屏障。
+基于 `rpi-ai` 的内存态通用 Agent Core：驱动 `Run → Step` 四阶段循环、校验并调度工具、维护 `steer` / `follow_up` 队列与 Hooks，并通过 `ExecutionSink` 为宿主提供可靠提交屏障。持久化、会话树、权限审批与多会话宿主由上层 `rpi-harness` 负责。
 
 ## 基本用法
 
-```rust,ignore
+```rust,no_run
 use rpi_agent::{Agent, AgentOptions};
 
 let mut agent = Agent::new(AgentOptions {
@@ -23,13 +23,35 @@ let result = agent.prompt("检查这个项目")
 println!("outcome={:?} steps={} usage={:?}", result.outcome, result.step_count, result.usage);
 ```
 
-## 核心能力
+## 核心接口
 
-- **惰性 Run 驱动**：`prompt` 返回 `AgentLoopRequest`，轮询前不触发事件、不消费队列、不改历史；同一个 `Agent` 可跨多次 `prompt` 复用内存历史。
-- **工具抽象**：静态工具实现 `Tool`（`Params: DeserializeOwned + JsonSchema`）并用 `RegisteredTool::new` 注册；运行时 Schema 工具（如 MCP）用 `DynamicTool` 接入同一校验、调度与提交链。`AgentOptions::tool_scheduling` 控制串行或按工具并行。
-- **Hook 扩展**：实现 `AgentHooks`（`prepare_next_step` / `transform_context` / `convert_to_llm` / `before_request` / `before_tool_call` / `after_tool_call` / `finish_step` / `on_model_retry`），按次覆盖或配置在 `AgentOptions::hooks`。
-- **提交与观测分离**：`ExecutionSink` 为可靠提交屏障（失败归类为 `AgentErrorKind::Commit`，停止新工作并等待在途工具收尾）；`EventSink` 顺序观察 `RunStart` / `RunEnd`、`StepStart` / `StepRetry` / `StepEnd`、`Message*` 与 `ToolExecution*`。
-- **交互队列与取消**：`AgentHandle::steer` 与 `follow_up` 在安全步边界消费，不抢占在途工具批次；取消后继续 `await` 直至已启动工具收尾并返回 `RunResult { new_messages, outcome: LoopOutcome, step_count, usage }`。
+- **`Agent` / `AgentOptions` / `AgentLoopRequest`**：`Agent::new(options)` 统一校验工具名与 JSON Schema；`agent.prompt(input)` 返回惰性可配置的 `AgentLoopRequest`（轮询前不发事件、不消费队列、不改历史），同一 `Agent` 可跨多次 `prompt` 复用内存历史。
+- **工具抽象**：静态类型化工具实现 `Tool`（`Params: DeserializeOwned + JsonSchema`）并通过 `RegisteredTool::new` 注册；运行时 Schema 工具（如 MCP）通过 `DynamicTool` 接入同一校验、调度、取消与提交链路。`AgentOptions::tool_scheduling` 控制串行或按工具并行。
+- **Hook 扩展（`AgentHooks`）**：支持 `prepare_next_step` / `transform_context` / `convert_to_llm` / `before_request` / `before_tool_call` / `after_tool_call` / `finish_step` / `on_model_retry`，可在 `AgentOptions::hooks` 或单次 `prompt` 上配置。
+- **提交与观测分离**：
+  - `ExecutionSink`（可靠提交屏障）：完整消息、工具起止与 raw/final 结果必须先经宿主确认，提交失败归类为 `AgentErrorKind::Commit`，立即停止新副作用并等待在途工具收尾。
+  - `EventSink`（顺序观察者）：输出 `RunStart` / `RunEnd`、`StepStart` / `StepRetry` / `StepEnd`、`Message*` 与 `ToolExecution*`。
+- **交互队列与结果**：`AgentHandle::steer` 与 `follow_up` 在工具批次结束后的安全步边界消费，不抢占在途工具；成功返回 `RunResult { new_messages, outcome: LoopOutcome, step_count, usage }`（`Completed` / `Cancelled` / `EndedByHook`），失败返回 `AgentError`。
+
+## 四阶段执行状态机（`Run → Step`）
+
+一次 `await prompt` 对应一个 **Run**，内部由 1..N 个 1-based **Step** 组成（实现见 [`src/loop.rs`](src/loop.rs)）：
+
+```text
+PreparingStep → Generating → [ExecutingTools] → FinishingStep
+      ↑                                               │
+      └─────────── Next(PreparingStep(...)) ──────────┤
+                                                      └─ Terminal(Result<LoopOutcome, AgentError>)
+```
+
+| 阶段 | 职责 |
+| --- | --- |
+| `PreparingStep` | 追加输入、执行 `prepare_next_step` / `transform_context` / `convert_to_llm` / `before_request` 并构造请求 |
+| `Generating` | 消费 `AssistantStream`、转发 `MessageUpdate`、提交完整 assistant（partial 草稿永不提交为正常消息） |
+| `ExecutingTools` | 执行 `before_tool_call`、提交 `ToolStarted`、调度工具、执行 `after_tool_call` 与结果提交屏障 |
+| `FinishingStep` | 执行 `finish_step`、累加单步 `usage`、发出 `StepEnd` 并决策续步或终止 |
+
+`FinishingStep` 按固定优先级决策：提交失败最高优先 → 本步失败时按 `on_model_retry` 决定**步内重试**（发出 `StepRetry`，**不递增 `step_index` / `step_count`**）→ 取消或 `finish_step` 终止 → 按 **`Steering → ToolResults → FollowUp → Hook`** 续步（递增 `step_index`）→ 否则 `Completed`。取消后必须继续 `await` 直至已启动工具完成收尾并补齐未启动调用的配对结果。
 
 ## 运行示例
 
@@ -42,4 +64,4 @@ cargo run -p rpi-agent --example agent -- '查看 README.md，并介绍这个项
 cargo run -p rpi-agent --example agent -- --verbose '查看 README.md，并介绍这个项目'
 ```
 
-详细状态机与不变量见 [rpi-agent 设计与状态机](../../docs/rpi-agent-design.md)。
+整体分层与系统不变量见 [整体架构](../../docs/architecture.md)。

@@ -29,4 +29,4 @@
 | `event` | `ServerEvent`（`EventEnvelope`）、`ServerEventPayload`（全量 16 种 SSE 事件）、`ResyncReason`、`SessionCloseReason` |
 | `api` | `HealthResponse`、`ReadyResponse`、`ServerInfo`、`PublicConfig`、`ModelInfo`、`CreateSessionRequest`、`UpdateSessionRequest`（含空闲切模型 `modelId`）、`ExpandSkillRequest`、`ExpandSkillResponse`、`StartRunRequest`、`EnqueueInputRequest` 等控制面 DTO |
 
-详见 [rpi-server 设计与 API 规范](../../docs/rpi-server-design.md)。
+完整线协议与端点规范见 [控制面 API 与线协议规范](../../docs/api.md)，整体领域模型见 [整体架构](../../docs/architecture.md)。

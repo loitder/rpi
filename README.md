@@ -4,19 +4,20 @@
 
 全仓统一遵循 **`Session (ses_*) → Run (run_*) → Step → Item (itm_*)`** 四层领域模型与 **`Approval (apr_*)`** 权限审批契约。所有前端通过统一的 `rpi-client`（`LocalClient` / `HttpClient`）接入单一 `ServerCore` 控制面，支持 **本地 Embedded（零端口单进程）**、**常驻控制面（`rpi serve`）** 与 **瘦客户端挂载（`rpi attach` / `--server`）** 三种正交运行形态。
 
-## 工作区结构（7 Crates）
+## 核心文档与工作区结构（7 Crates）
 
-| Crate | 核心职责 | 文档 |
+- **[整体架构与统一领域模型](docs/architecture.md)**：四层领域模型、统一词汇、分层与核心接口、系统不变量、权限审批契约与持久化恢复。
+- **[控制面 API 与线协议规范](docs/api.md)**：`rpi-protocol` 线格式、统一配置 `rpi.json`、安全鉴权边界、HTTP REST 端点、错误码与 SSE 事件流。
+
+| Crate | 核心职责 | 使用说明 |
 | --- | --- | --- |
-| `rpi-ai` | OpenAI Chat / Anthropic Messages 协议适配、流式 Thinking / ToolCall / Usage 聚合、跨模型转换 | [使用说明](crates/rpi-ai/README.md) · [设计](docs/rpi-ai-design.md) |
-| `rpi-protocol` | 全仓共享领域模型、带前缀 ID、`ServerEvent`、统一错误与可选 `openapi` 派生（零运行时依赖） | [使用说明](crates/rpi-protocol/README.md) · [规范](docs/rpi-server-design.md) |
-| `rpi-agent` | 内存态 `Run → Step` 四阶段循环、工具校验与调度、Hooks、steering / follow-up 队列、提交屏障 | [使用说明](crates/rpi-agent/README.md) · [设计](docs/rpi-agent-design.md) |
-| `rpi-harness` | `Runtime` 多会话宿主、JSONL Schema v3 持久化与恢复、无锁只读 `SessionStore`（含 `fork`）、审批屏障、`AGENTS.md` + `Skill`、内置与 MCP 工具 | [使用说明](crates/rpi-harness/README.md) · [审批](docs/tool-approval-design.md) |
-| `rpi-server` | 传输无关 `ServerCore` + `bootstrap`（唯一 `rpi.json` 加载与 `ServerHost`）+ `axum` HTTP REST / SSE / Unix Socket / OpenAPI 3.1 控制面 | [使用说明](crates/rpi-server/README.md) · [规范](docs/rpi-server-design.md) |
-| `rpi-client` | 官方 Rust SDK 与双传输客户端：`RpiClient` trait、`Client` 句柄、`HttpClient`（TCP / Unix Socket / SSE `Last-Event-ID` 重连）与 `LocalClient`（`embedded`） | [使用说明](crates/rpi-client/README.md) |
-| `rpi-cli` | 极简纯客户端命令行入口：`rpi`（默认全屏 TUI）、`rpi run`、`rpi attach`、`rpi serve`（含 `openapi`）、`rpi session` | [使用说明](apps/rpi-cli/README.md) |
-
-架构全景、系统不变量与数据归属见 [整体架构](docs/architecture.md)。
+| `rpi-ai` | OpenAI Chat / Anthropic Messages 协议适配、流式 Thinking / ToolCall / Usage 聚合、跨模型转换 | [crates/rpi-ai](crates/rpi-ai/README.md) |
+| `rpi-protocol` | 全仓共享领域模型、带前缀 ID、`ServerEvent`、统一错误与可选 `openapi` 派生（零运行时依赖） | [crates/rpi-protocol](crates/rpi-protocol/README.md) |
+| `rpi-agent` | 内存态 `Run → Step` 四阶段循环、工具校验与调度、Hooks、`steer`/`follow_up` 队列、提交屏障 | [crates/rpi-agent](crates/rpi-agent/README.md) |
+| `rpi-harness` | `Runtime` 多会话宿主、JSONL Schema v3 持久化与恢复、无锁只读 `SessionStore`（含 `fork`）、审批屏障、`AGENTS.md` + `Skill`、内置与 MCP 工具 | [crates/rpi-harness](crates/rpi-harness/README.md) |
+| `rpi-server` | 传输无关 `ServerCore` + `bootstrap`（唯一 `rpi.json` 加载与 `ServerHost`）+ `axum` HTTP REST / SSE / Unix Socket / OpenAPI 3.1 控制面 | [crates/rpi-server](crates/rpi-server/README.md) |
+| `rpi-client` | 官方 Rust SDK 与双传输客户端：`RpiClient` trait、`Client` 句柄、`HttpClient`（TCP / Unix Socket / SSE 自动重连）与 `LocalClient`（`embedded`） | [crates/rpi-client](crates/rpi-client/README.md) |
+| `rpi-cli` | 极简纯客户端命令行入口：`rpi`（默认全屏 TUI）、`rpi run`、`rpi attach`、`rpi serve`（含 `openapi`）、`rpi session` | [apps/rpi-cli](apps/rpi-cli/README.md) |
 
 ## 快速开始
 
@@ -61,7 +62,7 @@ cargo run -p rpi-cli -- serve openapi --out openapi.json
 }
 ```
 
-`api` 支持 `openai-chat` 与 `anthropic-messages`；无需认证时设 `"apiKey": null`。`apiKey` 与 `server.token` 支持 `${ENV_VAR}` 占位符展开并在日志与 API 中严格脱敏。
+`api` 支持 `openai-chat` 与 `anthropic-messages`；无需认证时设 `"apiKey": null`。`apiKey` 与 `server.token` 支持 `${ENV_VAR}` 占位符展开并在日志与 API 中严格脱敏。完整配置项见 [API 与配置规范](docs/api.md#2-统一配置rpijson)。
 
 ### 3. 本地交互 TUI 与无头执行（Embedded）
 

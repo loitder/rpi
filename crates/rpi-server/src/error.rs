@@ -211,7 +211,7 @@ impl ServerError {
         }
     }
 
-    /// Returns the canonical HTTP status code for this error per `rpi-server-design.md` §4.3.
+    /// Returns the canonical HTTP status code for this error per `docs/api.md`.
     #[must_use]
     pub const fn http_status_code(&self) -> u16 {
         match self {

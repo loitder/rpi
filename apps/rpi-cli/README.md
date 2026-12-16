@@ -132,4 +132,4 @@ TUI 完全由控制面 `ServerEvent` 驱动（支持 `stream.resync_required` �
 
 - **退出语义**：本地 Embedded 模式退出时调用 `ServerHost::shutdown()` 优雅收尾本进程全部会话与 MCP 连接；远程 / `rpi attach` 模式退出时仅断开客户端事件流，**不中断服务端上正在运行的 Run**（如需中止请先 `/cancel`）。
 
-权限策略与审批契约见 [工具权限与审批设计](../../docs/tool-approval-design.md)，完整 HTTP/SSE 规范见 [rpi-server 设计与 API 规范](../../docs/rpi-server-design.md)。
+整体架构与权限审批契约见 [整体架构](../../docs/architecture.md)，完整 HTTP / SSE 与 `rpi.json` 规范见 [控制面 API 与线协议规范](../../docs/api.md)。

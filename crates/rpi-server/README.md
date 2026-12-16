@@ -1,78 +1,35 @@
-# `rpi-server`
+# rpi-server
 
-Unified control-plane server for `rpi` (`Session -> Run -> Step -> Item` + `Approval`), serving CLI/TUI, Web/Desktop/IDE clients, and multi-language SDKs through a single execution host.
+`rpi` 的统一控制面服务（`Session → Run → Step → Item` + `Approval`），为 `rpi-cli`（TUI / 无头执行）、Web / Desktop / IDE 客户端及多语言 SDK 提供单一执行宿主与 HTTP REST / SSE / OpenAPI 3.1 控制面。
 
-## Architecture
+## 核心接口与分层
 
-`rpi-server` cleanly separates core orchestration, configuration/host lifecycle, and transport adapters:
+- **传输无关核心（`rpi_server::core::ServerCore`）**：
+  - 零 `axum` / `http` / `hyper` / `tower-http` 依赖，以 Rust `async fn` 暴露全部业务用例，统一返回 `rpi-protocol` DTO 与 `ServerError`。
+  - 内部托管 `ModelRegistry`（凭证严格隔离）、`EventHub`（有界环形回放缓冲与零竞态订阅锚点）、`ApprovalIndex`（全局 `/v1/approvals/*` 索引）、`IdempotencyStore`（SHA-256 请求体冲突检测）与后台空闲卸载任务。
+- **统一配置与宿主生命周期（`rpi_server::bootstrap`）**：
+  - `ConfigFile` 是全仓唯一 `camelCase` `rpi.json` 加载器（`deny_unknown_fields`、`${ENV_VAR}` 展开与启动校验、日志/API 自动脱敏）。
+  - `ServerHost` 集中持有 `Arc<ServerCore>`、已连接的 stdio `McpConnection` 列表与后台空闲卸载任务，由本地嵌入式 `rpi` 与常驻 `rpi serve` 共用。
+- **HTTP / SSE 传输适配（`rpi_server::http`）**：
+  - `HttpServer` / `build_router` 提供 HTTP REST + SSE（15s keepalive + `Last-Event-ID` 回放）+ 实时 `GET /openapi.json`（`openapi_doc()`），支持本地 TCP、强制 Bearer 鉴权的非 loopback TCP 与 `0600` 权限 Unix Domain Socket。
 
-- **Transport-Independent Core (`rpi_server::core::ServerCore`)**:
-  - Contains **zero** `axum`, `http`, `hyper`, or `tower-http` dependencies.
-  - Exposes all business operations as Rust `async fn` returning `rpi-protocol` DTOs and `ServerError` (`create_session`, `open_session`, `update_session`, `expand_skill`, `list_sessions`, `start_run`, `wait_run`, `reply_approval`, `subscribe_session`, `subscribe_global`, `shutdown`, etc.).
-  - Owns `ModelRegistry` (with strict API key isolation), `EventHub` (bounded per-session replay ring buffer + zero-race subscription anchors + lag detection), `ApprovalIndex` (flat `/v1/approvals/*` routing), `IdempotencyStore` (SHA-256 payload conflict detection), and the background idle-unload lifecycle task.
-- **Unified Configuration & Host Lifecycle (`rpi_server::bootstrap`)**:
-  - `ConfigFile` is the single `camelCase` `rpi.json` loader across the workspace (strict `deny_unknown_fields`, `${ENV_VAR}` secret expansion with startup validation, automatic redaction in `Debug`/API/logs).
-  - `ServerHost` owns `Arc<ServerCore>`, stdio `McpConnection` lifecycles, and the optional idle unloader, shared by both embedded `rpi` and daemon `rpi serve`.
-- **Route 1 Transport (`rpi_server::http`)**:
-  - `axum` HTTP REST control plane + Server-Sent Events (SSE) with 15s keepalive and `Last-Event-ID` replay.
-  - Native loopback TCP (`127.0.0.1:4096`), authenticated non-loopback TCP (`0.0.0.0:4096` — mandatory Bearer token), and local Unix Domain Socket (`unix:///tmp/rpi.sock`, `0600` permissions, stale socket cleanup).
-  - Live OpenAPI 3.1 contract served at `GET /openapi.json` and exportable offline via `rpi serve openapi`.
-- **Route 2 Extension Boundary (Future JSON-RPC 2.0 / ACP)**:
-  - Future transports simply wire framing and method dispatch onto the exact same `Arc<ServerCore>` and `rpi-protocol` types without modifying `rpi-harness`, `rpi-agent`, or `rpi-ai`.
-
-## Unified `rpi.json` Configuration
-
-Discovery precedence: `--config <PATH>` → `RPI_CONFIG` → `<cwd>/rpi.json` → `$XDG_CONFIG_HOME/rpi/config.json` (fallback `$HOME/.config/rpi/config.json`).
-
-```json
-{
-  "defaultModel": "claude-sonnet",
-  "models": [
-    {
-      "id": "claude-sonnet",
-      "provider": "anthropic",
-      "api": "anthropic-messages",
-      "baseUrl": "https://api.anthropic.com",
-      "model": "claude-sonnet-4-5",
-      "apiKey": "${ANTHROPIC_API_KEY}",
-      "maxTokens": 8192,
-      "reasoning": "medium"
-    }
-  ],
-  "defaults": {
-    "maxSteps": 32,
-    "permissions": { "mode": "ask", "rules": [] },
-    "skillDirectories": []
-  },
-  "mcpServers": [],
-  "server": {
-    "listen": "127.0.0.1:4096",
-    "token": "${RPI_SERVER_TOKEN}",
-    "allowedRoots": [],
-    "allowedOrigins": [],
-    "allowAutoApprove": false,
-    "idleUnloadSeconds": null
-  }
-}
-```
-
-## CLI Usage
+## 启动与离线导出
 
 ```sh
-# Local TCP (default 127.0.0.1:4096; auto-discovers rpi.json)
+# 本地 TCP（默认 127.0.0.1:4096，自动发现 rpi.json）
 rpi serve
 
-# Explicit config & Unix Domain Socket (chmod 0600)
+# 指定配置与本机 Unix Domain Socket（自动 chmod 0600）
 rpi serve --config rpi.json --listen unix:///tmp/rpi.sock
 
-# Non-loopback TCP (Bearer token is mandatory)
+# 非 loopback TCP（强制要求有效 Bearer Token）
 rpi serve --listen 0.0.0.0:4096 --token "$RPI_SERVER_TOKEN" --allowed-roots "$(pwd)"
 
-# Export OpenAPI 3.1 contract offline (no model config or open port required)
+# 离线导出 OpenAPI 3.1 规范（无需模型配置或开启端口）
 rpi serve openapi --out openapi.json
 ```
 
-## Embedding with `ServerHost`
+## Rust 嵌入（`ServerHost`）
 
 ```rust,no_run
 use rpi_server::{BootstrapOverrides, HttpServer, ServerHost};
@@ -89,21 +46,19 @@ async fn run_embedded_server() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-## Key HTTP Endpoints
+## 端点速查
 
-| Area | Endpoints |
+| 分类 | 端点 |
 | --- | --- |
-| System & Models | `GET /healthz`, `GET /readyz`, `GET /openapi.json`, `GET /v1/info`, `GET /v1/config`, `GET /v1/models` |
-| Sessions & Resources | `GET/POST /v1/sessions`, `GET/PATCH /v1/sessions/{sessionId}` (supports idle `modelId` switch & `options`), `POST .../open`, `POST .../close`, `POST .../fork`, `GET .../resources`, `POST .../skills/{name}/expand` |
-| History & Tree | `GET .../items`, `POST .../compact`, `GET .../tree`, `POST .../checkout` |
-| Runs & Controls | `GET/POST .../runs` (`Idempotency-Key`), `GET .../runs/{runId}`, `GET .../wait`, `GET .../steps`, `POST/DELETE .../inputs` (`steer` / `follow_up`), `POST .../cancel` |
-| Approvals & SSE | `GET /v1/approvals`, `GET /v1/approvals/{approvalId}`, `POST /v1/approvals/{approvalId}/reply`, `GET /v1/sessions/{sessionId}/events`, `GET /v1/events` |
+| 系统与模型 | `GET /healthz`、`GET /readyz`、`GET /openapi.json`、`GET /v1/info`、`GET /v1/config`、`GET /v1/models` |
+| 会话与资源 | `GET/POST /v1/sessions`、`GET/PATCH /v1/sessions/{sessionId}`（含空闲切模型 `modelId`）、`POST .../open`、`POST .../close`、`POST .../fork`、`GET .../resources`、`POST .../skills/{name}/expand` |
+| 历史与对话树 | `GET .../items`、`POST .../compact`、`GET .../tree`、`POST .../checkout` |
+| 任务与控制 | `GET/POST .../runs`（`Idempotency-Key`）、`GET .../runs/{runId}`、`GET .../wait`、`GET .../steps`、`POST/DELETE .../inputs`（`steer` / `follow_up`）、`POST .../cancel` |
+| 审批与 SSE | `GET /v1/approvals`、`GET /v1/approvals/{approvalId}`、`POST /v1/approvals/{approvalId}/reply`、`GET /v1/sessions/{sessionId}/events`、`GET /v1/events` |
 
-Full wire contract and error-code mapping: [rpi-server Design & API Spec](../../docs/rpi-server-design.md).
+完整线协议、`rpi.json` 配置项、错误码映射与 SSE 事件定义见 [控制面 API 与线协议规范](../../docs/api.md)，整体分层见 [整体架构](../../docs/architecture.md)。
 
-## Example SDK Client
-
-Run the self-contained offline `rpi-client` SDK example:
+## 离线 SDK 示例
 
 ```sh
 cargo run -p rpi-server --example sdk_client

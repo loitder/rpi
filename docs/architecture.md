@@ -1,38 +1,44 @@
-# rpi 整体架构与统一概念
+# rpi 整体架构与统一领域模型
 
-本文是 `rpi` 工作区的**架构与领域词汇单一真相源**，描述当前代码的 7-crate 分层组件分工、四层执行模型、核心不变量与数据归属。具体使用方式见各 crate 的 README，HTTP/SSE 线协议细节见 [rpi-server 设计与 API 规范](rpi-server-design.md)。
+本文是 `rpi` 工作区的**架构、领域模型与核心接口单一真相源**。HTTP REST / SSE 线协议、错误码与统一配置 `rpi.json` 规范见 [控制面 API 与线协议规范](api.md)，各 crate 具体用法见对应 README。
 
 ## 1. 四层领域模型与统一词汇
 
-全仓代码、日志、OpenAPI 与 SDK 严格共享以下模型与带前缀字符串 ID（禁止引入二义性的 `Turn`、对外裸 `u64` ID 或已清退的旧概念）：
+全仓代码、持久化日志、OpenAPI 3.1 与 SDK 严格共享以下领域模型与带前缀字符串 ID（不使用二义性的 `Turn` 或对外裸 `u64` ID）：
 
 ```text
 ServerHost (唯一宿主生命周期：ServerCore + MCP Connections + IdleUnloader)
  └─ ServerCore (传输无关控制面：ModelRegistry / PolicyCeiling / EventHub / ApprovalIndex / IdempotencyStore)
-     └─ Session (ses_*) ─── 长期对话容器（cwd、JSONL Schema v3、绑定 ModelProfile、权限策略、累计用量）
+     └─ Session (ses_*) ─── 长期对话容器（cwd、JSONL Schema v3、绑定 ModelProfile、权限策略、累计 Usage）
          ├─ Resources ───── AGENTS.md（层级规范）+ Skill（按需加载/服务端展开）+ Tools（Builtin / Extension / MCP）
-         └─ Run (run_*) ─── 一次用户提交的完整任务（状态机、maxSteps、wait/cancel、审批挂起、总用量）
+         └─ Run (run_*) ─── 一次用户提交的完整任务（状态机、maxSteps、wait/cancel、审批挂起、总 Usage）
              ├─ Step 1 ──── Run 内部第 1 次「模型推理（含步内瞬态重试）→ 工具批次」迭代（1-based stepIndex）
              │   ├─ Item (itm_*): reasoning（思考过程，可选）
              │   ├─ Item (itm_*): assistant_message (phase: commentary)
-             │   └─ Item (itm_*): tool_call (builtin / extension / mcp / dynamic)
+             │   └─ Item (itm_*): tool_call (builtin / extension / mcp / dynamic) → 可触发 Approval (apr_*)
              └─ Step N ──── 无新工具调用，产出最终答复 → Run 结算
                  └─ Item (itm_*): assistant_message (phase: final)
+
+RpiClient (统一客户端契约，纯 rpi-protocol + ClientEventStream)
+ ├─ LocalClient (embedded feature：进程内直调 Arc<ServerCore>)
+ └─ HttpClient  (TCP http(s):// + Unix Socket unix:// + Bearer + Last-Event-ID 断线重连)
 ```
 
-| 术语 | 标识符 | 权威定义 |
+| 术语 | 标识 / 载体 | 权威定义 |
 | --- | --- | --- |
-| **Session** | `ses_*` | 长期会话容器与单一真相源日志。严格区分 **Persisted**（仅存磁盘、`loaded: false`）、**Loaded**（内存 Owner 活跃、持有独占写锁、`loaded: true`）与 **Subscribed**（活跃事件订阅）。 |
-| **Run** | `run_*` | 一次由用户输入触发的异步任务，含 1..N 个 `Step`，具备独立生命周期与 `maxSteps` 上限，可等待、协作取消或因审批挂起进入 `requires_action`。 |
-| **Step** | `stepIndex`（1-based） | `Run` 内部的一次「模型推理 + 该次触发的工具批次」迭代。承载单步精确 `usage` 与瞬态重试（`step.retrying`，重试不消耗 `maxSteps`）。 |
-| **Item** | `itm_*` | 会话历史与实时事件流共用的最小展示单元：`user_message` / `assistant_message` / `reasoning` / `tool_call` / `compaction` / `custom`。 |
+| **Session** | `SessionId` (`ses_*`) | 长期会话容器与单一真相源日志。严格区分 **Persisted**（仅存磁盘、`loaded: false`）、**Loaded**（内存 Owner 活跃、持有独占写锁、`loaded: true`）与 **Subscribed**（活跃事件订阅）。 |
+| **Run** | `RunId` (`run_*`) | 一次由用户输入触发的异步任务，含 1..N 个 `Step`，具备独立生命周期与 `maxSteps` 上限，可等待、协作取消或因审批挂起进入 `requires_action`。 |
+| **Step** | `stepIndex`（1-based） | `Run` 内部的一次「模型推理 + 该次触发的工具批次」迭代。承载单步精确 `Usage` 与步内瞬态重试（`step.retrying`，重试不消耗 `maxSteps`）。 |
+| **Item** | `ItemId` (`itm_*`) | 会话历史与实时事件流共用的最小展示单元：`user_message` / `assistant_message` / `reasoning` / `tool_call` / `compaction` / `custom`。 |
 | **ContentPart** | — | 多模态内容片段：`text` / `file` / `image` / `custom`。用户输入 `Input` 同时支持纯字符串与 `ContentPart[]`。 |
-| **Approval** | `apr_*` | 需外部确认的工具调用审批单，决策统一为 `allow_once` / `allow_session` / `deny` / `cancel_run`。 |
-| **Skill** | `name` + `SKILL.md` | 唯一的可发现工作流/知识扩展单元（`.agents/skills/<name>/SKILL.md`、`.rpi/skills/<name>/SKILL.md`），支持按需读取与服务端权威展开（`POST /v1/sessions/{sessionId}/skills/{name}/expand`）。 |
+| **Approval** | `ApprovalId` (`apr_*`) | 需外部确认的工具调用审批单，由 Session Owner 权威持久化与裁决，决策统一为 `allow_once` / `allow_session` / `deny` / `cancel_run`。 |
+| **Skill** | `name` + `SKILL.md` | 唯一的可发现工作流/知识扩展单元（`.agents/skills/<name>/SKILL.md`、`.rpi/skills/<name>/SKILL.md`），支持模型按需读取与服务端权威展开（`POST /v1/sessions/{sessionId}/skills/{name}/expand`）。 |
 | **ServerEvent** | `eventId` + `type` | 唯一实时事件信封（顶层平铺 `type`, `eventId`, `timestamp`, `sessionId`, `eventSeq`, `recordSeq`），同时作为 SSE 线格式、`LocalClient` 内存流与 `rpi run --json` 的 NDJSON 输出格式。 |
 | **Usage** | — | 统一 token 用量（`input` / `output` / `cache_read` / `cache_write` / `reasoning` / `total`），按 `Step → Run → Session` 逐级汇总。 |
+| **ServerHost** | `rpi_server::ServerHost` | 统一宿主封装，原子管理 `Arc<ServerCore>`、MCP 连接生命周期与后台空闲卸载任务，由本地嵌入式 `rpi` 与常驻 `rpi serve` 共用。 |
+| **RpiClient** | `rpi_client::RpiClient` | 所有 Rust 前端访问控制面的唯一抽象接口；参数与返回值 100% 为 `rpi-protocol` 类型。 |
 
-## 2. 分层架构与 Crate 分工
+## 2. 分层架构与核心接口
 
 所有前端（包括 `apps/rpi-cli`）均只消费 `rpi-client` + `rpi-protocol`，不直连底层引擎 crate；本地嵌入式与远程服务共享同一 `ServerCore` 控制面：
 
@@ -52,7 +58,6 @@ flowchart TB
     subgraph Server["crates/rpi-server（唯一控制面宿主）"]
         Bootstrap["bootstrap<br/>rpi.json 加载 + ServerHost(MCP)"]
         HTTP["http (axum REST + SSE + OpenAPI 3.1)"]
-        RPC["未来扩展: JSON-RPC / ACP"]
         Core["ServerCore（传输无关）<br/>ModelRegistry / EventHub / ApprovalIndex / Idempotency"]
     end
 
@@ -72,7 +77,6 @@ flowchart TB
     Remote -->|HTTP REST + SSE| HTTP
     Web -->|HTTP REST + SSE| HTTP
     HTTP --> Core
-    RPC -.直接复用 Core.-> Core
     Bootstrap --> Core
     Core --> Harness --> Agent --> AI
     Trait -.共享契约.-> Proto
@@ -80,15 +84,15 @@ flowchart TB
     Harness -.共享契约.-> Proto
 ```
 
-| Crate | 核心职责 | 文档 |
-| --- | --- | --- |
-| `rpi-ai` | 单次模型请求（OpenAI Chat / Anthropic Messages）、SSE 解析、Thinking 与 Usage 归一化、跨模型消息转换 | [rpi-ai 设计](rpi-ai-design.md) |
-| `rpi-protocol` | 全仓共享的领域模型与线协议契约（`Session` / `Run` / `StepSummary` / `Item` / `ApprovalRequest` / `ServerEvent` / `ListPage` / `ApiError`）；零运行时/HTTP 依赖，可选 `openapi` feature | [rpi-server 规范](rpi-server-design.md) |
-| `rpi-agent` | 内存态 `Run → Step` 四阶段循环、工具 Schema 校验与调度、Hooks、steering/follow-up 队列、可靠提交屏障 | [rpi-agent 设计](rpi-agent-design.md) |
-| `rpi-harness` | `Runtime` 多会话宿主、`Session` 生命周期、JSONL Schema v3 持久化与恢复、对话树（`checkout`/`compact`）、无锁只读 `SessionStore`（含 `fork`）、权限审批屏障、`AGENTS.md` + `Skill`、内置与 MCP 工具 | [权限审批设计](tool-approval-design.md) |
-| `rpi-server` | 传输无关 `ServerCore`（多会话调度、`ModelRegistry` 凭证隔离、`EventHub` 回放缓冲、`ApprovalIndex`、`IdempotencyStore`、空闲卸载）+ `bootstrap`（唯一 `rpi.json` 加载器与 `ServerHost`）+ `http`（REST / SSE / Unix Socket / OpenAPI 3.1） | [rpi-server 规范](rpi-server-design.md) |
-| `rpi-client` | 官方 Rust SDK 与双传输客户端：`RpiClient` trait、`Client` 句柄、`HttpClient`（TCP / Unix Socket / Bearer / `Idempotency-Key` / SSE `Last-Event-ID` 自动重连）与 `LocalClient`（`embedded` feature 零网络直调 `ServerCore`） | [SDK 使用说明](../crates/rpi-client/README.md) |
-| `rpi-cli` | 极简纯客户端命令行入口：`rpi`（默认全屏 TUI）、`rpi run`、`rpi attach`、`rpi serve`（含 `openapi`）、`rpi session`；仅依赖 `rpi-protocol`、`rpi-client` 与 `rpi-server` | [CLI 使用说明](../apps/rpi-cli/README.md) |
+| Crate | 核心职责 | 核心接口与类型 | 使用文档 |
+| --- | --- | --- | --- |
+| `rpi-ai` | 单次模型请求（OpenAI Chat / Anthropic Messages）、有界 SSE 解析、Thinking 与 Usage 归一化、跨模型消息转换 | `Client`、`Model`、`ApiKind`、`RequestOptions`、`RequestControl`、`AssistantStream`、`Usage` | [rpi-ai README](../crates/rpi-ai/README.md) |
+| `rpi-protocol` | 全仓共享领域模型与线协议契约；零运行时/HTTP 依赖，可选 `openapi` feature | `Session`、`Run`、`StepSummary`、`Item`、`ApprovalRequest`、`ServerEvent`、`ListPage`、`ApiErrorBody` | [rpi-protocol README](../crates/rpi-protocol/README.md) |
+| `rpi-agent` | 内存态 `Run → Step` 四阶段循环、工具 Schema 校验与调度、Hooks、`steer`/`follow_up` 队列、提交屏障 | `Agent`、`AgentOptions`、`AgentLoopRequest`、`Tool`、`DynamicTool`、`AgentHooks`、`ExecutionSink`、`EventSink`、`AgentHandle` | [rpi-agent README](../crates/rpi-agent/README.md) |
+| `rpi-harness` | `Runtime` 多会话宿主、JSONL Schema v3 持久化与恢复、对话树、无锁只读 `SessionStore`（含 `fork`）、权限审批屏障、`AGENTS.md` + `Skill`、内置与 MCP 工具 | `Runtime`、`SessionHandle`、`SessionStore`、`SessionOptions`、`WorkspaceOptions`、`ApprovalChannel`、`Extension`、`Skill`、`McpConnection` | [rpi-harness README](../crates/rpi-harness/README.md) |
+| `rpi-server` | 传输无关 `ServerCore` + `bootstrap`（唯一 `rpi.json` 加载器与 `ServerHost`）+ `http`（REST / SSE / Unix Socket / OpenAPI 3.1） | `ServerCore`、`ServerHost`、`ConfigFile`、`BootstrapOverrides`、`HttpServer`、`PolicyCeiling`、`ModelRegistry` | [rpi-server README](../crates/rpi-server/README.md) |
+| `rpi-client` | 官方 Rust SDK 与双传输客户端（TCP / Unix Socket / SSE 自动重连 / 嵌入式零网络直调） | `RpiClient`、`Client`、`HttpClient`、`LocalClient`、`Endpoint`、`ClientEventStream`、`ClientError` | [rpi-client README](../crates/rpi-client/README.md) |
+| `rpi-cli` | 极简纯客户端命令行入口：`rpi`（全屏 TUI）、`rpi run`、`rpi attach`、`rpi serve`、`rpi session` | 仅依赖 `rpi-protocol`、`rpi-client`、`rpi-server` | [rpi-cli README](../apps/rpi-cli/README.md) |
 
 ## 3. 核心系统不变量
 
@@ -99,9 +103,9 @@ flowchart TB
 5. **审批 fail-closed 与沙箱正交**：无审批通道或超时一律拒绝执行；审批不可篡改参数或扩大 `sessionScope`；`auto_approve` 不越过显式 `deny` / 强制 `ask` 或服务端 `PolicyCeiling`；非交互 `rpi run` 默认传入 `permissions.mode = "never"`；本地工具以宿主权限运行，不提供 OS 沙箱。
 6. **慢消费者不阻塞执行**：SSE 与展示广播均使用有界队列，慢连接收到 `stream.resync_required` 后主动全量重同步，绝不拖慢模型执行或磁盘提交。
 7. **前向兼容降级**：协议枚举普遍标记 `#[non_exhaustive]`，客户端遇到未知 `Item`、`ContentPart` 或新事件类型时安全忽略或降级渲染。
-8. **双 Transport 语义等价**：同一客户端调用经 `LocalClient`、TCP `HttpClient` 与 Unix Socket `HttpClient` 必须产生完全一致的领域状态、错误码（`ApiErrorBody`）与事件序列，不允许出现“仅本地可用”或“仅远程可用”的业务差异。
+8. **双 Transport 语义等价**：同一客户端调用经 `LocalClient`、TCP `HttpClient` 与 Unix Socket `HttpClient` 必须产生完全一致的领域状态、错误码（`ApiErrorBody`）与事件序列，不存在“仅本地可用”或“仅远程可用”的业务差异。
 
-## 4. 执行链路、数据归属与恢复
+## 4. 执行链路、数据归属与持久化
 
 ```text
 RpiClient (LocalClient / HttpClient) 提交 StartRunRequest
@@ -126,17 +130,33 @@ RpiClient (LocalClient / HttpClient) 提交 StartRunRequest
 - **Schema v3 持久化与恢复**：JSONL 仅读写 `SCHEMA_VERSION = 3`（拒绝旧版本日志）。损坏尾行先备份再截断，中部损坏拒绝可写打开；恢复时未结算 Run 标记为 `incomplete (interrupted)`，未决审批标记为 `expired`，未配对工具补中断错误，绝不自动重放工具或 hooks。
 - **结构操作**：`checkout`（原地切分支游标）、`compact`（追加摘要节点）与 `PATCH { modelId }`（空闲原子切换模型）仅在 `idle` 时允许，均保留完整原始日志、不回滚文件系统副作用。
 
-## 5. 核心源码入口
+## 5. 工具权限与审批契约
+
+工具调用由模型提出，执行权完全归属于宿主，权限求值与审批屏障分为三层：`rpi-harness::permissions`（规则求值与路径解析）、Session Owner（持久化与审批屏障）、`rpi-server`（`PolicyCeiling` 与 `/v1/approvals`）。
+
+- **默认策略与模式（`permissions.mode`）**：
+  - 默认自动允许工作区（`cwd`）内的内置只读工具（`read` / `grep` / `find` / `ls`）；写入、编辑、`bash`、工作区外路径、扩展、MCP 与动态工具默认需要审批。
+  - `ask`（默认）：走显式审批通道；无审批通道或超时一律 **fail-closed 拒绝**。
+  - `never`：直接拒绝未命中的待审调用（无头 `rpi run` 默认值）。
+  - `auto_approve`（CLI `--approval auto-approve`）：自动放行默认 `ask`，**绝不越过**显式 `deny`、强制 `ask` 规则、扩展拦截或服务端 `PolicyCeiling`。
+- **求值优先级（与规则书写顺序无关）**：扩展 `before_tool_call` 拦截 → 显式规则（`deny > ask > allow`）→ 内存会话授权（grant）→ 默认策略与 `mode`。
+- **审批流程与四种决策**：
+  - 待审调用先落盘 `ApprovalRequested`、会话与 Run 进入 `requires_action` 并广播 `approval.requested`；审批期间查询、取消、关闭均保持响应。
+  - 决策为 `allow_once`（仅本次不可变调用）、`allow_session`（当前 Session Owner 内存内复用精确 `sessionScope`，命中强制 `ask` 规则时不可选）、`deny`（可附原因回传模型）、`cancel_run`（协作取消所属 Run）。
+  - 重复提交相同决策幂等返回 `200`，冲突返回 `409 approval_conflict`，禁用决策返回 `422 invalid_approval_decision`；单条 SSE 断开不取消 Run 或撤销审批，由 `approvalTimeoutMs` 兜底。
+- **身份与路径防伪**：通过 `RegisteredTool::same_registration` 比对底层实现身份，MCP 来源取自私有连接元数据；文件路径按 `cwd` 解析符号链接后再求值并在执行前复核。
+
+## 6. 核心源码入口
 
 | 路径 | 职责 |
 | --- | --- |
 | [`crates/rpi-ai/src/client.rs`](../crates/rpi-ai/src/client.rs) | 模型注册、请求校验、消息转换与流入口 |
 | [`crates/rpi-protocol/src/lib.rs`](../crates/rpi-protocol/src/lib.rs) | 统一领域模型、线协议 DTO 与 OpenAPI 派生 |
 | [`crates/rpi-agent/src/loop.rs`](../crates/rpi-agent/src/loop.rs) | `AgentLoopRequest`、四阶段状态机与工具收尾 |
-| [`crates/rpi-harness/src/session/owner.rs`](../crates/rpi-harness/src/session/owner.rs) | Session Owner 事件循环、事实提交与运行控制 |
+| [`crates/rpi-harness/src/session/owner.rs`](../crates/rpi-harness/src/session/owner.rs) | Session Owner 事件循环、事实提交、审批屏障与运行控制 |
 | [`crates/rpi-harness/src/store.rs`](../crates/rpi-harness/src/store.rs) | 无锁只读 `SessionStore` 与 `fork_session` |
 | [`crates/rpi-server/src/core/mod.rs`](../crates/rpi-server/src/core/mod.rs) | 传输无关 `ServerCore` 业务编排 |
 | [`crates/rpi-server/src/bootstrap.rs`](../crates/rpi-server/src/bootstrap.rs) | 唯一 `rpi.json` 加载器、`${ENV_VAR}` 展开与 `ServerHost` 生命周期 |
-| [`crates/rpi-server/src/http/mod.rs`](../crates/rpi-server/src/http/mod.rs) | `axum` HTTP / SSE / Unix Socket 与 OpenAPI 3.1 |
+| [`crates/rpi-server/src/http/mod.rs`](../crates/rpi-server/src/http/mod.rs) | `axum` HTTP REST / SSE / Unix Socket 与 OpenAPI 3.1 |
 | [`crates/rpi-client/src/lib.rs`](../crates/rpi-client/src/lib.rs) | `RpiClient` trait、`Client` 句柄、`LocalClient` 与 `HttpClient` |
 | [`apps/rpi-cli/src/main.rs`](../apps/rpi-cli/src/main.rs) | `rpi` 五大正交命令行入口（TUI / `run` / `attach` / `serve` / `session`） |

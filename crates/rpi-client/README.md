@@ -99,4 +99,4 @@ async fn run_embedded() -> Result<(), Box<dyn std::error::Error>> {
   - `ClientError::Protocol(String)`：非预期 HTTP 状态、JSON 或 SSE 帧解码错误；
   - `ClientError::InvalidEndpoint(String)`：端点 URI 非法。
 
-完整协议契约与事件流语义见 [rpi-server 设计与 API 规范](../../docs/rpi-server-design.md)。
+完整线协议、错误码与 SSE 事件定义见 [控制面 API 与线协议规范](../../docs/api.md)，整体架构见 [整体架构](../../docs/architecture.md)。

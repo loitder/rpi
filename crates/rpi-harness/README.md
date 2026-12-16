@@ -45,7 +45,7 @@ async fn run_task(client: Client, model: Model) -> Result<(), Box<dyn std::error
   - 仅读写 `SCHEMA_VERSION = 3`（拒绝旧版日志）；所有事实先 `sync_data` 确认再推进副作用。崩溃恢复备份并截断损坏尾行、将未结算 Run 记为 `incomplete (interrupted)`、过期未决审批并补齐未配对工具错误，绝不重放工具。
   - `SessionStore` 提供无锁只读查询（`list_persisted` / `read_session` / `read_items` / `read_runs` / `read_steps` / `read_tree`）及 `fork_session`，绝不获取写锁、不修改目标文件、不启动 Session Owner。
 - **权限审批与资源边界**：
-  - 默认自动允许工作区内内置只读工具（`read` / `grep` / `find` / `ls`），其余调用按 `WorkspaceOptions::permissions` 求值（`deny > ask > allow`）。嵌入式 SDK 默认关闭审批通道（fail-closed）；启用 `ApprovalChannel::Handle` 后可通过 `watch()` + `respond_approval` 应答。详见 [工具权限与审批设计](../../docs/tool-approval-design.md)。
+  - 默认自动允许工作区内内置只读工具（`read` / `grep` / `find` / `ls`），其余调用按 `WorkspaceOptions::permissions` 求值（`deny > ask > allow`）。嵌入式 SDK 默认关闭审批通道（fail-closed）；启用 `ApprovalChannel::Handle` 后可通过 `watch()` + `respond_approval` 应答。详见 [工具权限与审批契约](../../docs/architecture.md#5-工具权限与审批契约)。
   - 工具以宿主权限串行执行，`cwd` 不构成 OS 沙箱。
 
 ## 内置工具、Skills 与 MCP
