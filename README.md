@@ -4,7 +4,7 @@
 
 **Pure-Rust Coding Agent Harness, Unified Control Plane & Embeddable SDK**
 
-用 Rust 构建的下一代 Coding Agent 引擎与统一控制面——既是开箱即用的终端编程助手，也是可嵌入、可远程挂载、自带 OS 硬沙箱与确定性策略内核的 Agent 基础设施。
+用 Rust 构建的轻量、可扩展 Coding Agent 引擎与统一控制面——既是开箱即用的终端编程助手，也是可嵌入、可远程挂载、自带 OS 硬沙箱与确定性策略内核的 Agent 基础设施。
 
 [![CI](https://github.com/loitder/rpi/actions/workflows/rust.yml/badge.svg)](https://github.com/loitder/rpi/actions/workflows/rust.yml)
 [![Rust 1.94+](https://img.shields.io/badge/rust-1.94%2B%20%7C%20Edition%202024-orange.svg)](rust-toolchain.toml)
@@ -12,23 +12,21 @@
 [![OpenAPI 3.1](https://img.shields.io/badge/OpenAPI-3.1-6BA539.svg)](docs/api.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-[核心亮点](#为什么选择-rpi) · [60 秒上手](#60-秒快速上手) · [安全与沙箱](#纵深安全与-os-硬沙箱) · [SDK 嵌入](#作为-rust-sdk-嵌入) · [架构与 Crates](#架构与工作区9-crates) · [文档](#深度文档)
+[核心亮点](#核心亮点) · [60 秒上手](#60-秒快速上手) · [安全与沙箱](#纵深安全与-os-硬沙箱) · [SDK 嵌入](#作为-rust-sdk-嵌入) · [架构与 Crates](#架构与工作区9-crates) · [文档](#深度文档)
 
 </div>
 
 ---
 
-## 为什么选择 rpi？
+## 核心亮点
 
-市面上大多数 Coding Agent 要么是紧耦合的单体终端脚本（换个前端、跑后台任务或接入 CI 就举步维艰），要么用粗糙的正则糊权限、直接把大模型裸跑在宿主机上。
+`rpi` 将交互式终端体验与清晰的控制面架构结合在一起——既可以直接装 CLI 当日常编程助手，也能按需拆解嵌入自己的应用与 CI 流水线：
 
-**`rpi` 从第一天起就按基础设施级 Agent Harness 设计**——既给你丝滑的本地全屏 TUI，也给你真正敢放进生产与 CI 的工程底座：
-
-- **一套内核，三种形态**：默认单进程零端口嵌入式运行（`rpi`）；一键拉起常驻控制面并通过 HTTP/SSE 或 Unix Socket 远程挂载（`rpi serve` + `rpi attach`）；也可无头接入管道与 CI（`git diff | rpi run --json`）。三种形态共享同一 `ServerCore`，领域状态、事件流与错误码 **100% 语义等价**。
-- **真·纵深安全，拒绝正则糊弄**：内置递归下降 **Shell AST 解析器**（拆解复合命令、重定向与包装器）+ 符号链接祖先校验 + **macOS Seatbelt / Linux `bwrap` OS 级硬沙箱** + `Deny > Ask > Allow` 确定性策略引擎。无交互通道默认 **Fail-Closed**，并支持离线策略推演与完整决策追踪（`rpi policy check`）。
-- **Git 风格的不可变会话树**：基于 JSONL Schema v3 持久化，所有状态先 `sync_data` 落盘再推进副作用，崩溃自动恢复且永不误重放工具；只读查询与 `fork` 零锁解耦；随时 `/tree` 查看、`/checkout` 切分支、`/compact` 压缩上下文。
+- **一套内核，三种形态**：默认单进程零端口嵌入式运行（`rpi`）；一键拉起常驻控制面并通过 HTTP/SSE 或 Unix Socket 远程挂载（`rpi serve` + `rpi attach`）；也可无头接入管道与 CI（`git diff | rpi run --json`）。三种形态共享同一 `ServerCore`，领域状态、事件流与错误码语义一致。
+- **纵深安全与可审计策略**：内置递归下降 **Shell AST 解析器**（拆解复合命令、重定向与包装器）+ 符号链接祖先校验 + **macOS Seatbelt / Linux `bwrap` OS 级硬沙箱** + `Deny > Ask > Allow` 确定性策略引擎。无交互通道默认 **Fail-Closed**，并支持离线策略推演与完整决策追踪（`rpi doctor check`）。
+- **Git 风格的不可变会话树**：基于 JSONL Schema v3 持久化，所有状态先 `sync_data` 落盘再推进副作用，崩溃自动恢复且不重放工具；只读查询与 `fork` 零锁解耦；随时 `/tree` 查看、`/checkout` 切分支、`/compact` 压缩上下文。
 - **模型无关，会话中无缝切换**：流式优先适配 OpenAI Chat（兼容 DeepSeek / vLLM 等）与 Anthropic Messages（原生保留 Thinking 签名与预算控制），支持会话中途 `/model` 原子切换模型并自动做跨协议上下文转换。
-- **纯 Rust 分层架构，按需取用**：全仓 9 个零历史包袱的 Crate，全局 `#![forbid(unsafe_code)]`，彻底解耦配置、策略、引擎与传输层。你可以只装 CLI，也可以按需引入 `rpi-ai` / `rpi-agent` / `rpi-harness` / `rpi-client` 构建自己的 Agent 产品。
+- **纯 Rust 分层架构，按需取用**：全仓 9 个职责清晰的 Crate，全局 `#![forbid(unsafe_code)]`，解耦配置、策略、引擎与传输层。你可以只装 CLI，也可以按需引入 `rpi-ai` / `rpi-agent` / `rpi-harness` / `rpi-client` 构建自己的 Agent 产品。
 
 ---
 
@@ -36,7 +34,7 @@
 
 | 形态 | 典型命令 | 运行方式 | 适用场景 |
 | --- | --- | --- | --- |
-| **本地嵌入式（Embedded）** | `rpi` / `rpi -c` | 单进程、零监听端口，进程内直调 `ServerCore` | 日常终端开发，秒启秒用，退出时优雅收尾 |
+| **本地嵌入式（Embedded）** | `rpi` / `rpi resume` | 单进程、零监听端口，进程内直调 `ServerCore` | 日常终端开发，秒启秒用，退出时优雅收尾 |
 | **常驻服务 + 瘦客户端** | `rpi serve` + `rpi attach` | HTTP REST + SSE（TCP 或 `unix://` Socket，支持 `Last-Event-ID` 断线重连） | 长耗时后台任务、远程开发机、多端接入；退出 TUI **不中断** 服务端 Run |
 | **无头管道 & CI** | `git diff \| rpi run --json` | 单次执行，默认 `read-only` 沙箱与 Fail-Closed 审批，输出原生 `ServerEvent` NDJSON | 代码审查、自动化脚本、CI/CD 流水线 |
 
@@ -91,10 +89,11 @@ mode = "auto"
 ```sh
 # 交互式全屏 TUI（本地零端口嵌入式）
 rpi                                                # 新建会话
-rpi -c                                             # 续接当前目录最近会话
-rpi -r ses_... -m anthropic/claude-sonnet-4-5      # 恢复会话并切换模型
+rpi resume                                         # 续接当前目录最近会话
+rpi resume ses_... -m anthropic/claude-sonnet-4-5  # 恢复指定会话并切换模型
+rpi -c ./dev.toml                                  # 指定显式配置文件覆盖
 
-# 无头模式 & Unix 管道（默认 read-only，fail-closed）
+# 无头模式 & Unix 管道（默认 --mode read-only，fail-closed）
 rpi run '总结当前仓库的核心架构'
 git diff | rpi run '审查这次变更的潜在风险'
 rpi run --json '运行测试并汇报'                      # 输出原生 ServerEvent NDJSON 流
@@ -102,9 +101,10 @@ rpi run --json '运行测试并汇报'                      # 输出原生 Serve
 # 常驻控制面 + 远程 / 本机挂载
 rpi serve                                          # 默认监听 127.0.0.1:4096
 rpi serve --listen unix:///tmp/rpi.sock            # Unix Socket（自动 0600 权限）
-rpi attach http://127.0.0.1:4096                   # 以 TUI 挂载（退出不中断后台 Run）
+rpi attach http://127.0.0.1:4096                   # 挂载远程最近会话（无则新建；退出不中断后台 Run）
+rpi attach unix:///tmp/rpi.sock ses_...            # 直接挂载远程指定会话
 
-# 会话管理（本地与 --server 远程通用）
+# 会话管理（本地或 --attach 远程通用）
 rpi session ls
 rpi session fork ses_... --title 'experiment'
 ```
@@ -114,12 +114,11 @@ rpi session fork ses_... --title 'experiment'
 即使尚未配置任何大模型密钥，也可以直接体验 `rpi` 的策略推演、控制面闭环与 OpenAPI 导出：
 
 ```sh
-# 用 Shell AST 引擎离线模拟权限求值，查看完整 DecisionTrace
-cargo run -p rpi-cli -- policy check --cmd "git status && rm -rf /" --trust
+# 一次性审计已加载 config.toml、Trust、沙箱可用性与规则遮蔽冲突
+cargo run -p rpi-cli -- doctor --trust
 
-# 审计当前生效配置、合并策略与被遮蔽规则冲突
-cargo run -p rpi-cli -- config --trust
-cargo run -p rpi-cli -- policy inspect --trust
+# 用 Shell AST 引擎离线模拟权限求值，查看完整 DecisionTrace
+cargo run -p rpi-cli -- doctor check --cmd "git status && rm -rf /" --trust
 
 # 离线导出完整 OpenAPI 3.1 规范
 cargo run -p rpi-cli -- serve openapi --out openapi.json
@@ -133,9 +132,9 @@ cargo run -p rpi-server --example sdk_client
 
 ## 纵深安全与 OS 硬沙箱
 
-`rpi` 对齐主流 Agent Harness 安全实践，但不保留历史包袱，全仓收敛为 **3 档清晰权限模式** 与 **4 层防御体系**：
+`rpi` 借鉴主流 Agent Harness 的安全实践，收敛为清晰的 **3 档权限模式** 与 **4 层防御体系**：
 
-| 权限模式（`--approval`） | OS 沙箱 | 行为契约 |
+| 权限模式（`--mode`） | OS 沙箱 | 行为契约 |
 | --- | --- | --- |
 | `read-only` | `read-only` 沙箱 | 仅放行工作区内安全只读工具与只读 Shell，拒绝一切写入与变更（`rpi run` 无头默认） |
 | `auto`（默认） | `workspace-write` 沙箱 | 工作区内编辑与沙箱内安全命令低打扰放行；工作区外路径、敏感路径、非沙箱操作与未受信 MCP 触发审批 |
@@ -202,7 +201,7 @@ async fn run_agent() -> Result<(), Box<dyn std::error::Error>> {
 
 ```mermaid
 flowchart LR
-    CLI["apps/rpi-cli<br/>(TUI / run / attach / serve)"] --> Client
+    CLI["apps/rpi-cli<br/>(TUI / resume / attach / run / serve / session / doctor)"] --> Client
     Other["Web / IDE / 多语言 SDK"] -->|HTTP REST + SSE| Server
 
     subgraph Transport["统一客户端与控制面"]
@@ -226,7 +225,7 @@ flowchart LR
 
 | Crate | 分层 | 核心职责 | 文档 |
 | --- | --- | --- | --- |
-| `rpi-cli` | 前端 | 纯客户端命令行入口：`rpi`（全屏 TUI）、`run`、`attach`、`serve`、`session`、`config`、`policy` | [README](apps/rpi-cli/README.md) |
+| `rpi-cli` | 前端 | 纯客户端命令行入口：`rpi`（全屏 TUI）、`resume`、`attach`、`run`、`serve`、`session`、`doctor` | [README](apps/rpi-cli/README.md) |
 | `rpi-client` | SDK | 官方 Rust SDK：`RpiClient` trait、`HttpClient`（TCP / Unix / SSE 自动重连）与 `LocalClient`（`embedded`） | [README](crates/rpi-client/README.md) |
 | `rpi-server` | 控制面 | 传输无关 `ServerCore`、`ServerHost` 生命周期装配、`axum` REST/SSE 服务与 OpenAPI 3.1 导出 | [README](crates/rpi-server/README.md) |
 | `rpi-harness` | 运行时 | 多会话 `Runtime`、JSONL v3 崩溃安全持久化、无锁 `SessionStore`、对话树、内置工具、Skills 与 stdio MCP | [README](crates/rpi-harness/README.md) |

@@ -1,10 +1,11 @@
-//! Top-level dispatch for the five orthogonal `rpi` CLI entrypoints.
+//! Top-level dispatch for the orthogonal `rpi` CLI entrypoints.
 
 use crate::{
     args::{Args, SubCommand},
-    config_cmd, connect,
+    connect::{self, SessionTarget},
+    doctor_cmd,
     error::CliError,
-    policy_cmd, run, serve, session_cmd, tui,
+    run, serve, session_cmd, tui,
 };
 use std::{
     io::{self, IsTerminal},
@@ -16,8 +17,7 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<ExitCode> {
         Some(SubCommand::Serve(serve_args)) => serve::run(serve_args).await,
         Some(SubCommand::Run(run_args)) => run::run(run_args).await,
         Some(SubCommand::Session(session_args)) => session_cmd::run(session_args).await,
-        Some(SubCommand::Config(config_args)) => config_cmd::run(config_args),
-        Some(SubCommand::Policy(policy_args)) => policy_cmd::run(policy_args),
+        Some(SubCommand::Doctor(doctor_args)) => doctor_cmd::run(doctor_args),
         Some(SubCommand::Attach(attach_args)) => {
             ensure_terminal()?;
             let conn = connect::connect_remote(
@@ -25,16 +25,38 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<ExitCode> {
                 attach_args.token,
                 attach_args.cwd.as_deref(),
             )?;
-            let session =
-                connect::resolve_session(&conn.client, &attach_args.session, None, &conn.cwd)
-                    .await?;
-            tui::run(conn, session, attach_args.session.model).await
+            let target = if attach_args.new_session {
+                SessionTarget::CreateNew
+            } else if let Some(id) = attach_args.session_id.as_deref() {
+                SessionTarget::OpenId(id)
+            } else {
+                SessionTarget::AttachLatestOrCreate
+            };
+            let session = connect::resolve_session(
+                &conn.client,
+                target,
+                &attach_args.options,
+                None,
+                &conn.cwd,
+            )
+            .await?;
+            tui::run(conn, session, attach_args.options.model).await
         }
-        None => {
+        Some(SubCommand::Resume(resume_args)) => {
             ensure_terminal()?;
-            let conn = connect::connect(&args.connect).await?;
-            let session_result =
-                connect::resolve_session(&conn.client, &args.session, None, &conn.cwd).await;
+            let conn = connect::connect_local(&resume_args.local).await?;
+            let target = match resume_args.session_id.as_deref() {
+                Some(id) => SessionTarget::OpenId(id),
+                None => SessionTarget::ResumeLatest,
+            };
+            let session_result = connect::resolve_session(
+                &conn.client,
+                target,
+                &resume_args.options,
+                None,
+                &conn.cwd,
+            )
+            .await;
             let session = match session_result {
                 Ok(session) => session,
                 Err(err) => {
@@ -42,7 +64,27 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<ExitCode> {
                     return Err(err);
                 }
             };
-            tui::run(conn, session, args.session.model).await
+            tui::run(conn, session, resume_args.options.model).await
+        }
+        None => {
+            ensure_terminal()?;
+            let conn = connect::connect_local(&args.local).await?;
+            let session_result = connect::resolve_session(
+                &conn.client,
+                SessionTarget::CreateNew,
+                &args.options,
+                None,
+                &conn.cwd,
+            )
+            .await;
+            let session = match session_result {
+                Ok(session) => session,
+                Err(err) => {
+                    let _ = conn.shutdown().await;
+                    return Err(err);
+                }
+            };
+            tui::run(conn, session, args.options.model).await
         }
     }
 }

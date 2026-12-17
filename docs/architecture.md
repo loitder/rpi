@@ -45,7 +45,7 @@ RpiClient (统一客户端契约，纯 rpi-protocol + ClientEventStream)
 ```mermaid
 flowchart TB
     subgraph Frontends["前端层（零直连 harness）"]
-        CLI["apps/rpi-cli<br/>(TUI / run / attach / serve / session / config / policy)"]
+        CLI["apps/rpi-cli<br/>(TUI / resume / attach / run / serve / session / doctor)"]
         Web["Web / Desktop / IDE / 多语言 SDK"]
     end
 
@@ -99,7 +99,7 @@ flowchart TB
 | `rpi-harness` | 纯注入 `Runtime` 多会话宿主、JSONL Schema v3 持久化与恢复、对话树、无锁只读 `SessionStore`（含 `fork`）、权限审批屏障、`AGENTS.md` + `Skill`、内置与 MCP 工具 | `Runtime`、`SessionHandle`、`SessionStore`、`SessionOptions`、`WorkspaceOptions`、`RulePersister`、`ApprovalChannel`、`Extension`、`Skill`、`McpConnection` | [rpi-harness README](../crates/rpi-harness/README.md) |
 | `rpi-server` | 纯注入传输无关 `ServerCore` + `bootstrap`（`LoadedConfig` → `ServerHost` 装配）+ `http`（REST / SSE / Unix Socket / OpenAPI 3.1） | `ServerCore`、`ServerHost`、`assemble_from_loaded`、`BootstrapOverrides`、`HttpServer`、`PolicyCeiling`、`ModelRegistry` | [rpi-server README](../crates/rpi-server/README.md) |
 | `rpi-client` | 官方 Rust SDK 与双传输客户端（TCP / Unix Socket / SSE 自动重连 / 嵌入式零网络直调） | `RpiClient`、`Client`、`HttpClient`、`LocalClient`、`Endpoint`、`ClientEventStream`、`ClientError` | [rpi-client README](../crates/rpi-client/README.md) |
-| `rpi-cli` | 极简纯客户端命令行入口（唯一主动触发配置发现的入口）：`rpi`（全屏 TUI）、`rpi run`、`rpi attach`、`rpi serve`、`rpi session`、`rpi config`、`rpi policy` | 依赖 `rpi-protocol`、`rpi-policy`、`rpi-config`、`rpi-client`、`rpi-server` | [apps/rpi-cli README](../apps/rpi-cli/README.md) |
+| `rpi-cli` | 极简纯客户端命令行入口（唯一主动触发配置发现的入口）：`rpi`（全屏 TUI）、`rpi resume`、`rpi attach`、`rpi run`、`rpi serve`、`rpi session`、`rpi doctor` | 依赖 `rpi-protocol`、`rpi-policy`、`rpi-config`、`rpi-client`、`rpi-server` | [apps/rpi-cli README](../apps/rpi-cli/README.md) |
 
 ## 3. 核心系统不变量
 
@@ -144,7 +144,7 @@ RpiClient (LocalClient / HttpClient) 提交 StartRunRequest
 - **统一 3 档权限模式（`permissions.mode`）**：
   - `read_only`：只读探索模式（联动 `read-only` OS 沙箱），仅允许工作区内安全只读工具与只读复合 Shell 命令，拒绝写入与变更。
   - `auto`（默认）：联动 `workspace-write` OS 沙箱，工作区内编辑、安全只读 Shell 与网络隔离沙箱内命令自动放行；外部路径、敏感路径、非沙箱命令与未受信 MCP 调用走审批。
-  - `full_access`（CLI `--approval full-access`）：关闭沙箱并跳过审批，**绝不越过**显式 `deny`、强制 `ask` 规则、扩展拦截或服务端 `PolicyCeiling`。无交互通道时所有 `ask` 一律 **fail-closed 拒绝**；无头 `rpi run` 默认使用 `read_only`。
+  - `full_access`（CLI `--mode full-access`）：关闭沙箱并跳过审批，**绝不越过**显式 `deny`、强制 `ask` 规则、扩展拦截或服务端 `PolicyCeiling`。无交互通道时所有 `ask` 一律 **fail-closed 拒绝**；无头 `rpi run` 默认使用 `read_only`。
 - **求值优先级（与规则书写顺序无关）**：扩展 `before_tool_call` 拦截 → 统一 `DefaultPolicyEngine`（显式 `deny` 最高，再按 `(tier, priority, ask > allow)`）→ 内存会话授权（grant）→ 模式 × 沙箱默认矩阵。
 - **审批流程与四种决策**：
   - 待审调用先落盘 `ApprovalRequested`、会话与 Run 进入 `requires_action` 并广播 `approval.requested`；审批期间查询、取消、关闭均保持响应。

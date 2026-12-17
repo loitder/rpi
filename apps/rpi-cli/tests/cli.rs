@@ -1,4 +1,4 @@
-//! Black-box integration tests for the five orthogonal `rpi` CLI entrypoints.
+//! Black-box integration tests for the orthogonal `rpi` CLI entrypoints.
 
 use rpi_protocol::{CloseSessionResponse, ListPage, ServerEvent, ServerEventPayload, Session};
 use serde_json::{Value, json};
@@ -147,6 +147,10 @@ fn help_version_legacy_flags_and_nonterminal_tui_behavior() {
     }
 
     for args in [
+        vec!["--continue"],
+        vec!["-r", "ses_01"],
+        vec!["--server", "http://127.0.0.1:4096"],
+        vec!["--approval", "auto"],
         vec!["--tui"],
         vec!["-p", "task"],
         vec!["--print", "task"],
@@ -156,8 +160,12 @@ fn help_version_legacy_flags_and_nonterminal_tui_behavior() {
         vec!["--model-retries", "1"],
         vec!["--bash-timeout", "10"],
         vec!["--tools", "read"],
-        vec!["-r", "ses_01", "-c"],
-        vec!["run", "-r", "ses_01", "-c", "hi"],
+        vec!["run", "--continue", "hi"],
+        vec!["run", "--server", "http://127.0.0.1:4096", "hi"],
+        vec!["run", "--approval", "full-access", "hi"],
+        vec!["attach", "http://127.0.0.1:4096", "ses_01", "--new"],
+        vec!["config"],
+        vec!["policy", "inspect"],
     ] {
         let output = binary()
             .args(&args)
@@ -304,13 +312,13 @@ fn embedded_run_supports_arg_piped_stdin_dash_json_and_approval_policies() {
     assert!(!root.path().join("denied.txt").exists());
     assert!(String::from_utf8_lossy(&out4.stderr).contains("[write] failed"));
 
-    // 5. Explicit `--approval full-access`
+    // 5. Explicit `--mode full-access`
     let out5 = binary()
         .args([
             "run",
             "-C",
             root.path().to_str().unwrap(),
-            "--approval",
+            "--mode",
             "full-access",
             "write allowed.txt",
         ])
@@ -348,7 +356,7 @@ fn exercise_remote_server_and_session_commands(root: &Path, listen: &str) {
     let unauth = binary()
         .args([
             "run",
-            "--server",
+            "--attach",
             &endpoint,
             "-C",
             root.to_str().unwrap(),
@@ -358,11 +366,11 @@ fn exercise_remote_server_and_session_commands(root: &Path, listen: &str) {
         .unwrap();
     assert_eq!(unauth.status.code(), Some(1));
 
-    // 2. Authenticated `rpi run` creates a session
+    // 2. Authenticated `rpi run --attach` creates a session
     let first = binary()
         .args([
             "run",
-            "--server",
+            "--attach",
             &endpoint,
             "--token",
             token,
@@ -379,17 +387,34 @@ fn exercise_remote_server_and_session_commands(root: &Path, listen: &str) {
     );
     assert_eq!(String::from_utf8_lossy(&first.stdout).trim(), "FIRST_TURN");
 
-    // 3. `-c` continues the same session
+    // 3. `rpi session --attach ... ls --json` returns the created session ID
+    let ls = binary()
+        .args([
+            "session", "--attach", &endpoint, "--token", token, "ls", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ls.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ls.stderr)
+    );
+    let page: ListPage<Session> = serde_json::from_slice(&ls.stdout).unwrap();
+    assert_eq!(page.data.len(), 1);
+    let session_id = page.data[0].id.clone();
+
+    // 4. Explicit `--resume <SESSION_ID>` continues that exact session
     let second = binary()
         .args([
             "run",
-            "--server",
+            "--attach",
             &endpoint,
             "--token",
             token,
             "-C",
             root.to_str().unwrap(),
-            "-c",
+            "--resume",
+            session_id.as_str(),
             "follow up remote",
         ])
         .output()
@@ -404,27 +429,11 @@ fn exercise_remote_server_and_session_commands(root: &Path, listen: &str) {
         "CONTINUED_TURN"
     );
 
-    // 4. `rpi session ls --json`
-    let ls = binary()
-        .args([
-            "session", "--server", &endpoint, "--token", token, "ls", "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        ls.status.success(),
-        "{}",
-        String::from_utf8_lossy(&ls.stderr)
-    );
-    let page: ListPage<Session> = serde_json::from_slice(&ls.stdout).unwrap();
-    assert_eq!(page.data.len(), 1);
-    let session_id = page.data[0].id.clone();
-
     // 5. `rpi session show <id> --json`
     let show = binary()
         .args([
             "session",
-            "--server",
+            "--attach",
             &endpoint,
             "--token",
             token,
@@ -446,7 +455,7 @@ fn exercise_remote_server_and_session_commands(root: &Path, listen: &str) {
     let fork = binary()
         .args([
             "session",
-            "--server",
+            "--attach",
             &endpoint,
             "--token",
             token,
@@ -472,7 +481,7 @@ fn exercise_remote_server_and_session_commands(root: &Path, listen: &str) {
     let close = binary()
         .args([
             "session",
-            "--server",
+            "--attach",
             &endpoint,
             "--token",
             token,
@@ -603,7 +612,7 @@ finally:
 }
 
 #[test]
-fn policy_check_offline_diagnostics_json_and_human_output() {
+fn doctor_check_offline_diagnostics_json_and_human_output() {
     let root = tempfile::tempdir().unwrap();
     let rules_file = root.path().join("custom.toml");
     std::fs::create_dir_all(root.path().join(".rpi")).unwrap();
@@ -641,11 +650,11 @@ reason = "Secrets forbidden"
     // 1. Compound shell bypass with `--json`: `git status && rm -rf /` must NOT be allowed.
     let out_bypass = binary()
         .args([
-            "policy",
+            "doctor",
             "check",
             "-C",
             root.path().to_str().unwrap(),
-            "--config",
+            "-c",
             rules_file.to_str().unwrap(),
             "--mode",
             "auto",
@@ -677,11 +686,11 @@ reason = "Secrets forbidden"
     // 2. Explicit `--tool read --path .env` hits deny rule in human output.
     let out_deny = binary()
         .args([
-            "policy",
+            "doctor",
             "check",
             "-C",
             root.path().to_str().unwrap(),
-            "--config",
+            "-c",
             rules_file.to_str().unwrap(),
             "--tool",
             "read",
@@ -702,7 +711,7 @@ reason = "Secrets forbidden"
     // 3. `--trust` enables `.rpi/config.toml`.
     let out_trusted = binary()
         .args([
-            "policy",
+            "doctor",
             "check",
             "-C",
             root.path().to_str().unwrap(),
@@ -724,102 +733,14 @@ reason = "Secrets forbidden"
 
     // 4. Missing `--tool` and `--cmd` exits with code 2.
     let out_invalid = binary()
-        .args(["policy", "check", "-C", root.path().to_str().unwrap()])
+        .args(["doctor", "check", "-C", root.path().to_str().unwrap()])
         .output()
         .unwrap();
     assert_eq!(out_invalid.status.code(), Some(2));
 }
 
 #[test]
-fn policy_inspect_cli_detects_shadowed_rules_and_supports_json_output() {
-    let root = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(root.path().join(".rpi")).unwrap();
-
-    // Shared config defines an `allow` rule for `rm -f tmp.txt`.
-    std::fs::write(
-        root.path().join(".rpi/config.toml"),
-        r#"
-[[permissions.rules]]
-id = "shared-allow-rm-tmp"
-effect = "allow"
-priority = 10
-tool = "shell_exec"
-command_prefix = [["rm", "-f", "tmp.txt"]]
-"#,
-    )
-    .unwrap();
-
-    // Runtime CLI rules file defines a higher-precedence `deny` rule for all `rm`.
-    let rules_file = root.path().join("cli-deny.toml");
-    std::fs::write(
-        &rules_file,
-        r#"
-[[permissions.rules]]
-id = "cli-deny-rm"
-effect = "deny"
-priority = 100
-tool = "shell_exec"
-command_prefix = [["rm"]]
-"#,
-    )
-    .unwrap();
-
-    // 1. Trusted mode JSON output detects the shadowed allow rule cleanly.
-    let out_json = binary()
-        .args([
-            "policy",
-            "inspect",
-            "-C",
-            root.path().to_str().unwrap(),
-            "--trust",
-            "--config",
-            rules_file.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out_json.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out_json.stderr)
-    );
-    let view: Value = serde_json::from_slice(&out_json.stdout).unwrap();
-    assert_eq!(view["workspace_trust"], "trusted");
-    let warnings = view["shadowed_warnings"].as_array().unwrap();
-    assert!(
-        warnings.iter().any(|w| {
-            w["shadowed"]["rule_id"] == "shared-allow-rm-tmp"
-                && w["shadowed_by"]["rule_id"] == "cli-deny-rm"
-        }),
-        "expected shadowed warning in JSON: {view}"
-    );
-
-    // 2. Human-readable output prints conflict warning clearly.
-    let out_human = binary()
-        .args([
-            "policy",
-            "inspect",
-            "-C",
-            root.path().to_str().unwrap(),
-            "--trust",
-            "--config",
-            rules_file.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out_human.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out_human.stderr)
-    );
-    let human = String::from_utf8_lossy(&out_human.stdout);
-    assert!(human.contains("Shadowed Rule Warnings"), "{human}");
-    assert!(human.contains("shared-allow-rm-tmp"), "{human}");
-    assert!(human.contains("cli-deny-rm"), "{human}");
-}
-
-#[test]
-fn config_cli_shows_loaded_layers_redacts_secrets_and_respects_trust() {
+fn doctor_cli_combines_redacted_config_trust_and_shadowed_policy_diagnostics() {
     let root = tempfile::tempdir().unwrap();
     let rpi_home = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -838,14 +759,38 @@ models = ["claude-sonnet-4-5", "claude-opus-4-1"]
     std::fs::create_dir_all(root.path().join(".rpi")).unwrap();
     std::fs::write(
         root.path().join(".rpi/config.toml"),
-        "model = \"anthropic/claude-opus-4-1\"\n",
+        r#"
+model = "anthropic/claude-opus-4-1"
+
+[[permissions.rules]]
+id = "shared-allow-rm-tmp"
+effect = "allow"
+priority = 10
+tool = "shell_exec"
+command_prefix = [["rm", "-f", "tmp.txt"]]
+"#,
     )
     .unwrap();
 
-    // Untrusted: skips `.rpi/config.toml`, keeps global default model, redacts api_key.
+    // Explicit `-c` config override adds a higher-precedence `deny` rule for all `rm`.
+    let rules_file = root.path().join("cli-deny.toml");
+    std::fs::write(
+        &rules_file,
+        r#"
+[[permissions.rules]]
+id = "cli-deny-rm"
+effect = "deny"
+priority = 100
+tool = "shell_exec"
+command_prefix = [["rm"]]
+"#,
+    )
+    .unwrap();
+
+    // 1. Untrusted: skips `.rpi/config.toml`, keeps global default model, redacts api_key.
     let out_untrusted = binary()
         .env("RPI_HOME", rpi_home.path())
-        .args(["config", "-C", root.path().to_str().unwrap(), "--json"])
+        .args(["doctor", "-C", root.path().to_str().unwrap(), "--json"])
         .output()
         .unwrap();
     assert!(
@@ -855,19 +800,31 @@ models = ["claude-sonnet-4-5", "claude-opus-4-1"]
     );
     let raw = String::from_utf8_lossy(&out_untrusted.stdout);
     assert!(!raw.contains("sk-literal-must-never-leak"));
-    let view: Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(view["defaultModel"], "anthropic/claude-sonnet-4-5");
-    assert_eq!(view["loadedFiles"].as_array().unwrap().len(), 1);
-    assert_eq!(view["skippedUntrusted"].as_array().unwrap().len(), 1);
+    let report: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        report["config"]["defaultModel"],
+        "anthropic/claude-sonnet-4-5"
+    );
+    assert_eq!(report["config"]["loadedFiles"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        report["config"]["skippedUntrusted"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(report["policy"]["workspace_trust"], "untrusted");
 
-    // Trusted: merges `.rpi/config.toml` and overrides default model.
+    // 2. Trusted + `-c`: merges `.rpi/config.toml`, overrides model, and detects shadowed rule.
     let out_trusted = binary()
         .env("RPI_HOME", rpi_home.path())
         .args([
-            "config",
+            "doctor",
             "-C",
             root.path().to_str().unwrap(),
             "--trust",
+            "-c",
+            rules_file.to_str().unwrap(),
             "--json",
         ])
         .output()
@@ -877,13 +834,61 @@ models = ["claude-sonnet-4-5", "claude-opus-4-1"]
         "{}",
         String::from_utf8_lossy(&out_trusted.stderr)
     );
-    let trusted_view: Value = serde_json::from_slice(&out_trusted.stdout).unwrap();
-    assert_eq!(trusted_view["defaultModel"], "anthropic/claude-opus-4-1");
-    assert_eq!(trusted_view["loadedFiles"].as_array().unwrap().len(), 2);
+    let trusted_report: Value = serde_json::from_slice(&out_trusted.stdout).unwrap();
+    assert_eq!(
+        trusted_report["config"]["defaultModel"],
+        "anthropic/claude-opus-4-1"
+    );
+    assert_eq!(
+        trusted_report["config"]["loadedFiles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
     assert!(
-        trusted_view["skippedUntrusted"]
+        trusted_report["config"]["skippedUntrusted"]
             .as_array()
             .unwrap()
             .is_empty()
     );
+    assert_eq!(trusted_report["policy"]["workspace_trust"], "trusted");
+    let warnings = trusted_report["policy"]["shadowed_warnings"]
+        .as_array()
+        .unwrap();
+    assert!(
+        warnings.iter().any(|w| {
+            w["shadowed"]["rule_id"] == "shared-allow-rm-tmp"
+                && w["shadowed_by"]["rule_id"] == "cli-deny-rm"
+        }),
+        "expected shadowed warning in JSON: {trusted_report}"
+    );
+
+    // 3. Human-readable output prints both config summary and conflict warnings clearly.
+    let out_human = binary()
+        .env("RPI_HOME", rpi_home.path())
+        .args([
+            "doctor",
+            "-C",
+            root.path().to_str().unwrap(),
+            "--trust",
+            "-c",
+            rules_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_human.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_human.stderr)
+    );
+    let human = String::from_utf8_lossy(&out_human.stdout);
+    assert!(!human.contains("sk-literal-must-never-leak"));
+    assert!(
+        human.contains("Default Model:    anthropic/claude-opus-4-1"),
+        "{human}"
+    );
+    assert!(human.contains("Shadowed Rule Warnings"), "{human}");
+    assert!(human.contains("shared-allow-rm-tmp"), "{human}");
+    assert!(human.contains("cli-deny-rm"), "{human}");
 }

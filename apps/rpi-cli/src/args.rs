@@ -8,124 +8,139 @@ use std::path::PathBuf;
 #[command(
     name = "rpi",
     version,
-    after_help = "Exit status: 0 completed, 1 failed, 2 invalid arguments, 130 cancelled.\nLocal tools run with your user permissions; cwd is not a sandbox."
+    after_help = "Exit status: 0 completed, 1 failed, 2 invalid arguments, 130 cancelled.\nLocal tools run with your user permissions unless an OS sandbox is active."
 )]
 pub(crate) struct Args {
-    /// Optional subcommand (`run`, `attach`, `serve`, `session`, `config`, `policy`)
+    /// Subcommand (`resume`, `attach`, `run`, `serve`, `session`, `doctor`)
     #[command(subcommand)]
     pub command: Option<SubCommand>,
-    /// Connection and local host options (used by default TUI mode)
+    /// Local host options (used when starting a fresh local TUI session)
     #[command(flatten)]
-    pub connect: ConnectArgs,
-    /// Session creation and selection options (used by default TUI mode)
+    pub local: LocalHostArgs,
+    /// Model, permission mode, and step limit overrides for the initial session
     #[command(flatten)]
-    pub session: SessionArgs,
+    pub options: RunOptionsArgs,
 }
 
 /// Orthogonal top-level subcommands.
 #[derive(Debug, Subcommand)]
 pub(crate) enum SubCommand {
+    /// Resume the latest local session in cwd or open a specific session ID in the TUI
+    Resume(ResumeArgs),
+    /// Attach the full-screen TUI to a running `rpi-server` (`http://`, `https://`, or `unix://`)
+    Attach(AttachArgs),
     /// Run a single prompt headlessly (suitable for scripts, pipes, and CI)
     Run(RunSubcommand),
-    /// Attach the full-screen TUI to an existing `rpi-server` (`http://`, `https://`, or `unix://`)
-    Attach(AttachArgs),
     /// Start the unified HTTP REST + SSE control-plane server or export its OpenAPI 3.1 contract
     Serve(ServeArgs),
-    /// Manage persisted and loaded sessions via the control plane
+    /// Manage persisted and loaded sessions
     Session(SessionSubcommand),
-    /// Inspect loaded `config.toml` files and effective (redacted) configuration
-    Config(ConfigArgs),
-    /// Inspect and dry-run permission policies offline
-    Policy(PolicySubcommand),
+    /// Inspect effective configuration, sandbox status, and policy rules (`doctor check` dry-runs policies)
+    Doctor(DoctorArgs),
 }
 
-/// Connection and local embedded-host options shared by `rpi`, `rpi run`, and `rpi session`.
+/// Local embedded-host options (never mixed with remote connection flags on TUI entrypoints).
 #[derive(Debug, Clone, Default, clap::Args)]
-pub(crate) struct ConnectArgs {
-    /// Remote `rpi-server` endpoint (`http://`, `https://`, or `unix://`); local embedded when omitted
-    #[arg(long, env = "RPI_SERVER", value_parser = nonblank)]
-    pub server: Option<String>,
-    /// Bearer token for authenticating with `--server`
-    #[arg(long, env = "RPI_SERVER_TOKEN", value_parser = nonblank)]
-    pub token: Option<String>,
+pub(crate) struct LocalHostArgs {
+    /// Path to `config.toml` configuration override (local embedded mode only)
+    #[arg(short = 'c', long, env = "RPI_CONFIG")]
+    pub config: Option<PathBuf>,
     /// Working directory for sessions (default: current directory)
     #[arg(short = 'C', long)]
     pub cwd: Option<PathBuf>,
-    /// Path to `config.toml` configuration override (local embedded mode only)
-    #[arg(long, env = "RPI_CONFIG")]
-    pub config: Option<PathBuf>,
     /// Persisted session log directory (local embedded mode only; default: `<cwd>/.rpi/sessions`)
     #[arg(long)]
     pub session_dir: Option<PathBuf>,
 }
 
-/// Session selection and initial option overrides shared by `rpi`, `rpi run`, and `rpi attach`.
+/// Target selection for non-TUI commands (`rpi run` and `rpi session`): local embedded by default,
+/// or remote when `--attach <URL>` / `RPI_SERVER` is provided.
 #[derive(Debug, Clone, Default, clap::Args)]
-pub(crate) struct SessionArgs {
-    /// Resume an existing session by ID (`ses_*`)
-    #[arg(
-        short = 'r',
-        long,
-        value_name = "SESSION_ID",
-        value_parser = nonblank,
-        conflicts_with = "continue_session"
-    )]
-    pub resume: Option<String>,
-    /// Continue the most recently updated session in the current working directory
-    #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
-    pub continue_session: bool,
-    /// Model profile identifier (`<provider>/<model>`) configured on the server or in `config.toml`
+pub(crate) struct TargetArgs {
+    /// Remote `rpi-server` endpoint (`http://`, `https://`, or `unix://`); local embedded when omitted
+    #[arg(long, env = "RPI_SERVER", value_name = "URL", value_parser = nonblank)]
+    pub attach: Option<String>,
+    /// Bearer token for authenticating with `--attach`
+    #[arg(long, env = "RPI_SERVER_TOKEN", value_parser = nonblank)]
+    pub token: Option<String>,
+    /// Local host options (ignored for host bootstrap when `--attach` is set, except `-C/--cwd`)
+    #[command(flatten)]
+    pub local: LocalHostArgs,
+}
+
+/// Shared runtime overrides for model, permission mode, reasoning, and step budget.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub(crate) struct RunOptionsArgs {
+    /// Model profile identifier (`<provider>/<model>`) configured in `config.toml` or on the server
     #[arg(short = 'm', long, value_name = "MODEL_ID", value_parser = nonblank)]
     pub model: Option<String>,
+    /// Tool permission mode: read-only, auto, or full-access
+    #[arg(long, value_enum)]
+    pub mode: Option<PermissionModeArg>,
     /// Model reasoning effort: low, medium, or high
     #[arg(long, value_enum)]
     pub reasoning: Option<Reasoning>,
     /// Maximum model-inference + tool steps per run
     #[arg(long, value_parser = positive::<usize>)]
     pub max_steps: Option<usize>,
-    /// Tool permission mode: read-only, auto, or full-access
-    #[arg(long, value_enum)]
-    pub approval: Option<Approval>,
+}
+
+/// Arguments for `rpi resume [SESSION_ID]`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct ResumeArgs {
+    /// Specific session ID (`ses_*`) to open; resumes the latest session in cwd when omitted
+    #[arg(value_name = "SESSION_ID", value_parser = nonblank)]
+    pub session_id: Option<String>,
+    #[command(flatten)]
+    pub local: LocalHostArgs,
+    #[command(flatten)]
+    pub options: RunOptionsArgs,
+}
+
+/// Arguments for `rpi attach <URL> [SESSION_ID]`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct AttachArgs {
+    /// Remote `rpi-server` endpoint (`http://`, `https://`, or `unix://`)
+    #[arg(value_name = "URL", value_parser = nonblank)]
+    pub target: String,
+    /// Specific remote session ID (`ses_*`) to attach to; defaults to latest session in cwd (or creates one)
+    #[arg(
+        value_name = "SESSION_ID",
+        value_parser = nonblank,
+        conflicts_with = "new_session"
+    )]
+    pub session_id: Option<String>,
+    /// Always create a fresh session on the remote server instead of attaching to the latest one
+    #[arg(long = "new", conflicts_with = "session_id")]
+    pub new_session: bool,
+    /// Bearer token for authenticating with the server
+    #[arg(long, env = "RPI_SERVER_TOKEN", value_parser = nonblank)]
+    pub token: Option<String>,
+    /// Working directory for newly created or matched remote sessions
+    #[arg(short = 'C', long)]
+    pub cwd: Option<PathBuf>,
+    #[command(flatten)]
+    pub options: RunOptionsArgs,
 }
 
 /// Arguments for `rpi run`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct RunSubcommand {
     #[command(flatten)]
-    pub connect: ConnectArgs,
+    pub target: TargetArgs,
     #[command(flatten)]
-    pub session: SessionArgs,
-    #[command(flatten)]
-    pub run: RunArgs,
-}
-
-/// Execution and output options specific to `rpi run`.
-#[derive(Debug, clap::Args)]
-pub(crate) struct RunArgs {
-    /// Prompt text to execute (pass `-` or omit with piped stdin to read from stdin)
-    pub prompt: Option<String>,
+    pub options: RunOptionsArgs,
+    /// Resume a specific session ID (`ses_*`) for multi-step script workflows
+    #[arg(long, value_name = "SESSION_ID", value_parser = nonblank)]
+    pub resume: Option<String>,
     /// Emit newline-delimited raw `rpi_protocol::ServerEvent` JSON frames on stdout
     #[arg(long)]
     pub json: bool,
     /// Show reasoning, tool details, and per-step token usage on stderr
     #[arg(short, long)]
     pub verbose: bool,
-}
-
-/// Arguments for `rpi attach <TARGET>`.
-#[derive(Debug, clap::Args)]
-pub(crate) struct AttachArgs {
-    /// Remote `rpi-server` endpoint (`http://`, `https://`, or `unix://`)
-    #[arg(value_name = "TARGET", value_parser = nonblank)]
-    pub target: String,
-    /// Bearer token for authenticating with the server
-    #[arg(long, env = "RPI_SERVER_TOKEN", value_parser = nonblank)]
-    pub token: Option<String>,
-    /// Working directory for newly created or continued sessions
-    #[arg(short = 'C', long)]
-    pub cwd: Option<PathBuf>,
-    #[command(flatten)]
-    pub session: SessionArgs,
+    /// Prompt text to execute (pass `-` or omit with piped stdin to read from stdin)
+    pub prompt: Option<String>,
 }
 
 /// Arguments for `rpi serve`.
@@ -138,7 +153,7 @@ pub(crate) struct ServeArgs {
     #[arg(long)]
     pub listen: Option<ListenAddr>,
     /// Path to `config.toml` configuration override
-    #[arg(long, env = "RPI_CONFIG")]
+    #[arg(short = 'c', long, env = "RPI_CONFIG")]
     pub config: Option<PathBuf>,
     /// Default workspace directory (default: current directory)
     #[arg(short = 'C', long)]
@@ -178,7 +193,7 @@ pub(crate) enum ServeCommand {
 #[derive(Debug, clap::Args)]
 pub(crate) struct SessionSubcommand {
     #[command(flatten)]
-    pub connect: ConnectArgs,
+    pub target: TargetArgs,
     #[command(subcommand)]
     pub action: SessionAction,
 }
@@ -230,51 +245,21 @@ pub(crate) enum SessionAction {
     },
 }
 
-/// Arguments for `rpi config`.
+/// Arguments for `rpi doctor` (unified offline config, sandbox, and policy diagnostics).
 #[derive(Debug, clap::Args)]
-pub(crate) struct ConfigArgs {
-    /// Path to explicit `config.toml` override
-    #[arg(long, env = "RPI_CONFIG")]
+pub(crate) struct DoctorArgs {
+    /// Diagnostic utility subcommand (for example `rpi doctor check`)
+    #[command(subcommand)]
+    pub command: Option<DoctorCommand>,
+    /// Optional explicit `config.toml` override
+    #[arg(short = 'c', long, env = "RPI_CONFIG")]
     pub config: Option<PathBuf>,
     /// Workspace root and working directory (defaults to current directory)
     #[arg(short = 'C', long)]
     pub cwd: Option<PathBuf>,
-    /// Simulate workspace as trusted (enables `.rpi/config.toml`)
-    #[arg(long, conflicts_with = "untrusted")]
-    pub trust: bool,
-    /// Simulate workspace as untrusted (skips `.rpi/config.toml`)
-    #[arg(long, conflicts_with = "trust")]
-    pub untrusted: bool,
-    /// Emit redacted configuration JSON on stdout
-    #[arg(long)]
-    pub json: bool,
-}
-
-/// Arguments for `rpi policy`.
-#[derive(Debug, clap::Args)]
-pub(crate) struct PolicySubcommand {
-    #[command(subcommand)]
-    pub action: PolicyAction,
-}
-
-/// Offline policy diagnostic subcommands under `rpi policy`.
-#[derive(Debug, Subcommand)]
-pub(crate) enum PolicyAction {
-    /// Dry-run a tool call against the policy engine and print the decision trace
-    Check(PolicyCheckArgs),
-    /// Inspect merged 5-tier policy configuration, effective rules, and shadowed-rule conflicts
-    Inspect(PolicyInspectArgs),
-}
-
-/// Arguments for `rpi policy inspect`.
-#[derive(Debug, clap::Args)]
-pub(crate) struct PolicyInspectArgs {
-    /// Optional explicit `config.toml` override
-    #[arg(long, env = "RPI_CONFIG")]
-    pub config: Option<PathBuf>,
     /// Permission mode override (`read-only`, `auto`, `full-access`)
     #[arg(long, value_enum)]
-    pub mode: Option<PolicyModeArg>,
+    pub mode: Option<PermissionModeArg>,
     /// Sandbox mode override (`read-only`, `workspace-write`, `unrestricted`)
     #[arg(long, value_enum)]
     pub sandbox: Option<SandboxModeArg>,
@@ -284,23 +269,30 @@ pub(crate) struct PolicyInspectArgs {
     /// Treat workspace as untrusted (skips `.rpi/config.toml`)
     #[arg(long, conflicts_with = "trust")]
     pub untrusted: bool,
-    /// Workspace root and working directory (defaults to current directory)
-    #[arg(short = 'C', long)]
-    pub cwd: Option<PathBuf>,
-    /// Emit full structured `PermissionsDiagnosticView` JSON on stdout
+    /// Emit structured JSON report on stdout
     #[arg(long)]
     pub json: bool,
 }
 
-/// Arguments for `rpi policy check`.
+/// Utility subcommands under `rpi doctor`.
+#[derive(Debug, Subcommand)]
+pub(crate) enum DoctorCommand {
+    /// Dry-run a tool call against the policy engine and print the full decision trace
+    Check(DoctorCheckArgs),
+}
+
+/// Arguments for `rpi doctor check`.
 #[derive(Debug, clap::Args)]
-pub(crate) struct PolicyCheckArgs {
+pub(crate) struct DoctorCheckArgs {
     /// Optional explicit `config.toml` override
-    #[arg(long, env = "RPI_CONFIG")]
+    #[arg(short = 'c', long, env = "RPI_CONFIG")]
     pub config: Option<PathBuf>,
+    /// Workspace root and working directory (defaults to current directory)
+    #[arg(short = 'C', long)]
+    pub cwd: Option<PathBuf>,
     /// Permission mode override (`read-only`, `auto`, `full-access`)
     #[arg(long, value_enum)]
-    pub mode: Option<PolicyModeArg>,
+    pub mode: Option<PermissionModeArg>,
     /// Sandbox mode override (`read-only`, `workspace-write`, `unrestricted`)
     #[arg(long, value_enum)]
     pub sandbox: Option<SandboxModeArg>,
@@ -325,28 +317,35 @@ pub(crate) struct PolicyCheckArgs {
     /// Shorthand file path argument (paired with `--tool read` / `write` / `edit`)
     #[arg(long, value_name = "PATH")]
     pub path: Option<String>,
-    /// Workspace root and working directory (defaults to current directory)
-    #[arg(short = 'C', long)]
-    pub cwd: Option<PathBuf>,
     /// Emit full structured `EvaluationResult` JSON on stdout
     #[arg(long)]
     pub json: bool,
 }
 
-/// CLI selector for [`rpi_policy::PermissionMode`].
+/// Unified CLI selector for permission mode (`--mode`), shared across all subcommands and TUI `/permissions mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum PolicyModeArg {
+pub(crate) enum PermissionModeArg {
     ReadOnly,
     Auto,
     FullAccess,
 }
 
-impl From<PolicyModeArg> for rpi_policy::PermissionMode {
-    fn from(value: PolicyModeArg) -> Self {
+impl From<PermissionModeArg> for rpi_policy::PermissionMode {
+    fn from(value: PermissionModeArg) -> Self {
         match value {
-            PolicyModeArg::ReadOnly => Self::ReadOnly,
-            PolicyModeArg::Auto => Self::Auto,
-            PolicyModeArg::FullAccess => Self::FullAccess,
+            PermissionModeArg::ReadOnly => Self::ReadOnly,
+            PermissionModeArg::Auto => Self::Auto,
+            PermissionModeArg::FullAccess => Self::FullAccess,
+        }
+    }
+}
+
+impl From<PermissionModeArg> for PermissionModeDto {
+    fn from(value: PermissionModeArg) -> Self {
+        match value {
+            PermissionModeArg::ReadOnly => Self::ReadOnly,
+            PermissionModeArg::Auto => Self::Auto,
+            PermissionModeArg::FullAccess => Self::FullAccess,
         }
     }
 }
@@ -386,23 +385,6 @@ impl From<Reasoning> for ReasoningEffort {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum Approval {
-    ReadOnly,
-    Auto,
-    FullAccess,
-}
-
-impl From<Approval> for PermissionModeDto {
-    fn from(value: Approval) -> Self {
-        match value {
-            Approval::ReadOnly => Self::ReadOnly,
-            Approval::Auto => Self::Auto,
-            Approval::FullAccess => Self::FullAccess,
-        }
-    }
-}
-
 pub(crate) fn nonblank(text: &str) -> Result<String, String> {
     if text.trim().is_empty() {
         Err("requires nonblank text".into())
@@ -423,44 +405,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_five_orthogonal_entrypoints_cleanly() {
-        // 1. Default TUI
-        let tui = Args::try_parse_from(["rpi", "-c", "-m", "claude-sonnet"]).unwrap();
-        assert!(tui.command.is_none());
-        assert!(tui.session.continue_session);
-        assert_eq!(tui.session.model.as_deref(), Some("claude-sonnet"));
-
-        // 2. Headless run
-        let run = Args::try_parse_from([
+    fn parses_redesigned_orthogonal_entrypoints_cleanly() {
+        // 1. Default local TUI with `-c` for `--config`
+        let tui = Args::try_parse_from([
             "rpi",
-            "run",
-            "--server",
-            "http://127.0.0.1:4096",
-            "--token",
-            "tok",
-            "--json",
-            "-v",
-            "--approval",
-            "full-access",
-            "fix the bug",
+            "-c",
+            "dev.toml",
+            "-m",
+            "claude-sonnet",
+            "--mode",
+            "auto",
         ])
         .unwrap();
-        let Some(SubCommand::Run(run)) = run.command else {
-            panic!("expected run subcommand");
-        };
-        assert_eq!(run.connect.server.as_deref(), Some("http://127.0.0.1:4096"));
-        assert_eq!(run.connect.token.as_deref(), Some("tok"));
-        assert!(run.run.json);
-        assert!(run.run.verbose);
-        assert_eq!(run.session.approval, Some(Approval::FullAccess));
-        assert_eq!(run.run.prompt.as_deref(), Some("fix the bug"));
+        assert!(tui.command.is_none());
+        assert_eq!(tui.local.config, Some(PathBuf::from("dev.toml")));
+        assert_eq!(tui.options.model.as_deref(), Some("claude-sonnet"));
+        assert_eq!(tui.options.mode, Some(PermissionModeArg::Auto));
 
-        // 3. Attach
+        // 2. Local resume (latest and explicit ID)
+        let resume_latest = Args::try_parse_from(["rpi", "resume"]).unwrap();
+        let Some(SubCommand::Resume(resume_latest)) = resume_latest.command else {
+            panic!("expected resume subcommand");
+        };
+        assert!(resume_latest.session_id.is_none());
+
+        let resume_id = Args::try_parse_from([
+            "rpi",
+            "resume",
+            "ses_01",
+            "-c",
+            "dev.toml",
+            "-m",
+            "claude-opus",
+        ])
+        .unwrap();
+        let Some(SubCommand::Resume(resume_id)) = resume_id.command else {
+            panic!("expected resume subcommand");
+        };
+        assert_eq!(resume_id.session_id.as_deref(), Some("ses_01"));
+        assert_eq!(resume_id.local.config, Some(PathBuf::from("dev.toml")));
+        assert_eq!(resume_id.options.model.as_deref(), Some("claude-opus"));
+
+        // 3. Remote attach (latest, explicit ID, or `--new`)
         let attach = Args::try_parse_from([
             "rpi",
             "attach",
             "unix:///tmp/rpi.sock",
-            "-r",
             "ses_01",
             "--token",
             "tok",
@@ -470,13 +460,52 @@ mod tests {
             panic!("expected attach subcommand");
         };
         assert_eq!(attach.target, "unix:///tmp/rpi.sock");
-        assert_eq!(attach.session.resume.as_deref(), Some("ses_01"));
+        assert_eq!(attach.session_id.as_deref(), Some("ses_01"));
+        assert!(!attach.new_session);
         assert_eq!(attach.token.as_deref(), Some("tok"));
 
-        // 4. Serve + openapi
+        let attach_new =
+            Args::try_parse_from(["rpi", "attach", "http://127.0.0.1:4096", "--new"]).unwrap();
+        let Some(SubCommand::Attach(attach_new)) = attach_new.command else {
+            panic!("expected attach subcommand");
+        };
+        assert!(attach_new.new_session);
+        assert!(attach_new.session_id.is_none());
+
+        // 4. Headless run
+        let run = Args::try_parse_from([
+            "rpi",
+            "run",
+            "--attach",
+            "http://127.0.0.1:4096",
+            "--token",
+            "tok",
+            "--resume",
+            "ses_01",
+            "--json",
+            "-v",
+            "--mode",
+            "full-access",
+            "fix the bug",
+        ])
+        .unwrap();
+        let Some(SubCommand::Run(run)) = run.command else {
+            panic!("expected run subcommand");
+        };
+        assert_eq!(run.target.attach.as_deref(), Some("http://127.0.0.1:4096"));
+        assert_eq!(run.target.token.as_deref(), Some("tok"));
+        assert_eq!(run.resume.as_deref(), Some("ses_01"));
+        assert!(run.json);
+        assert!(run.verbose);
+        assert_eq!(run.options.mode, Some(PermissionModeArg::FullAccess));
+        assert_eq!(run.prompt.as_deref(), Some("fix the bug"));
+
+        // 5. Serve + openapi
         let serve = Args::try_parse_from([
             "rpi",
             "serve",
+            "-c",
+            "server.toml",
             "--listen",
             "unix:///tmp/rpi.sock",
             "--allow-full-access",
@@ -485,6 +514,7 @@ mod tests {
         let Some(SubCommand::Serve(serve)) = serve.command else {
             panic!("expected serve subcommand");
         };
+        assert_eq!(serve.config, Some(PathBuf::from("server.toml")));
         assert_eq!(
             serve.listen,
             Some(ListenAddr::Unix(PathBuf::from("/tmp/rpi.sock")))
@@ -502,11 +532,11 @@ mod tests {
         };
         assert_eq!(out, Some(PathBuf::from("openapi.json")));
 
-        // 5. Session management
+        // 6. Session management
         let session = Args::try_parse_from([
             "rpi",
             "session",
-            "--server",
+            "--attach",
             "http://127.0.0.1:4096",
             "fork",
             "ses_01",
@@ -521,7 +551,7 @@ mod tests {
             panic!("expected session subcommand");
         };
         assert_eq!(
-            session.connect.server.as_deref(),
+            session.target.attach.as_deref(),
             Some("http://127.0.0.1:4096")
         );
         match session.action {
@@ -538,14 +568,55 @@ mod tests {
             }
             other => panic!("unexpected session action: {other:?}"),
         }
+
+        // 7. Doctor + doctor check
+        let doctor =
+            Args::try_parse_from(["rpi", "doctor", "-c", "dev.toml", "--trust", "--json"]).unwrap();
+        let Some(SubCommand::Doctor(doctor)) = doctor.command else {
+            panic!("expected doctor subcommand");
+        };
+        assert!(doctor.command.is_none());
+        assert_eq!(doctor.config, Some(PathBuf::from("dev.toml")));
+        assert!(doctor.trust);
+        assert!(doctor.json);
+
+        let check = Args::try_parse_from([
+            "rpi",
+            "doctor",
+            "check",
+            "-c",
+            "dev.toml",
+            "--cmd",
+            "git status && rm -rf /",
+            "--trust",
+        ])
+        .unwrap();
+        let Some(SubCommand::Doctor(DoctorArgs {
+            command: Some(DoctorCommand::Check(check)),
+            ..
+        })) = check.command
+        else {
+            panic!("expected doctor check");
+        };
+        assert_eq!(check.config, Some(PathBuf::from("dev.toml")));
+        assert_eq!(check.cmd.as_deref(), Some("git status && rm -rf /"));
+        assert!(check.trust);
     }
 
     #[test]
-    fn resume_and_continue_conflict_and_legacy_flags_are_rejected_with_exit_code_2() {
+    fn rejects_removed_legacy_flags_and_conflicting_arguments_with_exit_code_2() {
         for flags in [
-            vec!["-r", "ses_01", "-c"],
-            vec!["run", "-r", "ses_01", "--continue", "hi"],
-            vec!["attach", "http://127.0.0.1:4096", "-r", "ses_01", "-c"],
+            vec!["--continue"],
+            vec!["-r", "ses_01"],
+            vec!["--server", "http://127.0.0.1:4096"],
+            vec!["--approval", "auto"],
+            vec!["run", "--continue", "hi"],
+            vec!["run", "--server", "http://127.0.0.1:4096", "hi"],
+            vec!["run", "--approval", "full-access", "hi"],
+            vec!["attach", "http://127.0.0.1:4096", "ses_01", "--new"],
+            vec!["attach", "http://127.0.0.1:4096", "-c", "dev.toml"],
+            vec!["config"],
+            vec!["policy", "inspect"],
             vec!["--tui"],
             vec!["-p", "hello"],
             vec!["--print", "hello"],
@@ -556,7 +627,7 @@ mod tests {
             vec!["--bash-timeout", "30"],
             vec!["--tools", "read"],
             vec!["--max-steps=0"],
-            vec!["--resume=   "],
+            vec!["run", "--resume=   ", "hi"],
         ] {
             let error = Args::try_parse_from(std::iter::once("rpi").chain(flags.iter().copied()))
                 .unwrap_err();
@@ -573,14 +644,14 @@ mod tests {
             OsString::from("rpi"),
             "--cwd".into(),
             path.clone(),
-            "--config".into(),
+            "-c".into(),
             path.clone(),
             "--session-dir".into(),
             path.clone(),
         ])
         .unwrap();
-        assert_eq!(args.connect.cwd, Some(PathBuf::from(&path)));
-        assert_eq!(args.connect.config, Some(PathBuf::from(&path)));
-        assert_eq!(args.connect.session_dir, Some(PathBuf::from(path)));
+        assert_eq!(args.local.cwd, Some(PathBuf::from(&path)));
+        assert_eq!(args.local.config, Some(PathBuf::from(&path)));
+        assert_eq!(args.local.session_dir, Some(PathBuf::from(path)));
     }
 }

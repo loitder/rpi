@@ -2,8 +2,8 @@
 
 use crate::{
     args::{ServeArgs, ServeCommand},
-    config_cmd,
     connect::resolve_cwd,
+    doctor_cmd,
 };
 use anyhow::Context;
 use rpi_server::{AuthToken, BootstrapOverrides, HttpServer, ServerHost, openapi_doc};
@@ -31,7 +31,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<ExitCode> {
         trust_store_path: None,
     };
 
-    let loaded = config_cmd::load_host_config(args.config.as_deref(), &cwd)
+    let loaded = doctor_cmd::load_host_config(args.config.as_deref(), &cwd)
         .with_context(|| format!("loading server configuration in {}", cwd.display()))?;
     let host = ServerHost::from_loaded(loaded, overrides)
         .await

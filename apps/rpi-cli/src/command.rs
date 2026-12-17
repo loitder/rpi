@@ -1,7 +1,7 @@
 //! TUI slash command parsing and pure [`rpi_client::Client`] execution.
 
 use crate::{
-    args::{Approval, nonblank},
+    args::{PermissionModeArg, nonblank},
     error::CliError,
 };
 use clap::{CommandFactory, Parser, Subcommand};
@@ -82,7 +82,7 @@ enum PermissionsSubcommand {
     /// Hot-switch the live session permission mode
     Mode {
         #[arg(value_enum)]
-        mode: Approval,
+        mode: PermissionModeArg,
     },
     /// Revoke one live session grant by ID
     Revoke {

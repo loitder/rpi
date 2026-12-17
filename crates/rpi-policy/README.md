@@ -18,14 +18,11 @@
 ## 离线诊断 CLI
 
 ```sh
-# 查看已加载的 config.toml 层级与脱敏生效配置
-cargo run -p rpi-cli -- config --trust
+# 统一查看已加载的 config.toml 层级、脱敏生效配置、沙箱可用性与被遮蔽规则冲突
+cargo run -p rpi-cli -- doctor --trust
 
 # 模拟单次工具/Shell 调用并查看完整 DecisionTrace
-cargo run -p rpi-cli -- policy check --cmd "git status && rm -rf /" --trust
-
-# 检查合并策略与被高优先级遮蔽的冲突告警
-cargo run -p rpi-cli -- policy inspect --trust
+cargo run -p rpi-cli -- doctor check --cmd "git status && rm -rf /" --trust
 ```
 
 ## 安全不变量

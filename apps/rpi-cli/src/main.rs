@@ -3,11 +3,10 @@
 mod app;
 mod args;
 mod command;
-mod config_cmd;
 mod connect;
+mod doctor_cmd;
 mod error;
 mod output;
-mod policy_cmd;
 mod run;
 mod serve;
 mod session_cmd;

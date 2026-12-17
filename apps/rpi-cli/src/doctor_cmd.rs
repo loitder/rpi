@@ -1,24 +1,95 @@
-//! Offline policy diagnostics (`rpi policy check` and `rpi policy inspect`).
+//! Unified offline diagnostics (`rpi doctor` and `rpi doctor check`).
 
 use crate::{
-    args::{PolicyAction, PolicyCheckArgs, PolicyInspectArgs, PolicySubcommand},
-    config_cmd,
+    args::{DoctorArgs, DoctorCheckArgs, DoctorCommand},
     error::CliError,
 };
-use rpi_config::LoadedConfig;
+use rpi_config::{LoadedConfig, RedactedConfigView, WorkspaceTrustStore};
 use rpi_policy::{
     ActionNormalizer, CliPolicyArgs, DefaultActionNormalizer, DefaultPolicyEngine,
     EvaluationResult, NormalizeContext, PermissionMode, PermissionsDiagnosticView, PolicyEngine,
-    PolicyEvalInput, SandboxMode, ToolAction, inspect_policy_snapshot,
+    PolicyEvalInput, SandboxMode, ToolAction, WorkspaceTrust, inspect_policy_snapshot,
 };
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::{env, io::Write, process::ExitCode};
 
-pub(crate) fn run(subcommand: PolicySubcommand) -> anyhow::Result<ExitCode> {
-    match subcommand.action {
-        PolicyAction::Check(args) => run_check(args),
-        PolicyAction::Inspect(args) => run_inspect(args),
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DoctorReport {
+    config: RedactedConfigView,
+    policy: PermissionsDiagnosticView,
+}
+
+pub(crate) fn run(args: DoctorArgs) -> anyhow::Result<ExitCode> {
+    if let Some(DoctorCommand::Check(check_args)) = args.command {
+        return run_check(check_args);
     }
+
+    let cwd = match args.cwd {
+        Some(dir) => dir,
+        None => env::current_dir()?,
+    };
+    let trust = resolve_trust(&cwd, args.trust, args.untrusted);
+    let cli_overrides = CliPolicyArgs {
+        permission_mode: args.mode.map(Into::into),
+        sandbox_mode: args.sandbox.map(Into::into),
+        inline_rules: Vec::new(),
+    };
+    let loaded =
+        LoadedConfig::discover_and_load(args.config.as_deref(), &cwd, trust, &cli_overrides)?;
+    let config_view = loaded.redacted_view();
+
+    let snapshot = &loaded.policy_snapshot;
+    let effective_mode = args.mode.map(Into::into).unwrap_or(snapshot.default_mode);
+    let effective_sandbox = effective_sandbox(
+        effective_mode,
+        args.sandbox.map(Into::into),
+        &snapshot.default_sandbox,
+    );
+    let policy_view = inspect_policy_snapshot(snapshot, effective_mode, effective_sandbox, &[]);
+
+    let mut stdout = std::io::stdout().lock();
+    if args.json {
+        let report = DoctorReport {
+            config: config_view,
+            policy: policy_view,
+        };
+        serde_json::to_writer_pretty(&mut stdout, &report)?;
+        writeln!(stdout)?;
+    } else {
+        write_doctor_report(&mut stdout, &config_view, &policy_view)?;
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn load_host_config(
+    explicit: Option<&std::path::Path>,
+    cwd: &std::path::Path,
+) -> anyhow::Result<LoadedConfig> {
+    let trust = resolve_trust(cwd, false, false);
+    let loaded = LoadedConfig::discover_and_load(explicit, cwd, trust, &CliPolicyArgs::default())?;
+    if loaded.loaded_files.is_empty() {
+        anyhow::bail!(
+            "no `config.toml` found (checked ~/.rpi/config.toml, -c/--config or RPI_CONFIG, {}/.rpi/config.toml, and {}/.rpi/config.local.toml)",
+            cwd.display(),
+            cwd.display()
+        );
+    }
+    Ok(loaded)
+}
+
+pub(crate) fn resolve_trust(cwd: &std::path::Path, trust: bool, untrusted: bool) -> WorkspaceTrust {
+    if trust {
+        return WorkspaceTrust::Trusted;
+    }
+    if untrusted {
+        return WorkspaceTrust::Untrusted;
+    }
+    WorkspaceTrustStore::new()
+        .ok()
+        .map_or(WorkspaceTrust::Untrusted, |store| store.trust_for(cwd))
 }
 
 fn effective_sandbox(
@@ -36,62 +107,95 @@ fn effective_sandbox(
     }
 }
 
-fn run_inspect(args: PolicyInspectArgs) -> anyhow::Result<ExitCode> {
-    let cwd = match args.cwd {
-        Some(dir) => dir,
-        None => env::current_dir()?,
-    };
-    let trust_state = config_cmd::resolve_trust(&cwd, args.trust, args.untrusted);
-
-    let cli_overrides = CliPolicyArgs {
-        permission_mode: args.mode.map(Into::into),
-        sandbox_mode: args.sandbox.map(Into::into),
-        inline_rules: Vec::new(),
-    };
-
-    let loaded =
-        LoadedConfig::discover_and_load(args.config.as_deref(), &cwd, trust_state, &cli_overrides)?;
-    let snapshot = loaded.policy_snapshot;
-
-    let effective_mode = args.mode.map(Into::into).unwrap_or(snapshot.default_mode);
-    let effective_sandbox = effective_sandbox(
-        effective_mode,
-        args.sandbox.map(Into::into),
-        &snapshot.default_sandbox,
-    );
-
-    let view = inspect_policy_snapshot(&snapshot, effective_mode, effective_sandbox, &[]);
-
-    let mut stdout = std::io::stdout().lock();
-    if args.json {
-        serde_json::to_writer_pretty(&mut stdout, &view)?;
-        writeln!(stdout)?;
+fn write_doctor_report(
+    out: &mut impl Write,
+    config: &RedactedConfigView,
+    policy: &PermissionsDiagnosticView,
+) -> std::io::Result<()> {
+    writeln!(out, "Workspace Trust:  {}", config.workspace_trust)?;
+    if config.loaded_files.is_empty() {
+        writeln!(out, "Loaded Files:     <none>")?;
     } else {
-        write_inspect_report(&mut stdout, &view)?;
+        writeln!(out, "Loaded Files:")?;
+        for path in &config.loaded_files {
+            writeln!(out, "  - {path}")?;
+        }
+    }
+    if !config.skipped_untrusted.is_empty() {
+        writeln!(out, "Skipped Untrusted:")?;
+        for path in &config.skipped_untrusted {
+            writeln!(out, "  ! {path}")?;
+        }
     }
 
-    Ok(ExitCode::SUCCESS)
-}
+    writeln!(out)?;
+    writeln!(
+        out,
+        "Default Model:    {}",
+        config.default_model.as_deref().unwrap_or("<auto>")
+    )?;
+    if let Some(reasoning) = config.reasoning {
+        writeln!(out, "Reasoning:        {reasoning:?}")?;
+    }
+    writeln!(out, "Permission Mode:  {}", policy.permission_mode)?;
+    writeln!(out, "Sandbox Mode:     {}", policy.sandbox_mode)?;
+    writeln!(out, "Sandbox Host:     {:?}", policy.sandbox_availability)?;
 
-fn write_inspect_report(
-    out: &mut impl Write,
-    view: &PermissionsDiagnosticView,
-) -> std::io::Result<()> {
-    writeln!(out, "Permission Mode:  {}", view.permission_mode)?;
-    writeln!(out, "Sandbox Mode:     {}", view.sandbox_mode)?;
-    writeln!(out, "Sandbox Host:     {:?}", view.sandbox_availability)?;
-    writeln!(out, "Workspace Trust:  {:?}", view.workspace_trust)?;
+    if !config.providers.is_empty() {
+        writeln!(out)?;
+        writeln!(out, "Providers ({}):", config.providers.len())?;
+        for (name, p) in &config.providers {
+            let api = p
+                .api
+                .map(|a| format!("{a:?}"))
+                .unwrap_or_else(|| "<unset>".into());
+            let base_url = p.base_url.as_deref().unwrap_or("<unset>");
+            let auth = if p.has_api_key { "key" } else { "none" };
+            writeln!(
+                out,
+                "  - {name} ({api}, {base_url}, auth={auth}): [{}]",
+                p.models.join(", ")
+            )?;
+        }
+    }
+
+    if !config.mcp_servers.is_empty() {
+        writeln!(out)?;
+        writeln!(out, "MCP Servers ({}):", config.mcp_servers.len())?;
+        for (name, m) in &config.mcp_servers {
+            let status = if m.enabled { "enabled" } else { "disabled" };
+            let cmd = m.command.as_deref().unwrap_or("<unset>");
+            writeln!(
+                out,
+                "  - {name} [{status}, trust={:?}]: {cmd} ({} args)",
+                m.trust, m.args_count
+            )?;
+        }
+    }
 
     writeln!(out)?;
-    if view.effective_rules.is_empty() {
+    writeln!(out, "Server Listen:    {}", config.server_listen)?;
+    writeln!(
+        out,
+        "Server Token:     {}",
+        if config.server_token_configured {
+            "[configured]"
+        } else {
+            "<none>"
+        }
+    )?;
+    writeln!(out, "Allow FullAccess: {}", config.allow_full_access)?;
+
+    writeln!(out)?;
+    if policy.effective_rules.is_empty() {
         writeln!(out, "Effective Rules:  <none>")?;
     } else {
         writeln!(
             out,
             "Effective Rules ({}, ordered by precedence):",
-            view.effective_rules.len()
+            policy.effective_rules.len()
         )?;
-        for (idx, rule) in view.effective_rules.iter().enumerate() {
+        for (idx, rule) in policy.effective_rules.iter().enumerate() {
             let shadow_tag = match &rule.shadowed_by {
                 Some(by) => format!(" [SHADOWED BY {}:{}]", by.tier, by.rule_id),
                 None => String::new(),
@@ -109,26 +213,26 @@ fn write_inspect_report(
         }
     }
 
-    if !view.shadowed_warnings.is_empty() {
+    if !policy.shadowed_warnings.is_empty() {
         writeln!(out)?;
         writeln!(
             out,
             "Shadowed Rule Warnings ({}):",
-            view.shadowed_warnings.len()
+            policy.shadowed_warnings.len()
         )?;
-        for warn in &view.shadowed_warnings {
+        for warn in &policy.shadowed_warnings {
             writeln!(out, "  ! {}", warn.reason)?;
         }
     }
 
-    if !view.ignored_untrusted.is_empty() {
+    if !policy.ignored_untrusted.is_empty() {
         writeln!(out)?;
         writeln!(
             out,
             "Ignored Untrusted/Governance Entries ({}):",
-            view.ignored_untrusted.len()
+            policy.ignored_untrusted.len()
         )?;
-        for ignored in &view.ignored_untrusted {
+        for ignored in &policy.ignored_untrusted {
             writeln!(
                 out,
                 "  - ({}, {}): {}",
@@ -140,13 +244,13 @@ fn write_inspect_report(
     Ok(())
 }
 
-fn run_check(args: PolicyCheckArgs) -> anyhow::Result<ExitCode> {
+fn run_check(args: DoctorCheckArgs) -> anyhow::Result<ExitCode> {
     let (tool_name, raw_args) = resolve_tool_and_args(&args)?;
     let cwd = match args.cwd {
         Some(dir) => dir,
         None => env::current_dir()?,
     };
-    let trust_state = config_cmd::resolve_trust(&cwd, args.trust, args.untrusted);
+    let trust_state = resolve_trust(&cwd, args.trust, args.untrusted);
 
     let cli_overrides = CliPolicyArgs {
         permission_mode: args.mode.map(Into::into),
@@ -188,7 +292,7 @@ fn run_check(args: PolicyCheckArgs) -> anyhow::Result<ExitCode> {
         serde_json::to_writer_pretty(&mut stdout, &result)?;
         writeln!(stdout)?;
     } else {
-        write_human_report(
+        write_check_report(
             &mut stdout,
             &tool_name,
             &action,
@@ -200,7 +304,7 @@ fn run_check(args: PolicyCheckArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn resolve_tool_and_args(args: &PolicyCheckArgs) -> anyhow::Result<(String, Value)> {
+fn resolve_tool_and_args(args: &DoctorCheckArgs) -> anyhow::Result<(String, Value)> {
     let mut parsed_args: Value = match &args.args {
         Some(raw) => serde_json::from_str(raw)
             .map_err(|err| CliError::invalid_arg(format!("invalid JSON for `--args`: {err}")))?,
@@ -241,7 +345,7 @@ fn resolve_tool_and_args(args: &PolicyCheckArgs) -> anyhow::Result<(String, Valu
     Ok((tool, parsed_args))
 }
 
-fn write_human_report(
+fn write_check_report(
     out: &mut impl Write,
     tool_name: &str,
     action: &ToolAction,

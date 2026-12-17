@@ -1,42 +1,43 @@
 # rpi CLI
 
-`rpi` 是基于统一控制面（`rpi-client` + `rpi-protocol`）的极简命令行前端与服务入口，支持 **本地 Embedded（零端口单进程）**、**常驻控制面（`rpi serve`）** 与 **瘦客户端挂载（`rpi attach` / `--server`）** 三种正交部署形态。
+`rpi` 是基于统一控制面（`rpi-client` + `rpi-protocol`）的极简命令行前端与服务入口，支持 **本地 Embedded（零端口单进程）**、**常驻控制面（`rpi serve`）** 与 **远程瘦客户端挂载（`rpi attach`）** 三种正交部署形态。
 
-## 六大正交命令入口
+## 正交命令入口
 
 ```sh
-# 1. 默认全屏交互 TUI（未指定 --server 时自动启动本地嵌入式 ServerHost）
-rpi                                                              # 新建会话并进入 TUI
-rpi -c                                                           # 续接当前目录最近会话
-rpi -r ses_... -m anthropic/claude-sonnet-4-5 --reasoning medium # 恢复指定会话并覆盖模型/思考等级
-rpi --server http://127.0.0.1:4096                               # 以远程客户端模式进入 TUI
+# 1. 本地交互全屏 TUI（单进程零端口嵌入式）
+rpi                                                               # 新建会话进入 TUI
+rpi -c ./dev.toml -m anthropic/claude-sonnet-4-5                  # 指定配置与模型启动
+rpi resume                                                        # 续接当前目录最近会话
+rpi resume ses_... -m anthropic/claude-sonnet-4-5 --reasoning medium
 
-# 2. 无头单次执行（CI / 脚本 / 管道；默认 permissions.mode = "read_only"，fail-closed）
+# 2. 挂载远程常驻服务进入全屏 TUI（支持 http:// / https:// / unix://）
+rpi attach http://127.0.0.1:4096                                  # 默认续接最近会话（无则新建）
+rpi attach unix:///tmp/rpi.sock ses_...                           # 直接挂载远程指定会话
+rpi attach http://127.0.0.1:4096 --new                            # 在远端强制新建会话
+
+# 3. 无头单次执行（CI / 脚本 / 管道；默认 --mode read-only，fail-closed）
 rpi run '总结当前仓库结构'
-git diff | rpi run '审查这次变更'                                 # 从 stdin 读取上下文或传 `-`
-rpi run --json '运行测试并汇报'                                   # 每行输出原生 rpi_protocol::ServerEvent
-rpi run --approval full-access -v '检查并修复单测'                # -v 在 stderr 输出思考、工具与步用量
-
-# 3. 快捷以 TUI 挂载到已有 rpi-server（支持 http:// / https:// / unix://）
-rpi attach http://127.0.0.1:4096
-rpi attach unix:///tmp/rpi.sock -r ses_...
+git diff | rpi run '审查这次变更'                                  # 从 stdin 读取上下文或传 `-`
+rpi run --json '运行测试并汇报'                                    # 每行输出原生 rpi_protocol::ServerEvent
+rpi run --mode full-access -v '检查并修复单测'                      # -v 在 stderr 输出思考、工具与步用量
+rpi run --attach http://127.0.0.1:4096 --resume ses_... '继续排查'
 
 # 4. 启动统一控制面服务（HTTP REST + SSE + OpenAPI 3.1）与离线导出规范
-rpi serve                                                        # 默认 127.0.0.1:4096
-rpi serve --listen unix:///tmp/rpi.sock                          # 本机 Unix Socket（自动 0600 权限）
+rpi serve                                                         # 默认 127.0.0.1:4096
+rpi serve --listen unix:///tmp/rpi.sock                           # 本机 Unix Socket（自动 0600 权限）
 rpi serve --listen 0.0.0.0:4096 --token "$RPI_SERVER_TOKEN" --allowed-roots "$(pwd)"
-rpi serve openapi --out openapi.json                             # 离线导出 OpenAPI 3.1 JSON
+rpi serve openapi --out openapi.json                              # 离线导出 OpenAPI 3.1 JSON
 
-# 5. 会话控制面管理（本地嵌入式或 --server 远程通用）
-rpi session ls [--all] [--json]                                  # 列出会话（默认排除已归档）
-rpi session show <SESSION_ID> [--json]                           # 查看会话权威快照
+# 5. 会话控制面管理（默认本地，传 --attach <URL> 连远端）
+rpi session ls [--all] [--json]                                   # 列出会话（默认排除已归档）
+rpi session show <SESSION_ID> [--json]                            # 查看会话权威快照
 rpi session fork <SESSION_ID> [--from ITEM_ID] [--title TEXT] [--json]
-rpi session close <SESSION_ID> [--force] [--json]                # 关闭并卸载活跃会话
+rpi session close <SESSION_ID> [--force] [--json]                 # 关闭并卸载活跃会话
 
-# 6. 配置与策略离线诊断
-rpi config [--trust|--untrusted] [--json]                        # 查看已加载的 config.toml 与脱敏生效配置
-rpi policy inspect [--trust|--untrusted] [--json]                # 检查合并策略与遮蔽冲突
-rpi policy check --cmd "git status && rm -rf /" [--json]         # 模拟单次工具/Shell 权限求值
+# 6. 离线配置、沙箱与策略诊断
+rpi doctor [--trust|--untrusted] [--json]                         # 统一查看配置层级、Trust、沙箱与遮蔽冲突
+rpi doctor check --cmd "git status && rm -rf /" [--json]          # 模拟单次工具/Shell 权限求值与 DecisionTrace
 ```
 
 ## 统一配置文件（`config.toml`）
@@ -44,7 +45,7 @@ rpi policy check --cmd "git status && rm -rf /" [--json]         # 模拟单次�
 所有本地、服务端与离线诊断共用唯一 3 层 TOML（`snake_case`、`deny_unknown_fields`）加载链，按优先级从低到高合并：
 
 1. 用户全局：`$RPI_HOME/config.toml`（默认 `~/.rpi/config.toml`）
-2. 显式覆盖：`--config <FILE>` 或环境变量 `RPI_CONFIG`
+2. 显式覆盖：`-c, --config <FILE>` 或环境变量 `RPI_CONFIG`
 3. 项目共享：`<cwd>/.rpi/config.toml`（入 Git；**未信任仓库整份跳过**）
 4. 项目本地：`<cwd>/.rpi/config.local.toml`（不入 Git；个人覆盖与审批持久化）
 
@@ -68,18 +69,22 @@ max_steps = 32
 - `providers.*.api_key`、`providers.*.headers.*`、`mcp_servers.*.env.*` 与 `server.token` 支持 `${ENV_VAR}` 占位符展开（未设置或为空时启动阶段报错），并在日志与接口中严格脱敏。
 - 会话日志默认保存在 `<cwd>/.rpi/sessions/<SessionId>.jsonl`（仅读写 Schema v3），可通过 `--session-dir <DIR>` 指定。
 
-## 参数组、环境变量与退出码
+## 参数组、短参数与退出码
+
+全 CLI 仅保留 4 个无歧义短参数：`-c`（`--config`）、`-C`（`--cwd`）、`-m`（`--model`）、`-v`（`--verbose`）。
 
 | 参数组 | 适用入口 | 参数清单 |
 | --- | --- | --- |
-| **连接与本地宿主** | `rpi`、`run`、`session` | `--server <URL>`（`RPI_SERVER`）、`--token <TOKEN>`（`RPI_SERVER_TOKEN`）、`-C, --cwd <DIR>`、`--config <FILE>`（`RPI_CONFIG`，仅本地）、`--session-dir <DIR>`（仅本地） |
-| **会话选择与覆盖** | `rpi`、`run`、`attach` | `-r, --resume <SESSION_ID>`、`-c, --continue`（续接当前目录最近会话，与 `-r` 互斥）、`-m, --model <PROVIDER/MODEL>`、`--reasoning <low\|medium\|high>`、`--max-steps <N>`、`--approval <read-only\|auto\|full-access>` |
-| **无头执行** | `run` | `[PROMPT]`（省略且 stdin 非 TTY 或传 `-` 时从 stdin 读取）、`--json`（每行输出原生 `ServerEvent`）、`-v, --verbose`（stderr 输出思考/工具/步用量） |
-| **服务端启动** | `serve` | `--listen <HOST:PORT\|unix:///PATH>`、`--config <FILE>`、`-C, --cwd <DIR>`、`--session-dir <DIR>`、`--token <TOKEN>`、`--allowed-roots <DIR,...>`、`--allowed-origins <ORIGIN,...>`、`--idle-unload-seconds <N>`、`--allow-full-access` |
+| **本地宿主** | `rpi`、`resume`、`run`、`session` | `-c, --config <FILE>`（`RPI_CONFIG`）、`-C, --cwd <DIR>`、`--session-dir <DIR>` |
+| **远程连接** | `attach`、`run`、`session` | `attach <URL> [SESSION_ID] [--new]`；`run`/`session` 使用 `--attach <URL>`（`RPI_SERVER`）；均支持 `--token <TOKEN>`（`RPI_SERVER_TOKEN`） |
+| **运行覆盖** | `rpi`、`resume`、`attach`、`run` | `-m, --model <PROVIDER/MODEL>`、`--mode <read-only\|auto\|full-access>`、`--reasoning <low\|medium\|high>`、`--max-steps <N>` |
+| **无头执行** | `run` | `[PROMPT]`（省略且 stdin 非 TTY 或传 `-` 时从 stdin 读取）、`--resume <SESSION_ID>`、`--json`（原生 `ServerEvent`）、`-v, --verbose` |
+| **服务端启动** | `serve` | `--listen <HOST:PORT\|unix:///PATH>`、`-c, --config <FILE>`、`-C, --cwd <DIR>`、`--session-dir <DIR>`、`--token <TOKEN>`、`--allowed-roots <DIR,...>`、`--allowed-origins <ORIGIN,...>`、`--idle-unload-seconds <N>`、`--allow-full-access` |
+| **离线诊断** | `doctor`、`doctor check` | `-c, --config`、`-C, --cwd`、`--mode`、`--sandbox`、`--trust` / `--untrusted`、`--json`；`check` 额外支持 `--cmd`、`--tool`、`--path`、`--args`、`--sandbox-active` |
 
 - **环境变量**：`RPI_HOME`（默认 `~/.rpi`）、`RPI_CONFIG`、`RPI_SERVER`、`RPI_SERVER_TOKEN`。
 - **退出码**：`0` 正常完成，`1` 配置/运行/服务端错误，`2` 参数错误，`130` 用户取消（Ctrl+C / SIGINT）。
-- **审批默认行为**：TUI（`rpi` / `rpi attach`）未传 `--approval` 时遵循配置/服务端默认（通常 `auto`）；无头 `rpi run` 未传 `--approval` 时默认传入 `permissions.mode = "read_only"`（fail-closed）。
+- **权限默认行为**：TUI（`rpi` / `rpi resume` / `rpi attach`）未传 `--mode` 时遵循配置/服务端默认（通常 `auto`）；无头 `rpi run` 未传 `--mode` 时默认传入 `permissions.mode = "read_only"`（fail-closed）。
 
 ## TUI Slash 命令
 
@@ -95,6 +100,9 @@ max_steps = 32
 | **模型与状态** | `/models` | 列出服务端已配置的模型 Profile（`list_models`） |
 | | `/model <MODEL_ID>` | 空闲时原子切换当前会话模型（`update_session({ modelId })`） |
 | | `/status` | 显示当前权威 `Session` 快照与累计用量（`get_session`） |
+| **权限与审批** | `/permissions` | 查看实时权限模式、沙箱状态、规则与临时授权 |
+| | `/permissions mode <mode>` | 热切换当前会话权限模式 |
+| | `/permissions revoke <id>` / `clear` | 撤销单条或清空全部会话临时授权 |
 | **对话树与压缩** | `/tree` | 查看不可变对话树与当前分支指针（`session_tree`） |
 | | `/checkout <ITEM_ID \| root>` | 空闲时原地切换分支游标，不回滚文件修改（`checkout_session`） |
 | | `/compact <ITEM_ID> <SUMMARY>` | 空闲时提交摘要并保留指定节点及之后历史（`compact_session`） |
@@ -109,6 +117,7 @@ TUI 完全由控制面 `ServerEvent` 驱动（支持 `stream.resync_required` �
 | 快捷键 | 行为 |
 | --- | --- |
 | `Enter` / `Alt+Enter` | 发送输入（运行中为 `steer`）/ 插入换行 |
+| `Shift+Tab` | 在安全权限档位间切换（`Auto ↔ Read-only`，不误触 `Full Access`） |
 | `Tab` / `Ctrl+N` | 切换已打开会话 / 新建会话 |
 | `↑` / `↓`、`Ctrl+U` / `Ctrl+R` | 输入历史 / 撤销与重做 |
 | `PgUp` / `PgDn` / 鼠标滚轮 | 滚动对话记录（回到底部恢复自动跟随） |
@@ -117,6 +126,6 @@ TUI 完全由控制面 `ServerEvent` 驱动（支持 `stream.resync_required` �
 | `Ctrl+C` / `Ctrl+D` | 运行中取消并等待收尾；空闲时退出 |
 | **审批卡片中**：`↑`/`↓` + `Enter` 或 `1`/`2`/`3`、`e`、`Esc` | 选择 `allow_once` / `allow_session` / `deny`、`e` 填写拒绝理由、`Esc` 取消当前 Run |
 
-- **退出语义**：本地 Embedded 模式退出时调用 `ServerHost::shutdown()` 优雅收尾本进程全部会话与 MCP 连接；远程 / `rpi attach` 模式退出时仅断开客户端事件流，**不中断服务端上正在运行的 Run**（如需中止请先 `/cancel`）。
+- **退出语义**：本地 Embedded 模式（`rpi` / `rpi resume`）退出时调用 `ServerHost::shutdown()` 优雅收尾本进程全部会话与 MCP 连接；远程 `rpi attach` 模式退出时仅断开客户端事件流，**不中断服务端上正在运行的 Run**（如需中止请先 `/cancel`）。
 
 整体架构与权限审批契约见 [整体架构](../../docs/architecture.md)，完整 HTTP / SSE 与 `config.toml` 规范见 [控制面 API 与线协议规范](../../docs/api.md)。

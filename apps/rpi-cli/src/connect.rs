@@ -1,8 +1,8 @@
 //! Unified client assembly (`LocalClient` + `ServerHost` vs `HttpClient`) and session resolution.
 
 use crate::{
-    args::{ConnectArgs, SessionArgs},
-    config_cmd,
+    args::{LocalHostArgs, RunOptionsArgs, TargetArgs},
+    doctor_cmd,
     error::CliError,
 };
 use anyhow::{Context, bail};
@@ -39,7 +39,19 @@ impl ConnectedClient {
     }
 }
 
-/// Resolves the canonical working directory from an optional CLI `--cwd` path.
+/// Strategy for selecting or creating the initial session.
+pub(crate) enum SessionTarget<'a> {
+    /// Always create a fresh session.
+    CreateNew,
+    /// Open a specific session by ID (`ses_*`).
+    OpenId(&'a str),
+    /// Open the most recently updated non-archived session in `cwd`, or fail if none exists.
+    ResumeLatest,
+    /// Open the most recently updated non-archived session in `cwd`, or create a new one if none exists.
+    AttachLatestOrCreate,
+}
+
+/// Resolves the canonical working directory from an optional CLI `-C/--cwd` path.
 pub(crate) fn resolve_cwd(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
     let raw = match explicit {
         Some(path) => path.to_path_buf(),
@@ -48,18 +60,13 @@ pub(crate) fn resolve_cwd(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
     Ok(raw.canonicalize().unwrap_or(raw))
 }
 
-/// Connects to either a remote `rpi-server` (`--server` / `RPI_SERVER`) or starts a local
-/// embedded [`ServerHost`] backed by unified `config.toml` layers.
+/// Starts a local in-process embedded [`ServerHost`] backed by unified `config.toml` layers.
 ///
 /// Local embedded sessions default `allow_full_access = true` so the local user can opt into
-/// `Full Access` from `/permissions` or `--approval full-access`; remote `rpi serve` daemons keep
+/// `Full Access` from `/permissions` or `--mode full-access`; remote `rpi serve` daemons keep
 /// `allow_full_access = false` unless explicitly opted in.
-pub(crate) async fn connect(args: &ConnectArgs) -> anyhow::Result<ConnectedClient> {
+pub(crate) async fn connect_local(args: &LocalHostArgs) -> anyhow::Result<ConnectedClient> {
     let cwd = resolve_cwd(args.cwd.as_deref())?;
-    if let Some(server) = args.server.as_deref() {
-        return connect_remote(server, args.token.clone(), Some(&cwd));
-    }
-
     let overrides = BootstrapOverrides {
         cwd: Some(cwd.clone()),
         session_dir: args.session_dir.clone(),
@@ -67,7 +74,7 @@ pub(crate) async fn connect(args: &ConnectArgs) -> anyhow::Result<ConnectedClien
         ..BootstrapOverrides::default()
     };
 
-    let loaded = config_cmd::load_host_config(args.config.as_deref(), &cwd)
+    let loaded = doctor_cmd::load_host_config(args.config.as_deref(), &cwd)
         .with_context(|| format!("loading configuration in {}", cwd.display()))?;
     let host = ServerHost::from_loaded(loaded, overrides)
         .await
@@ -79,6 +86,15 @@ pub(crate) async fn connect(args: &ConnectArgs) -> anyhow::Result<ConnectedClien
         label: "local".into(),
         cwd,
     })
+}
+
+/// Connects to a remote `rpi-server` when `--attach` / `RPI_SERVER` is set, or starts a local
+/// embedded [`ServerHost`] otherwise.
+pub(crate) async fn connect_target(args: &TargetArgs) -> anyhow::Result<ConnectedClient> {
+    if let Some(target) = args.attach.as_deref() {
+        return connect_remote(target, args.token.clone(), args.local.cwd.as_deref());
+    }
+    connect_local(&args.local).await
 }
 
 /// Connects directly to a remote `rpi-server` endpoint without loading local `config.toml`.
@@ -98,83 +114,92 @@ pub(crate) fn connect_remote(
     })
 }
 
-/// Resolves or creates the initial session according to `-r`, `-c`, or fresh creation.
+/// Resolves or creates the initial session according to [`SessionTarget`].
 pub(crate) async fn resolve_session(
     client: &Client,
-    session_args: &SessionArgs,
-    default_approval: Option<PermissionModeDto>,
+    target: SessionTarget<'_>,
+    options: &RunOptionsArgs,
+    default_mode: Option<PermissionModeDto>,
     cwd: &Path,
 ) -> anyhow::Result<Session> {
-    let model_options = session_args.reasoning.map(|reasoning| ModelOptionsPatch {
+    let model_options = options.reasoning.map(|reasoning| ModelOptionsPatch {
         reasoning: Some(reasoning.into()),
         ..ModelOptionsPatch::default()
     });
 
-    let permissions = session_args
-        .approval
+    let permissions = options
+        .mode
         .map(PermissionModeDto::from)
-        .or(default_approval)
+        .or(default_mode)
         .map(|mode| PermissionsConfigDto {
             mode,
             rules: Vec::new(),
         });
 
-    if let Some(raw_id) = session_args.resume.as_deref() {
-        let session_id: SessionId = raw_id.parse().map_err(|err| {
-            CliError::invalid_arg(format!("invalid session id `{raw_id}`: {err}"))
-        })?;
-        let opened = client
-            .open_session(
-                &session_id,
-                OpenSessionRequest {
-                    model_id: session_args.model.clone(),
-                    options: model_options,
-                    permissions,
-                    max_steps: session_args.max_steps,
-                    approval_timeout_ms: None,
-                },
-            )
-            .await?;
-        return Ok(opened.session);
-    }
+    let open_request = || OpenSessionRequest {
+        model_id: options.model.clone(),
+        options: model_options.clone(),
+        permissions: permissions.clone(),
+        max_steps: options.max_steps,
+        approval_timeout_ms: None,
+    };
 
     let cwd_str = cwd.to_string_lossy().into_owned();
-    if session_args.continue_session {
-        let page = client
-            .list_sessions(
-                ListSessionsQuery::new()
-                    .with_cwd(cwd_str.clone())
-                    .with_archived(ArchivedFilter::False)
-                    .with_limit(1),
-            )
-            .await?;
-        let Some(latest) = page.data.into_iter().next() else {
-            bail!(
-                "no previous session found for `{cwd_str}`; start a new session without `-c`/`--continue`"
-            );
-        };
-        let opened = client
-            .open_session(
-                &latest.id,
-                OpenSessionRequest {
-                    model_id: session_args.model.clone(),
-                    options: model_options,
-                    permissions,
-                    max_steps: session_args.max_steps,
-                    approval_timeout_ms: None,
-                },
-            )
-            .await?;
-        return Ok(opened.session);
+    match target {
+        SessionTarget::OpenId(raw_id) => {
+            let session_id: SessionId = raw_id.parse().map_err(|err| {
+                CliError::invalid_arg(format!("invalid session id `{raw_id}`: {err}"))
+            })?;
+            let opened = client.open_session(&session_id, open_request()).await?;
+            Ok(opened.session)
+        }
+        SessionTarget::ResumeLatest => {
+            let latest = find_latest_session(client, &cwd_str).await?;
+            let Some(latest) = latest else {
+                bail!("no previous session found for `{cwd_str}`; start a new session with `rpi`");
+            };
+            let opened = client.open_session(&latest.id, open_request()).await?;
+            Ok(opened.session)
+        }
+        SessionTarget::AttachLatestOrCreate => {
+            if let Some(latest) = find_latest_session(client, &cwd_str).await? {
+                let opened = client.open_session(&latest.id, open_request()).await?;
+                return Ok(opened.session);
+            }
+            create_session(client, cwd_str, options, model_options, permissions).await
+        }
+        SessionTarget::CreateNew => {
+            create_session(client, cwd_str, options, model_options, permissions).await
+        }
     }
+}
 
+async fn find_latest_session(client: &Client, cwd_str: &str) -> anyhow::Result<Option<Session>> {
+    let page = client
+        .list_sessions(
+            ListSessionsQuery::new()
+                .with_cwd(cwd_str.to_owned())
+                .with_archived(ArchivedFilter::False)
+                .with_limit(1),
+        )
+        .await?;
+    Ok(page.data.into_iter().next())
+}
+
+async fn create_session(
+    client: &Client,
+    cwd_str: String,
+    options: &RunOptionsArgs,
+    model_options: Option<ModelOptionsPatch>,
+    permissions: Option<PermissionsConfigDto>,
+) -> anyhow::Result<Session> {
     let session = client
         .create_session(CreateSessionRequest {
             cwd: Some(cwd_str),
-            model_id: session_args.model.clone(),
+            model_id: options.model.clone(),
             options: model_options,
             permissions,
-            max_steps: session_args.max_steps,
+            max_steps: options.max_steps,
             ..CreateSessionRequest::default()
         })
         .await?;

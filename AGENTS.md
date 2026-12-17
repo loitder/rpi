@@ -5,7 +5,7 @@
 ## 1. 工作区结构与分层红线（9 Crates）
 
 ```text
-apps/rpi-cli          纯客户端入口（TUI / run / attach / serve / session / config / policy）
+apps/rpi-cli          纯客户端入口（TUI / resume / attach / run / serve / session / doctor）
   └─ crates/rpi-client   官方 Rust SDK 与双传输抽象（LocalClient / HttpClient）
        └─ crates/rpi-server    唯一控制面宿主（ServerHost / ServerCore / bootstrap / axum HTTP+SSE）
             └─ crates/rpi-harness  多会话 Runtime、JSONL v3 持久化、SessionStore、Skills/MCP/内置工具

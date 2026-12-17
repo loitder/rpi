@@ -24,10 +24,10 @@
 
 ## 2. 统一配置（`config.toml`）
 
-`rpi_server::bootstrap::LoadedConfig` 是全仓唯一配置加载器（TOML `snake_case`、`deny_unknown_fields`），由本地嵌入式 `rpi`、常驻 `rpi serve` 与离线 `rpi config` / `rpi policy` 共用，按以下优先级逐层合并（低 → 高）：
+`rpi_config::LoadedConfig` 是全仓唯一配置加载器（TOML `snake_case`、`deny_unknown_fields`），由本地嵌入式 `rpi`、常驻 `rpi serve` 与离线 `rpi doctor` 共用，按以下优先级逐层合并（低 → 高）：
 
 1. 用户全局：`$RPI_HOME/config.toml`（默认 `~/.rpi/config.toml`）
-2. 显式覆盖：`--config <PATH>` 或环境变量 `RPI_CONFIG`
+2. 显式覆盖：`-c, --config <PATH>` 或环境变量 `RPI_CONFIG`
 3. 项目共享：`<cwd>/.rpi/config.toml`（可入 Git；**未信任仓库整份忽略**，通过 `~/.rpi/trusted-workspaces.toml` 控制）
 4. 项目本地：`<cwd>/.rpi/config.local.toml`（应 `.gitignore`；个人覆盖与审批持久化落盘点）
 5. CLI 参数与会话请求覆盖

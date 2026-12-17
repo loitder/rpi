@@ -1,6 +1,11 @@
 //! Headless single-prompt execution (`rpi run`).
 
-use crate::{args::RunSubcommand, connect, error::CliError, output};
+use crate::{
+    args::RunSubcommand,
+    connect::{self, SessionTarget},
+    error::CliError,
+    output,
+};
 use futures::StreamExt;
 use rpi_protocol::{
     ApprovalDecision, ApprovalReply, Input, ModelOptionsPatch, PermissionModeDto,
@@ -12,16 +17,21 @@ use std::{
 };
 
 pub(crate) async fn run(args: RunSubcommand) -> anyhow::Result<ExitCode> {
-    let prompt = resolve_prompt(args.run.prompt, io::stdin().is_terminal(), &mut io::stdin())?;
+    let prompt = resolve_prompt(args.prompt, io::stdin().is_terminal(), &mut io::stdin())?;
 
-    let conn = connect::connect(&args.connect).await?;
+    let conn = connect::connect_target(&args.target).await?;
 
     let result = async {
-        // Non-interactive `rpi run` defaults to `read_only` when `--approval` is omitted,
+        // Non-interactive `rpi run` defaults to `read_only` when `--mode` is omitted,
         // and auto-denies any interactive approval prompts so headless runs fail closed.
+        let session_target = match args.resume.as_deref() {
+            Some(id) => SessionTarget::OpenId(id),
+            None => SessionTarget::CreateNew,
+        };
         let session = connect::resolve_session(
             &conn.client,
-            &args.session,
+            session_target,
+            &args.options,
             Some(PermissionModeDto::ReadOnly),
             &conn.cwd,
         )
@@ -30,7 +40,7 @@ pub(crate) async fn run(args: RunSubcommand) -> anyhow::Result<ExitCode> {
         // Subscribe before starting the run so every event (including stream.connected) is observed.
         let mut events = conn.client.subscribe_session(&session.id, None).await?;
 
-        let options = args.session.reasoning.map(|reasoning| ModelOptionsPatch {
+        let options = args.options.reasoning.map(|reasoning| ModelOptionsPatch {
             reasoning: Some(reasoning.into()),
             ..ModelOptionsPatch::default()
         });
@@ -40,7 +50,7 @@ pub(crate) async fn run(args: RunSubcommand) -> anyhow::Result<ExitCode> {
                 &session.id,
                 StartRunRequest {
                     input: Input::text(prompt),
-                    max_steps: args.session.max_steps,
+                    max_steps: args.options.max_steps,
                     options,
                 },
                 None,
@@ -65,10 +75,10 @@ pub(crate) async fn run(args: RunSubcommand) -> anyhow::Result<ExitCode> {
                 frame = events.next() => {
                     match frame {
                         Some(Ok(event)) => {
-                            if args.run.json {
+                            if args.json {
                                 output::emit_server_event(&event)?;
                             } else {
-                                output::render_run_event_stderr(&event, args.run.verbose);
+                                output::render_run_event_stderr(&event, args.verbose);
                             }
                             if let ServerEventPayload::ApprovalRequested { ref approval } = event.payload {
                                 let _ = conn
@@ -103,7 +113,7 @@ pub(crate) async fn run(args: RunSubcommand) -> anyhow::Result<ExitCode> {
             }
         };
 
-        if !args.run.json {
+        if !args.json {
             output::render_run_settled(&completed_run);
         }
         Ok::<ExitCode, anyhow::Error>(output::exit_code(&completed_run))

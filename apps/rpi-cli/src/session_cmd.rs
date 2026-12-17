@@ -9,7 +9,7 @@ use rpi_protocol::{ArchivedFilter, ForkSessionRequest};
 use std::process::ExitCode;
 
 pub(crate) async fn run(args: SessionSubcommand) -> anyhow::Result<ExitCode> {
-    let conn = connect::connect(&args.connect).await?;
+    let conn = connect::connect_target(&args.target).await?;
     let result = execute(&conn.client, args.action).await;
     let shutdown = conn.shutdown().await;
     result?;
