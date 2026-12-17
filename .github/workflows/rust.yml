@@ -63,7 +63,7 @@ jobs:
       - name: Check tracked files for private configs and plaintext secrets
         run: |
           set -euo pipefail
-          blocked=$(git ls-files | grep -E '(^|/)(agent\.local\.json|rpi\.json|\.env($|\.)|\.rpi/policy\.local\.toml|\.rpi/sessions/|\.cargo/credentials(\.toml)?|[^/]+\.(pem|key))$' | grep -Ev '(^|/)\.env\.example$' || true)
+          blocked=$(git ls-files | grep -E '(^|/)(agent\.local\.json|rpi\.json|\.env($|\.)|\.rpi/(config|policy)\.local\.toml|\.rpi/sessions/|\.cargo/credentials(\.toml)?|[^/]+\.(pem|key))$' | grep -Ev '(^|/)\.env\.example$' || true)
           if [ -n "$blocked" ]; then
             echo "Found blocked private/credential file(s) tracked in git:" >&2
             printf '%s\n' "$blocked" >&2
@@ -118,7 +118,8 @@ jobs:
           cargo run -p rpi-harness --example typed_tools --locked
           cargo run -p rpi-server --example sdk_client --locked
           cargo run -p rpi-cli --locked -- --help
-          cargo run -p rpi-cli --locked -- policy check --cmd "git status" --trust
+          cargo run -p rpi-cli --locked -- doctor --trust
+          cargo run -p rpi-cli --locked -- doctor check --cmd "git status" --trust
 
       - name: Verify OpenAPI 3.1 export
         run: |
@@ -139,6 +140,9 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+
+      - name: Install search test dependencies
+        run: brew install ripgrep fd
 
       - name: Clippy and test policy/harness on macOS
         run: |

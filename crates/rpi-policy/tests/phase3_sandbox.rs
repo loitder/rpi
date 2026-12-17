@@ -1,16 +1,18 @@
 //! OS Sandbox physical isolation, renderer, env scrubbing, and violation classifier tests.
 
 use rpi_policy::{
-    MacOsSeatbeltRuntime, SandboxCapability, SandboxMode, SandboxProfileBuilder, SandboxRuntime,
-    ShellExecSpec, WorkspaceWriteConfig, build_bwrap_args, classify_sandbox_violation,
-    render_seatbelt_profile, scrub_env,
+    SandboxCapability, SandboxMode, SandboxProfileBuilder, ShellExecSpec, WorkspaceWriteConfig,
+    build_bwrap_args, classify_sandbox_violation, render_seatbelt_profile, scrub_env,
 };
-use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
-use tempfile::TempDir;
+use std::path::PathBuf;
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn macos_seatbelt_enforces_physical_isolation_and_allows_workspace_workflow() {
+    use rpi_policy::{MacOsSeatbeltRuntime, SandboxRuntime};
+    use std::{collections::BTreeMap, fs, time::Duration};
+    use tempfile::TempDir;
+
     let runtime = MacOsSeatbeltRuntime::new();
     if !runtime
         .probe_capabilities()

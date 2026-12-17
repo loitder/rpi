@@ -15,6 +15,7 @@ while IFS= read -r file; do
     rpi.json|*/rpi.json|\
     .env|*/.env|\
     *.pem|*.key|\
+    .rpi/config.local.toml|*/.rpi/config.local.toml|\
     .rpi/policy.local.toml|*/.rpi/policy.local.toml|\
     .rpi/sessions/*|*/.rpi/sessions/*|\
     .cargo/credentials|.cargo/credentials.toml)
