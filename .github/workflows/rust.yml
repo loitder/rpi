@@ -1,15 +1,91 @@
 name: Rust
-on: [push, pull_request]
+
+on:
+  push:
+  pull_request:
+
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  check:
+  meta:
+    name: Commit & Security Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate Conventional Commits
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tmp_msg="$(mktemp)"
+          trap 'rm -f "$tmp_msg"' EXIT
+
+          check_subject() {
+            printf '%s\n' "$1" > "$tmp_msg"
+            sh .githooks/commit-msg "$tmp_msg"
+          }
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "Checking PR title: $PR_TITLE"
+            check_subject "$PR_TITLE"
+            range="${PR_BASE}..${PR_HEAD}"
+          elif [ "$PUSH_BEFORE" = "0000000000000000000000000000000000000000" ] || [ -z "$PUSH_BEFORE" ]; then
+            range="${PUSH_SHA}~1..${PUSH_SHA}"
+          else
+            range="${PUSH_BEFORE}..${PUSH_SHA}"
+          fi
+
+          if git rev-parse --verify "${range%%..*}" >/dev/null 2>&1; then
+            commits=$(git log --format=%H "$range")
+          else
+            commits=$(git rev-parse HEAD)
+          fi
+
+          for sha in $commits; do
+            subject=$(git log -1 --format=%s "$sha")
+            echo "Checking commit ${sha:0:7}: $subject"
+            check_subject "$subject"
+          done
+
+      - name: Check tracked files for private configs and plaintext secrets
+        run: |
+          set -euo pipefail
+          blocked=$(git ls-files | grep -E '(^|/)(agent\.local\.json|rpi\.json|\.env($|\.)|\.rpi/policy\.local\.toml|\.rpi/sessions/|\.cargo/credentials(\.toml)?|[^/]+\.(pem|key))$' | grep -Ev '(^|/)\.env\.example$' || true)
+          if [ -n "$blocked" ]; then
+            echo "Found blocked private/credential file(s) tracked in git:" >&2
+            printf '%s\n' "$blocked" >&2
+            exit 1
+          fi
+
+          secret_regex='(-----BEGIN (RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----|sk-ant-api03-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{32,}|gh[pousr]_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{20,})'
+          if git grep -EnI "$secret_regex" -- . ':!.githooks/*' ':!.github/workflows/*' ':!Cargo.lock' | grep -v 'rpi-secret-ok'; then
+            echo "Potential plaintext secret detected in tracked files!" >&2
+            exit 1
+          fi
+
+  check-linux:
+    name: Linux Build, Test & OpenAPI
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.94.0
         with:
           components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
       - name: Install search test dependencies
         run: |
           sudo apt-get update
@@ -17,15 +93,54 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rpi-test-bin"
           ln -s /usr/bin/fdfind "$RUNNER_TEMP/rpi-test-bin/fd"
           echo "$RUNNER_TEMP/rpi-test-bin" >> "$GITHUB_PATH"
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - run: cargo test --workspace --all-features --locked
-      - run: cargo test -p rpi-agent --example agent --locked
-      - run: cargo doc --workspace --no-deps --all-features --locked
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Run workspace tests
+        run: |
+          cargo test --workspace --all-features --locked
+          cargo test -p rpi-agent --example agent --locked
+
+      - name: Check rustdoc
+        run: cargo doc --workspace --no-deps --all-features --locked
         env:
           RUSTDOCFLAGS: -D warnings
-      - run: cargo run -p rpi-ai --example tool_calling --features test-util --locked
-      - run: cargo run -p rpi-ai --example model_handoff --locked
-      - run: cargo run -p rpi-agent --example tool_loop --locked
-      - run: cargo run -p rpi-harness --example typed_tools --locked
-      - run: cargo run -p rpi-cli --locked -- --help
+
+      - name: Verify offline examples and CLI smoke
+        run: |
+          cargo run -p rpi-ai --example tool_calling --features test-util --locked
+          cargo run -p rpi-ai --example model_handoff --locked
+          cargo run -p rpi-agent --example tool_loop --locked
+          cargo run -p rpi-harness --example typed_tools --locked
+          cargo run -p rpi-server --example sdk_client --locked
+          cargo run -p rpi-cli --locked -- --help
+          cargo run -p rpi-cli --locked -- policy check --cmd "git status" --trust
+
+      - name: Verify OpenAPI 3.1 export
+        run: |
+          tmp_openapi="$(mktemp)"
+          trap 'rm -f "$tmp_openapi"' EXIT
+          cargo run -p rpi-cli --locked -- serve openapi --out "$tmp_openapi"
+          test -s "$tmp_openapi"
+          if [ -f openapi.json ]; then
+            diff -u openapi.json "$tmp_openapi"
+          fi
+
+  check-macos:
+    name: macOS Seatbelt & Harness Tests
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy and test policy/harness on macOS
+        run: |
+          cargo clippy -p rpi-policy -p rpi-harness --all-targets --all-features --locked -- -D warnings
+          cargo test -p rpi-policy -p rpi-harness --all-features --locked

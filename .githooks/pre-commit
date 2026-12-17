@@ -1,0 +1,67 @@
+#!/usr/bin/env sh
+set -eu
+
+staged_files=$(git diff --cached --name-only --diff-filter=ACM)
+if [ -z "$staged_files" ]; then
+  exit 0
+fi
+
+# 1. Block local credentials and private config files from being committed.
+blocked=""
+while IFS= read -r file; do
+  [ -z "$file" ] && continue
+  case "$file" in
+    agent.local.json|*/agent.local.json|\
+    rpi.json|*/rpi.json|\
+    .env|*/.env|\
+    *.pem|*.key|\
+    .rpi/policy.local.toml|*/.rpi/policy.local.toml|\
+    .rpi/sessions/*|*/.rpi/sessions/*|\
+    .cargo/credentials|.cargo/credentials.toml)
+      blocked="${blocked}  - ${file}\n"
+      ;;
+    .env.*|*/.env.*)
+      case "$file" in
+        .env.example|*/.env.example) ;;
+        *) blocked="${blocked}  - ${file}\n" ;;
+      esac
+      ;;
+  esac
+done <<EOF
+$staged_files
+EOF
+
+if [ -n "$blocked" ]; then
+  printf 'pre-commit: blocked sensitive or local-only file(s):\n%b' "$blocked" >&2
+  echo "Unstage them with: git reset HEAD <file>" >&2
+  exit 1
+fi
+
+# 2. Scan staged added lines for high-confidence plaintext secrets/private keys.
+secret_regex='(-----BEGIN (RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----|sk-ant-api03-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{32,}|gh[pousr]_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{20,})'
+
+added_lines=$(
+  git diff --cached -U0 -- \
+    ':!.githooks/*' \
+    ':!.github/workflows/*' \
+    ':!Cargo.lock' \
+    | grep -E '^\+[^+]' \
+    | grep -v 'rpi-secret-ok' \
+    || true
+)
+
+if [ -n "$added_lines" ] && printf '%s\n' "$added_lines" | grep -Eq "$secret_regex"; then
+  echo "pre-commit: potential plaintext secret detected in staged changes!" >&2
+  printf '%s\n' "$added_lines" | grep -En "$secret_regex" | head -n 5 >&2
+  echo "Remove the secret or use \${ENV_VAR} placeholders (add '# rpi-secret-ok' only for intentional false positives)." >&2
+  exit 1
+fi
+
+# 3. Fast rustfmt check when Rust files are staged.
+if printf '%s\n' "$staged_files" | grep -Eq '\.rs$'; then
+  echo "pre-commit: checking rustfmt..."
+  if ! cargo fmt --all -- --check; then
+    echo "pre-commit: formatting check failed. Run 'cargo fmt --all' and re-stage." >&2
+    exit 1
+  fi
+fi

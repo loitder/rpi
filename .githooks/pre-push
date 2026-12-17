@@ -1,0 +1,43 @@
+#!/usr/bin/env sh
+set -eu
+
+# Skip checks when pushing only branch/tag deletions.
+zero_sha="0000000000000000000000000000000000000000"
+has_non_delete=0
+while IFS=' ' read -r local_ref local_sha remote_ref remote_sha; do
+  [ -z "${local_sha:-}" ] && continue
+  if [ "$local_sha" != "$zero_sha" ]; then
+    has_non_delete=1
+  fi
+done
+if [ "$has_non_delete" -eq 0 ] && [ ! -t 0 ]; then
+  exit 0
+fi
+
+echo "pre-push: 1/5 cargo fmt --check"
+cargo fmt --all -- --check
+
+echo "pre-push: 2/5 cargo clippy"
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+echo "pre-push: 3/5 cargo test"
+cargo test --workspace --all-features --locked
+cargo test -p rpi-agent --example agent --locked
+
+echo "pre-push: 4/5 cargo doc"
+RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features --locked
+
+echo "pre-push: 5/5 verify OpenAPI 3.1 export"
+tmp_openapi=$(mktemp "${TMPDIR:-/tmp}/rpi-openapi.XXXXXX.json")
+trap 'rm -f "$tmp_openapi"' EXIT
+cargo run -p rpi-cli --locked -- serve openapi --out "$tmp_openapi" >/dev/null
+test -s "$tmp_openapi"
+if [ -f openapi.json ]; then
+  if ! diff -u openapi.json "$tmp_openapi" >/dev/null; then
+    echo "pre-push: openapi.json is out of date." >&2
+    echo "Run: cargo run -p rpi-cli --locked -- serve openapi --out openapi.json" >&2
+    exit 1
+  fi
+fi
+
+echo "pre-push: all checks passed."

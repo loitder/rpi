@@ -1,0 +1,51 @@
+#!/usr/bin/env sh
+set -eu
+
+msg_file="${1:-}"
+if [ -z "$msg_file" ] || [ ! -f "$msg_file" ]; then
+  echo "commit-msg: missing commit message file" >&2
+  exit 1
+fi
+
+# Extract the first non-comment, non-empty line as the commit subject.
+subject=$(awk '!/^#/ && NF { print; exit }' "$msg_file" | tr -d '\r')
+
+if [ -z "$subject" ]; then
+  echo "commit-msg: empty commit message" >&2
+  exit 1
+fi
+
+# Allow standard Git-generated merge/revert/rebase commits.
+case "$subject" in
+  "Merge "*|"Revert \""*|"fixup! "*|"squash! "*|"amend! "*)
+    exit 0
+    ;;
+esac
+
+pattern='^(feat|fix|refactor|docs|test|chore|ci|perf|build|style)(\([a-z0-9][a-z0-9._/-]*\))?(!)?: [^[:space:]].*$'
+if ! printf '%s\n' "$subject" | grep -Eq "$pattern"; then
+  cat >&2 <<EOF
+commit-msg: invalid commit subject:
+  $subject
+
+Expected Conventional Commits format:
+  <type>(<scope>)[!]: <subject>
+
+Allowed types:
+  feat | fix | refactor | docs | test | chore | ci | perf | build | style
+
+Examples:
+  feat(cli): add offline policy inspect command
+  refactor(permissions)!: unify 3-mode sandbox permissions
+  docs: update architecture and API references
+EOF
+  exit 1
+fi
+
+subject_len=$(printf '%s' "$subject" | wc -c | tr -d ' ')
+if [ "$subject_len" -gt 100 ]; then
+  echo "commit-msg: subject is too long (${subject_len} chars, max 100)" >&2
+  exit 1
+elif [ "$subject_len" -gt 72 ]; then
+  echo "commit-msg: note: subject is ${subject_len} chars (recommended <= 72)" >&2
+fi

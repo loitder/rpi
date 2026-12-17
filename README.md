@@ -121,7 +121,15 @@ cargo install --path apps/rpi-cli --locked
 
 ## 开发与验证
 
-本地工具与 TUI 面向 macOS / Linux；搜索工具按需依赖 `rg`（ripgrep）与 `fd`。与 CI 一致的验证门禁：
+本地工具与 TUI 面向 macOS / Linux；搜索工具按需依赖 `rg`（ripgrep）与 `fd`。
+
+首次克隆仓库后建议启用本地 Git Hooks（自动校验 Conventional Commits、防误提交凭证/私钥、快速 `rustfmt` 检查及推送前全量门禁），工程规范详见 [AGENTS.md](AGENTS.md)：
+
+```sh
+git config core.hooksPath .githooks
+```
+
+与 CI 一致的验证门禁：
 
 ```sh
 cargo fmt --all -- --check
