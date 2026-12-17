@@ -1,20 +1,15 @@
-//! OS-level sandbox runtimes, profile compilation, and dynamic one-shot escalation.
+//! OS-level sandbox runtimes and profile compilation.
 //!
-//! This module implements Phase 3 of the `rpi` permission & approval architecture:
 //! - [`profile`]: platform-independent [`SandboxProfile`], [`SandboxProfileBuilder`],
 //!   [`SandboxCapability`], [`SandboxAvailability`], [`ShellExecSpec`], [`SandboxExecOutput`],
 //!   environment scrubbing, and the object-safe [`SandboxRuntime`] trait.
 //! - [`macos`]: macOS Seatbelt (`.sb`) profile renderer and `/usr/bin/sandbox-exec` runtime.
 //! - [`linux`]: Linux Bubblewrap (`bwrap`) argument builder and procfs/sysfs capability probe.
-//! - [`escalation`]: [`SandboxViolationClassifier`] and [`SandboxExecutor`] for one-shot
-//!   escalation through [`crate::ApprovalBroker`].
 
-pub mod escalation;
 pub mod linux;
 pub mod macos;
 pub mod profile;
 
-pub use escalation::{SandboxExecutor, SandboxViolationClassifier};
 pub use linux::{LinuxBwrapRuntime, build_bwrap_args};
 pub use macos::{MacOsSeatbeltRuntime, SANDBOX_EXEC_PATH, render_seatbelt_profile};
 pub use profile::{
@@ -23,6 +18,47 @@ pub use profile::{
     SandboxProfileBuilder, SandboxRuntime, SandboxViolation, ShellExecSpec,
     UnavailableSandboxRuntime, default_sandbox_runtime, scrub_env,
 };
+
+/// Classifies a non-zero sandboxed command exit into a structured [`SandboxViolation`] when
+/// stderr evidence indicates an OS sandbox denial (Seatbelt / bwrap EPERM / EACCES / EROFS / network).
+#[must_use]
+pub fn classify_sandbox_violation(
+    exit_code: i32,
+    stderr: &str,
+    profile: &SandboxProfile,
+) -> Option<SandboxViolation> {
+    if exit_code == 0 || matches!(profile.mode, crate::model::SandboxMode::Unrestricted) {
+        return None;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    let snippet: String = stderr.trim().chars().take(240).collect();
+
+    let is_network = lower.contains("could not resolve host")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("network is unreachable")
+        || lower.contains("operation not permitted")
+            && (lower.contains("connect") || lower.contains("socket") || lower.contains("curl"));
+    if is_network && !profile.allow_network {
+        return Some(SandboxViolation {
+            capability: SandboxCapability::NetworkAccess,
+            reason: "outbound network access blocked by OS sandbox".to_owned(),
+            raw_evidence: snippet,
+        });
+    }
+
+    let is_write_denied = lower.contains("read-only file system")
+        || lower.contains("operation not permitted")
+        || lower.contains("permission denied");
+    if is_write_denied {
+        return Some(SandboxViolation {
+            capability: SandboxCapability::UnrestrictedExecution,
+            reason: "filesystem or operation blocked by OS sandbox".to_owned(),
+            raw_evidence: snippet,
+        });
+    }
+
+    None
+}
 
 use crate::error::SandboxError;
 use std::{path::Path, process::Stdio};
@@ -140,7 +176,7 @@ pub(crate) async fn run_process(
     let violation = if timed_out {
         None
     } else {
-        SandboxViolationClassifier::classify(exit_code, &stderr_text, profile)
+        classify_sandbox_violation(exit_code, &stderr_text, profile)
     };
 
     Ok(SandboxExecOutput {

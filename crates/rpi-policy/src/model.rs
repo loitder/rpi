@@ -4,30 +4,24 @@ use crate::error::PolicyConfigError;
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf, str::FromStr};
 
-/// Top-level permission operating mode governing default fallback behavior.
+/// Top-level permission operating mode governing default fallback behavior and OS sandbox boundary.
 ///
 /// Strictness ordering (strictest to most permissive):
-/// `Plan > DontAsk > Default > AcceptEdits > Auto > BypassPermissions`.
+/// `ReadOnly > Auto > FullAccess`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
-    /// Read-only exploration: all file writes, mutating shell commands, and non-read-only MCP calls are denied.
-    Plan,
-    /// Standard interactive security: in-workspace non-sensitive reads allowed; writes, shell, external paths, and MCP ask.
+    /// Read-only exploration: in-workspace reads and safe read-only shell commands are allowed;
+    /// all writes, mutating shell commands, and non-read-only MCP calls are denied.
+    ReadOnly,
+    /// Sandboxed auto mode (default): in-workspace edits, safe read-only shell commands, and
+    /// non-destructive shell commands inside an active network-isolated OS sandbox are allowed;
+    /// external paths, sensitive paths, unsandboxed shell, and untrusted MCP calls require approval.
     #[default]
-    #[serde(alias = "ask")]
-    Default,
-    /// Edit-friendly interactive mode: in-workspace non-sensitive writes auto-allowed; shell, sensitive paths, and external paths ask.
-    #[serde(alias = "accept-edits")]
-    AcceptEdits,
-    /// Classifier-assisted mode: unmatched medium-risk actions flag `auto_eval_required` for AI guardian evaluation.
     Auto,
-    /// Headless fail-closed mode: any action that would fall into `Ask` is immediately converted to `Deny`.
-    #[serde(alias = "never", alias = "dont-ask")]
-    DontAsk,
-    /// Container/isolated full-allow mode; still strictly bound by explicit `Deny` rules and Managed governance locks.
-    #[serde(alias = "bypass-permissions", alias = "bypass")]
-    BypassPermissions,
+    /// Full access mode: disables OS sandboxing and skips approval prompts while still honoring
+    /// explicit `Deny` red-line rules.
+    FullAccess,
 }
 
 impl PermissionMode {
@@ -35,18 +29,15 @@ impl PermissionMode {
     #[must_use]
     pub const fn strictness_rank(self) -> u8 {
         match self {
-            Self::Plan => 6,
-            Self::DontAsk => 5,
-            Self::Default => 4,
-            Self::AcceptEdits => 3,
+            Self::ReadOnly => 3,
             Self::Auto => 2,
-            Self::BypassPermissions => 1,
+            Self::FullAccess => 1,
         }
     }
 
     /// Returns the stricter of `self` and `other`.
     ///
-    /// Order: `Plan > DontAsk > Default > AcceptEdits > Auto > BypassPermissions`.
+    /// Order: `ReadOnly > Auto > FullAccess`.
     #[must_use]
     pub const fn stricter(self, other: Self) -> Self {
         if self.strictness_rank() >= other.strictness_rank() {
@@ -56,16 +47,23 @@ impl PermissionMode {
         }
     }
 
+    /// Returns the OS [`SandboxMode`] paired with this operating mode.
+    #[must_use]
+    pub fn sandbox_mode(self) -> SandboxMode {
+        match self {
+            Self::ReadOnly => SandboxMode::ReadOnly,
+            Self::Auto => SandboxMode::default(),
+            Self::FullAccess => SandboxMode::Unrestricted,
+        }
+    }
+
     /// Returns the canonical snake_case wire representation of this mode.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Plan => "plan",
-            Self::Default => "default",
-            Self::AcceptEdits => "accept_edits",
+            Self::ReadOnly => "read_only",
             Self::Auto => "auto",
-            Self::DontAsk => "dont_ask",
-            Self::BypassPermissions => "bypass_permissions",
+            Self::FullAccess => "full_access",
         }
     }
 }
@@ -81,12 +79,9 @@ impl FromStr for PermissionMode {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "plan" => Ok(Self::Plan),
-            "default" | "ask" => Ok(Self::Default),
-            "accept_edits" | "accept-edits" => Ok(Self::AcceptEdits),
+            "read_only" | "read-only" => Ok(Self::ReadOnly),
             "auto" => Ok(Self::Auto),
-            "dont_ask" | "dont-ask" | "never" => Ok(Self::DontAsk),
-            "bypass_permissions" | "bypass-permissions" | "bypass" => Ok(Self::BypassPermissions),
+            "full_access" | "full-access" => Ok(Self::FullAccess),
             _ => Err(PolicyConfigError::InvalidPermissionMode {
                 input: s.to_owned(),
             }),
@@ -287,26 +282,23 @@ impl fmt::Display for RiskLevel {
 /// Configuration precedence tier for policy rules and settings.
 ///
 /// Precedence ranking for Ask/Allow competition:
-/// `Managed(70) > RuntimeCli(60) > ProjectLocal(50) > SessionMemory(45) > ProjectShared(40) > UserGlobal(30) > BuiltInDefault(10)`.
+/// Precedence rank:
+/// `RuntimeCli(60) > SessionMemory(50) > ProjectLocal(40) > ProjectShared(30) > UserGlobal(20)`.
 ///
 /// Any tier's explicit `Deny` always overrides any `Allow`, regardless of rank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigTier {
-    /// Enterprise / system-managed policy (highest priority; cannot be overridden).
-    Managed,
     /// Runtime CLI flags or explicit dry-run rules override.
     RuntimeCli,
+    /// In-memory rules granted during the current session.
+    SessionMemory,
     /// Per-developer local workspace overrides (`.rpi/policy.local.toml`, gitignored).
     ProjectLocal,
     /// Repository-shared policy (`.rpi/policy.toml`, gated by [`WorkspaceTrust`]).
     ProjectShared,
     /// Per-user global policy (`~/.rpi/policy.toml`).
     UserGlobal,
-    /// In-memory rules granted during the current session.
-    SessionMemory,
-    /// Built-in baseline rules shipped with `rpi`.
-    BuiltInDefault,
 }
 
 impl ConfigTier {
@@ -314,13 +306,11 @@ impl ConfigTier {
     #[must_use]
     pub const fn rank(self) -> u8 {
         match self {
-            Self::Managed => 70,
             Self::RuntimeCli => 60,
-            Self::ProjectLocal => 50,
-            Self::SessionMemory => 45,
-            Self::ProjectShared => 40,
-            Self::UserGlobal => 30,
-            Self::BuiltInDefault => 10,
+            Self::SessionMemory => 50,
+            Self::ProjectLocal => 40,
+            Self::ProjectShared => 30,
+            Self::UserGlobal => 20,
         }
     }
 
@@ -328,13 +318,11 @@ impl ConfigTier {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Managed => "managed",
             Self::RuntimeCli => "runtime_cli",
+            Self::SessionMemory => "session_memory",
             Self::ProjectLocal => "project_local",
             Self::ProjectShared => "project_shared",
             Self::UserGlobal => "user_global",
-            Self::SessionMemory => "session_memory",
-            Self::BuiltInDefault => "built_in_default",
         }
     }
 }
@@ -622,8 +610,6 @@ pub struct EvaluationResult {
     pub matched_rule: Option<RuleRef>,
     /// Optional safe rule suggestion for interactive approval flows.
     pub suggested_rule: Option<RuleDraft>,
-    /// True when `PermissionMode::Auto` requires an AI safety classifier evaluation before prompting.
-    pub auto_eval_required: bool,
     /// Per-subcommand and per-synthetic-write evaluation results for compound shell commands.
     pub sub_results: Vec<EvaluationResult>,
     /// Detailed evaluation trace for offline diagnostics and auditing.

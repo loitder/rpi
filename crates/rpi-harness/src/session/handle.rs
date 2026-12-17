@@ -535,7 +535,26 @@ impl SessionHandle {
         receive.await.map_err(|_| SessionError::Closed)?
     }
 
-    /// Queries the live `/permissions` diagnostic view for this session, including effective mode,
+    /// Updates the session's workspace trust state and reloads repository-shared policy rules and hooks.
+    ///
+    /// # Errors
+    /// Returns [`SessionError::Closed`] or [`SessionError::Faulted`] if the session is unavailable.
+    pub async fn set_workspace_trust(
+        &self,
+        trust: rpi_policy::WorkspaceTrust,
+        known: bool,
+    ) -> Result<(), SessionError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::SetWorkspaceTrust {
+            trust,
+            known,
+            reply,
+        })
+        .await?;
+        receive.await.map_err(|_| SessionError::Closed)?
+    }
+
+    /// Queries the live `/permissions` diagnostic view for this session.
     /// sandbox status, governance locks, merged effective rules, shadowed warnings, live session
     /// grants, and recent authorization decisions.
     ///

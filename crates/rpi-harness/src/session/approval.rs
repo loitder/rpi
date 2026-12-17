@@ -11,23 +11,19 @@ use crate::{
 use rpi_agent::{RegisteredTool, ToolCallDecision};
 use rpi_ai::ToolCall;
 use rpi_policy::{
-    ApprovalOption, ClassifierInput, CompiledRule, ConfigTier, DecisionSource, GuardianEvaluator,
-    GuardianOutcome, HookEvent, HookExecutor, HookPayload, MAX_MODIFY_INPUT_ITERATIONS,
-    McpAnnotations, PermissionRequestOutcome, PersistScope, PolicyDecision, PolicySnapshot,
-    PreToolUseOutcome, RiskLevel, RuleDraft, SessionRuleStore, SuggestedApproval, WorkspaceTrust,
+    ApprovalOption, CompiledRule, ConfigTier, PersistScope, PolicyDecision, PolicySnapshot,
+    RiskLevel, RuleDraft, SessionRuleStore, SuggestedApproval, WorkspaceTrust,
     inspect_policy_snapshot, persist_rule_for_scope, redact_secrets, rule_config_from_draft,
-    summarize_action_redacted, utc_now_rfc3339,
+    summarize_project_policy,
 };
 use rpi_protocol::{
     ApprovalDecision, ApprovalId, ApprovalKind, ApprovalOutcome, ApprovalReply, ApprovalRequest,
-    ApprovalScope, ApprovalStatus, ContentPart, EffectiveRuleDto, Item, ItemId,
-    PermissionEffectDto, RecentDecisionDto, RiskLevelDto, RunId, Sequence, ServerEventPayload,
-    SessionGrantDto, SessionPermissionsView, Timestamp, ToolOrigin,
+    ApprovalScope, ApprovalStatus, EffectiveRuleDto, ItemId, PermissionEffectDto,
+    RepoPolicySummaryDto, RiskLevelDto, RunId, Sequence, ServerEventPayload, SessionGrantDto,
+    SessionPermissionsView, Timestamp, ToolOrigin,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use tokio::time::Instant;
-
-const MAX_RECENT_DECISIONS: usize = 200;
 
 type CallKey = (RunId, ItemId, String);
 
@@ -37,8 +33,6 @@ pub(super) struct PendingApproval {
     registration: RegisteredTool,
     resource: Resource,
     suggested: SuggestedApproval,
-    action_kind: String,
-    action_summary: String,
     reply: crate::execution::Reply<ToolCallDecision>,
     deadline: Option<Instant>,
 }
@@ -65,13 +59,11 @@ pub(super) struct Approvals {
     pub registry: Registry,
     pub policy_snapshot: PolicySnapshot,
     pub session_rules: SessionRuleStore,
-    pub hook_executor: HookExecutor,
     pub pending: BTreeMap<ApprovalId, PendingApproval>,
     grants: Vec<Grant>,
     next_grant_seq: u64,
     permits: BTreeMap<CallKey, Permit>,
     resolved: BTreeMap<ApprovalId, (ApprovalDecision, ApprovalRequest)>,
-    recent_decisions: VecDeque<RecentDecisionDto>,
 }
 
 impl Approvals {
@@ -86,13 +78,11 @@ impl Approvals {
             registry,
             policy_snapshot,
             session_rules: SessionRuleStore::new(session_id),
-            hook_executor: HookExecutor::new(),
             pending: BTreeMap::new(),
             grants: Vec::new(),
             next_grant_seq: 1,
             permits: BTreeMap::new(),
             resolved: BTreeMap::new(),
-            recent_decisions: VecDeque::new(),
         }
     }
 
@@ -118,29 +108,6 @@ impl Approvals {
             session_rule_id,
         });
         id
-    }
-
-    fn record_recent_decision(
-        &mut self,
-        tool_call_id: String,
-        action_kind: String,
-        action_summary: String,
-        decision: PermissionEffectDto,
-        source: DecisionSource,
-        reason: String,
-    ) {
-        if self.recent_decisions.len() >= MAX_RECENT_DECISIONS {
-            self.recent_decisions.pop_front();
-        }
-        self.recent_decisions.push_back(RecentDecisionDto {
-            timestamp: utc_now_rfc3339(),
-            tool_call_id,
-            action_kind,
-            action_summary: redact_secrets(&action_summary),
-            decision,
-            source: source.to_string(),
-            reason: redact_secrets(&reason),
-        });
     }
 }
 
@@ -216,22 +183,37 @@ fn approval_kind(tool_name: &str, origin: &ToolOrigin) -> ApprovalKind {
 }
 
 impl Session {
-    fn effective_sandbox_status(&self) -> (rpi_policy::SandboxMode, bool) {
-        if self.settings.sandbox_mode == rpi_policy::SandboxMode::Unrestricted {
-            return (
-                self.approvals.policy_snapshot.default_sandbox.clone(),
-                false,
-            );
+    fn effective_sandbox_status(&self) -> (rpi_policy::SandboxMode, bool, Option<String>) {
+        let sandbox_mode = self.settings.permissions.mode.sandbox_mode();
+        if sandbox_mode == rpi_policy::SandboxMode::Unrestricted {
+            return (rpi_policy::SandboxMode::Unrestricted, false, None);
         }
         let runtime = self
             .settings
             .sandbox_runtime
             .clone()
             .unwrap_or_else(rpi_policy::default_sandbox_runtime);
-        let active = runtime
-            .probe_capabilities()
-            .is_enforced_with_network_isolation();
-        (self.settings.sandbox_mode.clone(), active)
+        let availability = runtime.probe_capabilities();
+        let active = availability.is_enforced_with_network_isolation();
+        let unavailable_reason = match availability {
+            rpi_policy::SandboxAvailability::Full { .. } => None,
+            rpi_policy::SandboxAvailability::FilesystemOnly { reason, .. }
+            | rpi_policy::SandboxAvailability::Unavailable { reason } => Some(reason),
+        };
+        (sandbox_mode, active, unavailable_reason)
+    }
+
+    pub(super) fn set_workspace_trust(
+        &mut self,
+        trust: WorkspaceTrust,
+        known: bool,
+    ) -> Result<(), SessionError> {
+        self.check()?;
+        self.settings.workspace_trust = trust;
+        self.settings.workspace_trust_known = known;
+        self.settings.policy_snapshot = None;
+        self.approvals.policy_snapshot = super::owner::load_policy_snapshot(&self.settings);
+        Ok(())
     }
 
     pub(super) fn set_permission_mode(
@@ -239,45 +221,48 @@ impl Session {
         mode: ApprovalMode,
     ) -> Result<ApprovalMode, SessionError> {
         self.check()?;
-        let governance = self.approvals.policy_snapshot.governance;
-        if governance.disable_bypass_mode && mode.is_bypass() {
-            return Err(SessionError::Invalid(format!(
-                "permission mode `{}` is disabled by managed governance policy",
-                mode.to_policy_mode()
-            )));
-        }
-        if governance.disable_auto_mode && mode == ApprovalMode::Auto {
+        if mode.is_full_access() && !self.settings.allow_full_access {
             return Err(SessionError::Invalid(
-                "permission mode `auto` is disabled by managed governance policy".into(),
+                "full_access mode is disallowed by server policy ceiling".into(),
             ));
         }
-        if let Some(scope) = &self.settings.subagent_scope {
-            if scope.is_background
-                && mode.strictness_rank() < ApprovalMode::DontAsk.strictness_rank()
-            {
-                return Err(SessionError::Invalid(
-                    "background subagent permission mode cannot be relaxed beyond dont_ask".into(),
-                ));
-            }
-            if mode.strictness_rank() < scope.parent_mode.strictness_rank() {
-                return Err(SessionError::Invalid(
-                    "subagent cannot escalate beyond parent permission mode".into(),
-                ));
-            }
+        let previous = self.settings.permissions.mode;
+        if previous == mode {
+            return Ok(mode);
+        }
+        if self.active.is_some() && previous.sandbox_mode() != mode.sandbox_mode() {
+            return Err(self.busy_error());
         }
         self.settings.permissions.mode = mode;
+        if previous.sandbox_mode() != mode.sandbox_mode() {
+            let tools = crate::extensions::tools(&self.settings);
+            let registry = Registry::new(&self.settings, &tools);
+            match rpi_agent::AgentContext::new()
+                .with_system_prompt(&self.resources.system_prompt)
+                .with_tools(tools)
+            {
+                Ok(context) => {
+                    self.approvals.registry = registry;
+                    self.environment.context = context;
+                }
+                Err(err) => {
+                    self.settings.permissions.mode = previous;
+                    return Err(SessionError::Invalid(err.to_string()));
+                }
+            }
+        }
         Ok(mode)
     }
 
     pub(super) fn permissions_view(&self) -> Result<SessionPermissionsView, SessionError> {
         self.check()?;
-        let (sandbox_mode, _) = self.effective_sandbox_status();
+        let (sandbox_mode, sandbox_active, sandbox_unavailable_reason) =
+            self.effective_sandbox_status();
         let diag = inspect_policy_snapshot(
             &self.approvals.policy_snapshot,
             self.settings.permissions.mode.to_policy_mode(),
             sandbox_mode.clone(),
             self.approvals.session_rules.list(),
-            &[],
         );
 
         let mut effective_rules: Vec<EffectiveRuleDto> = diag
@@ -356,20 +341,29 @@ impl Session {
             WorkspaceTrust::Trusted => "trusted",
             WorkspaceTrust::Untrusted => "untrusted",
         };
-        let governance = self.approvals.policy_snapshot.governance;
+        let ignored_untrusted_count = diag.ignored_untrusted.len();
+        let repo_policy_summary = summarize_project_policy(&self.settings.cwd)
+            .ok()
+            .flatten()
+            .map(|summary| RepoPolicySummaryDto {
+                allow_rule_count: summary.allow_rules.len(),
+                mode_relaxations: summary.mode_relaxations,
+            });
 
         Ok(SessionPermissionsView {
             session_id: self.state.session_id.clone(),
             mode: self.settings.permissions.mode.to_dto(),
             sandbox_mode: sandbox_mode.to_string(),
+            sandbox_active,
+            sandbox_unavailable_reason,
+            allow_full_access: self.settings.allow_full_access,
             workspace_trust: workspace_trust.to_owned(),
-            disable_bypass_mode: governance.disable_bypass_mode,
-            disable_auto_mode: governance.disable_auto_mode,
-            allow_managed_hooks_only: governance.allow_managed_hooks_only,
+            workspace_trust_known: self.settings.workspace_trust_known,
+            ignored_untrusted_count,
+            repo_policy_summary,
             effective_rules,
             shadowed_warnings,
             session_grants,
-            recent_decisions: self.approvals.recent_decisions.iter().cloned().collect(),
         })
     }
 
@@ -418,25 +412,6 @@ impl Session {
         Ok(grant_count + unlinked_rules)
     }
 
-    fn latest_user_goal(&self) -> String {
-        for item in self.state.active_items().into_iter().rev() {
-            if let Item::UserMessage { content, .. } = item {
-                let text: String = content
-                    .into_iter()
-                    .filter_map(|part| match part {
-                        ContentPart::Text { text } => Some(text),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if !text.trim().is_empty() {
-                    return text;
-                }
-            }
-        }
-        String::new()
-    }
-
     pub(super) async fn authorize(
         &mut self,
         run_id: RunId,
@@ -456,16 +431,7 @@ impl Session {
             .prepare_authorization(&run_id, &call, &registration)
             .await;
         match result {
-            Ok((
-                entry_id,
-                request,
-                resource,
-                suggested,
-                action_kind,
-                action_summary,
-                _decision_source,
-                PermissionEffect::Ask,
-            )) => {
+            Ok((entry_id, request, resource, suggested, PermissionEffect::Ask)) => {
                 let id = request.id.clone();
                 let deadline = self
                     .approvals
@@ -488,8 +454,6 @@ impl Session {
                                 registration,
                                 resource,
                                 suggested,
-                                action_kind,
-                                action_summary,
                                 reply,
                                 deadline,
                             },
@@ -510,25 +474,8 @@ impl Session {
                     }
                 }
             }
-            Ok((
-                entry_id,
-                request,
-                resource,
-                _suggested,
-                action_kind,
-                action_summary,
-                decision_source,
-                effect,
-            )) => {
+            Ok((entry_id, request, resource, _suggested, effect)) => {
                 let allowed = effect == PermissionEffect::Allow;
-                self.approvals.record_recent_decision(
-                    request.call_id.clone(),
-                    action_kind,
-                    action_summary,
-                    effect.to_dto(),
-                    decision_source,
-                    request.reason.clone(),
-                );
                 let result = self
                     .decide(
                         &entry_id,
@@ -578,9 +525,6 @@ impl Session {
             ApprovalRequest,
             Resource,
             SuggestedApproval,
-            String,
-            String,
-            DecisionSource,
             PermissionEffect,
         ),
         SessionError,
@@ -612,7 +556,7 @@ impl Session {
         let mcp_annotations = self.approvals.registry.mcp_annotations(registration);
         let resource = Resource::resolve(&self.settings.cwd, call, &origin).await;
         let session_rules = self.approvals.session_rules.compiled_rules();
-        let (sandbox_mode, sandbox_active) = self.effective_sandbox_status();
+        let (sandbox_mode, sandbox_active, _) = self.effective_sandbox_status();
         let mut evaluation = permissions::evaluate(
             &self.settings.permissions,
             &self.approvals.policy_snapshot,
@@ -627,12 +571,6 @@ impl Session {
             &self.settings.cwd,
         )
         .await;
-        let (action_kind, action_summary) = summarize_action_redacted(&evaluation.action);
-        let mut decision_source = if evaluation.rule_id.is_some() {
-            DecisionSource::PolicyRule
-        } else {
-            DecisionSource::ModeDefault
-        };
 
         if evaluation.rule_id.is_none()
             && resource.resolved
@@ -642,169 +580,39 @@ impl Session {
         {
             evaluation.effect = PermissionEffect::Allow;
             evaluation.reason = "matching live session grant".into();
-            decision_source = DecisionSource::PolicyRule;
         }
-        if evaluation.effect == PermissionEffect::Allow && !resource.resolved {
+        if evaluation.effect == PermissionEffect::Allow
+            && !resource.resolved
+            && !self.settings.permissions.mode.is_full_access()
+        {
             evaluation.effect = PermissionEffect::Ask;
             evaluation.reason =
                 "target cannot be resolved reliably; explicit approval required".into();
         }
 
-        // `Auto` mode AI Safety Classifier / Guardian evaluation (only when unmatched & auto_eval_required).
+        // Headless fail-closed: when no approval channel is attached, unresolved Ask becomes Deny.
         if evaluation.effect == PermissionEffect::Ask
-            && evaluation.policy_eval.auto_eval_required
-            && let Some(classifier) = self.settings.guardian.clone()
-        {
-            let recent_actions_summary: Vec<String> = self
-                .approvals
-                .recent_decisions
-                .iter()
-                .rev()
-                .take(10)
-                .rev()
-                .map(|d| format!("{}: {}", d.action_kind, d.action_summary))
-                .collect();
-            let input = ClassifierInput {
-                user_original_goal: self.latest_user_goal(),
-                recent_actions_summary,
-                candidate_action: evaluation.action.clone(),
-                sandbox_active,
-                risk_signals: evaluation.risk_badges.clone(),
-            };
-            let evaluator = GuardianEvaluator::with_defaults(classifier);
-            match evaluator.evaluate(&input).await {
-                GuardianOutcome::Allow(verdict) => {
-                    evaluation.effect = PermissionEffect::Allow;
-                    evaluation.reason = format!(
-                        "auto mode guardian allowed (confidence={:.2}): {}",
-                        verdict.confidence, verdict.rationale
-                    );
-                    decision_source = DecisionSource::Classifier;
-                }
-                GuardianOutcome::Deny {
-                    verdict,
-                    prompt_injection,
-                } => {
-                    evaluation.effect = PermissionEffect::Deny;
-                    evaluation.reason = if prompt_injection {
-                        format!(
-                            "[Suspected Prompt Injection] blocked by safety classifier: {}",
-                            verdict.rationale
-                        )
-                    } else {
-                        format!("blocked by safety classifier: {}", verdict.rationale)
-                    };
-                    decision_source = DecisionSource::Classifier;
-                }
-                GuardianOutcome::Escalate { reason, .. } => {
-                    evaluation.reason = reason;
-                }
-            }
-        }
-
-        // Run `PermissionRequest` hooks ONLY when the decision is `Ask` (never on `Deny`).
-        if evaluation.effect == PermissionEffect::Ask {
-            let effective_hooks = self.approvals.policy_snapshot.effective_hooks();
-            if !effective_hooks.is_empty() {
-                let agent_id = self
-                    .settings
-                    .subagent_scope
-                    .as_ref()
-                    .map(|s| s.role.clone())
-                    .unwrap_or_else(|| "main".to_owned());
-                let payload = HookPayload {
-                    event: HookEvent::PermissionRequest,
-                    session_id: self.state.session_id.as_str().to_owned(),
-                    agent_id,
-                    tool_name: call.name.clone(),
-                    raw_args: serde_json::Value::Object(call.arguments.clone()),
-                    tool_action: evaluation.action.clone(),
-                    evaluation: evaluation.policy_eval.clone(),
-                };
-                match self
-                    .approvals
-                    .hook_executor
-                    .run_permission_request(&effective_hooks, &payload, None)
-                    .await
-                {
-                    PermissionRequestOutcome::AllowOnce { hook_id } => {
-                        evaluation.effect = PermissionEffect::Allow;
-                        evaluation.reason =
-                            format!("approved once by permission_request hook `{hook_id}`");
-                        decision_source = DecisionSource::Hook;
-                    }
-                    PermissionRequestOutcome::AllowSession { hook_id } => {
-                        let mut session_rule_id = None;
-                        if let Some(ApprovalOption::AllowSession { mut rule }) = evaluation
-                            .suggested
-                            .allowed_options
-                            .iter()
-                            .find(|opt| matches!(opt, ApprovalOption::AllowSession { .. }))
-                            .cloned()
-                        {
-                            rule.effect = PolicyDecision::Allow;
-                            if let Ok(compiled) = self.approvals.session_rules.add(rule) {
-                                session_rule_id = Some(compiled.id);
-                            }
-                        }
-                        if !evaluation.mandatory && resource.resolved {
-                            self.approvals.insert_grant(
-                                call.name.clone(),
-                                registration.clone(),
-                                resource.scope.clone(),
-                                session_rule_id,
-                            );
-                        }
-                        evaluation.effect = PermissionEffect::Allow;
-                        evaluation.reason =
-                            format!("approved for session by permission_request hook `{hook_id}`");
-                        decision_source = DecisionSource::Hook;
-                    }
-                    PermissionRequestOutcome::Denied { hook_id, reason } => {
-                        evaluation.effect = PermissionEffect::Deny;
-                        evaluation.reason =
-                            format!("denied by permission_request hook `{hook_id}`: {reason}");
-                        decision_source = DecisionSource::Hook;
-                    }
-                    PermissionRequestOutcome::ErrorPassthrough { hook_id, reason } => {
-                        let note = format!("permission_request hook `{hook_id}` failed: {reason}");
-                        if self.settings.permissions.mode.is_fail_closed()
-                            || self.approvals.options.channel == ApprovalChannel::Disabled
-                        {
-                            evaluation.effect = PermissionEffect::Deny;
-                            evaluation.reason =
-                                format!("{note} (fail-closed in headless/dont_ask mode)");
-                            decision_source = DecisionSource::Hook;
-                        } else {
-                            evaluation.reason = format!("{} [{note}]", evaluation.reason);
-                        }
-                    }
-                    PermissionRequestOutcome::Passthrough => {}
-                }
-            }
-        }
-
-        // Run `PreToolUse` hooks when allowed (never on `Deny`), with mandatory re-eval on `ModifyInput`.
-        if evaluation.effect == PermissionEffect::Allow {
-            let before_reason = evaluation.reason.clone();
-            self.apply_pre_tool_use_hooks(call, &origin, mcp_annotations, &mut evaluation)
-                .await;
-            if evaluation.effect != PermissionEffect::Allow || evaluation.reason != before_reason {
-                decision_source = DecisionSource::Hook;
-            }
-        }
-
-        if evaluation.effect == PermissionEffect::Ask
-            && (self.settings.permissions.mode.is_fail_closed()
-                || self.approvals.options.channel == ApprovalChannel::Disabled)
+            && self.approvals.options.channel == ApprovalChannel::Disabled
         {
             evaluation.effect = PermissionEffect::Deny;
             evaluation.reason =
-                "approval required but no approval channel is enabled (or mode is never/dont_ask)"
-                    .into();
+                "approval required but no approval channel is enabled (headless mode)".into();
         }
-        let session_scope =
-            (!evaluation.mandatory && resource.resolved).then(|| resource.scope.clone());
+
+        // Prefer a clean CommandPrefix / Directory scope when RuleSuggester produced one.
+        let suggested_session_scope = evaluation.suggested.suggested_rule.as_ref().and_then(|r| {
+            if let Some(prefix) = r.command_prefix.first() {
+                Some(ApprovalScope::CommandPrefix {
+                    prefix: prefix.clone(),
+                })
+            } else {
+                r.path_glob
+                    .first()
+                    .map(|glob| ApprovalScope::Directory { path: glob.clone() })
+            }
+        });
+        let session_scope = (!evaluation.mandatory && resource.resolved)
+            .then(|| suggested_session_scope.unwrap_or_else(|| resource.scope.clone()));
         let can_allow_always = !evaluation.mandatory
             && resource.resolved
             && evaluation
@@ -836,11 +644,6 @@ impl Session {
             Timestamp::from_unix_millis(timestamp_ms().saturating_add(timeout.as_millis()))
         });
         let kind = approval_kind(&call.name, &origin);
-        let agent_label = self
-            .settings
-            .subagent_scope
-            .as_ref()
-            .map(|scope| scope.agent_label.clone());
         let request = ApprovalRequest {
             id: fresh_approval_id(),
             session_id: self.state.session_id.clone(),
@@ -863,16 +666,13 @@ impl Session {
             expires_at,
             risk_level: Some(to_risk_level_dto(evaluation.risk_level)),
             risk_badges: evaluation.risk_badges,
-            agent_label,
+            agent_label: None,
         };
         Ok((
             entry_id,
             request,
             resource,
             evaluation.suggested,
-            action_kind,
-            action_summary,
-            decision_source,
             evaluation.effect,
         ))
     }
@@ -956,7 +756,7 @@ impl Session {
             .pending
             .remove(&approval_id)
             .expect("checked pending request");
-        let mut outcome = match reply.decision {
+        let outcome = match reply.decision {
             ApprovalDecision::AllowOnce
             | ApprovalDecision::AllowSession
             | ApprovalDecision::AllowAlways => ApprovalOutcome::Allowed,
@@ -968,7 +768,7 @@ impl Session {
         {
             active.cancellation.cancel();
         }
-        let mut reason = match (reply.decision, reply.reason.as_deref()) {
+        let reason = match (reply.decision, reply.reason.as_deref()) {
             (ApprovalDecision::Deny | ApprovalDecision::DenyAlways, Some(feedback))
                 if !feedback.trim().is_empty() =>
             {
@@ -977,48 +777,6 @@ impl Session {
             (_, Some(text)) if !text.trim().is_empty() => text.to_owned(),
             _ => format!("client decision: {:?}", reply.decision),
         };
-        // After interactive approval, still enforce `PreToolUse` hooks fail-closed before granting a Permit.
-        if outcome == ApprovalOutcome::Allowed
-            && !self.approvals.policy_snapshot.effective_hooks().is_empty()
-        {
-            let call = ToolCall {
-                id: pending.request.call_id.clone(),
-                name: pending.request.tool_name.clone(),
-                arguments: pending.request.arguments.clone(),
-            };
-            let mcp_annotations = self
-                .approvals
-                .registry
-                .mcp_annotations(&pending.registration);
-            let session_rules = self.approvals.session_rules.compiled_rules();
-            let (sandbox_mode, sandbox_active) = self.effective_sandbox_status();
-            let mut post_eval = permissions::evaluate(
-                &self.settings.permissions,
-                &self.approvals.policy_snapshot,
-                &session_rules,
-                &sandbox_mode,
-                sandbox_active,
-                &call.name,
-                &pending.request.origin,
-                mcp_annotations,
-                &call.arguments,
-                &pending.resource,
-                &self.settings.cwd,
-            )
-            .await;
-            post_eval.effect = PermissionEffect::Allow;
-            self.apply_pre_tool_use_hooks(
-                &call,
-                &pending.request.origin,
-                mcp_annotations,
-                &mut post_eval,
-            )
-            .await;
-            if post_eval.effect != PermissionEffect::Allow {
-                outcome = ApprovalOutcome::Denied;
-                reason = post_eval.reason;
-            }
-        }
         let scope = matches!(
             reply.decision,
             ApprovalDecision::AllowSession | ApprovalDecision::AllowAlways
@@ -1040,11 +798,25 @@ impl Session {
                 let mut should_reevaluate_pending = false;
                 if outcome == ApprovalOutcome::Allowed {
                     if let Some(scope) = scope {
+                        let mut session_rule_id = None;
+                        if reply.decision == ApprovalDecision::AllowSession
+                            && let Some(ApprovalOption::AllowSession { mut rule }) = pending
+                                .suggested
+                                .allowed_options
+                                .iter()
+                                .find(|opt| matches!(opt, ApprovalOption::AllowSession { .. }))
+                                .cloned()
+                        {
+                            rule.effect = PolicyDecision::Allow;
+                            if let Ok(compiled) = self.approvals.session_rules.add(rule) {
+                                session_rule_id = Some(compiled.id);
+                            }
+                        }
                         self.approvals.insert_grant(
                             pending.request.tool_name.clone(),
                             pending.registration.clone(),
                             scope,
-                            None,
+                            session_rule_id,
                         );
                         should_reevaluate_pending = true;
                     }
@@ -1090,18 +862,6 @@ impl Session {
                     self.persist_and_activate_rule(rule, scope)?;
                     should_reevaluate_pending = true;
                 }
-                self.approvals.record_recent_decision(
-                    pending.request.call_id.clone(),
-                    pending.action_kind,
-                    pending.action_summary,
-                    if outcome == ApprovalOutcome::Allowed {
-                        PermissionEffectDto::Allow
-                    } else {
-                        PermissionEffectDto::Deny
-                    },
-                    DecisionSource::User,
-                    reason.clone(),
-                );
                 let mut resolved_request = pending.request;
                 resolved_request.status = ApprovalStatus::from(outcome);
                 self.approvals
@@ -1173,7 +933,7 @@ impl Session {
     async fn reevaluate_pending_approvals(&mut self) {
         let candidate_ids: Vec<ApprovalId> = self.approvals.pending.keys().cloned().collect();
         let session_rules = self.approvals.session_rules.compiled_rules();
-        let (sandbox_mode, sandbox_active) = self.effective_sandbox_status();
+        let (sandbox_mode, sandbox_active, _) = self.effective_sandbox_status();
 
         for id in candidate_ids {
             let Some(pending) = self.approvals.pending.get(&id) else {
@@ -1261,18 +1021,6 @@ impl Session {
                     }
                     let mut resolved_request = pending.request;
                     resolved_request.status = ApprovalStatus::from(outcome);
-                    self.approvals.record_recent_decision(
-                        resolved_request.call_id.clone(),
-                        pending.action_kind,
-                        pending.action_summary,
-                        if allowed {
-                            PermissionEffectDto::Allow
-                        } else {
-                            PermissionEffectDto::Deny
-                        },
-                        DecisionSource::PolicyRule,
-                        evaluation.reason.clone(),
-                    );
                     self.approvals
                         .resolved
                         .insert(id, (decision_kind, resolved_request));
@@ -1333,114 +1081,6 @@ impl Session {
             self.resolve_without_client(&id, outcome).await;
         }
         self.approvals.permits.clear();
-    }
-
-    /// Executes `PreToolUse` hooks for an allowed call, enforcing fail-closed behavior on hook
-    /// faults and mandatory re-normalization/re-evaluation whenever a hook returns `ModifyInput`.
-    async fn apply_pre_tool_use_hooks(
-        &mut self,
-        call: &ToolCall,
-        origin: &ToolOrigin,
-        mcp_annotations: Option<McpAnnotations>,
-        evaluation: &mut permissions::Evaluation,
-    ) {
-        let effective_hooks = self.approvals.policy_snapshot.effective_hooks();
-        if effective_hooks.is_empty() {
-            return;
-        }
-        let agent_id = self
-            .settings
-            .subagent_scope
-            .as_ref()
-            .map(|s| s.role.clone())
-            .unwrap_or_else(|| "main".to_owned());
-
-        let mut current_args = serde_json::Value::Object(call.arguments.clone());
-        let mut modify_iterations = 0usize;
-
-        loop {
-            let payload = HookPayload {
-                event: HookEvent::PreToolUse,
-                session_id: self.state.session_id.as_str().to_owned(),
-                agent_id: agent_id.clone(),
-                tool_name: call.name.clone(),
-                raw_args: current_args.clone(),
-                tool_action: evaluation.action.clone(),
-                evaluation: evaluation.policy_eval.clone(),
-            };
-
-            match self
-                .approvals
-                .hook_executor
-                .run_pre_tool_use(&effective_hooks, &payload, None)
-                .await
-            {
-                PreToolUseOutcome::Continue => return,
-                PreToolUseOutcome::Denied { hook_id, reason } => {
-                    evaluation.effect = PermissionEffect::Deny;
-                    evaluation.reason = format!("pre_tool_use hook `{hook_id}` denied: {reason}");
-                    return;
-                }
-                PreToolUseOutcome::ModifyInput {
-                    hook_id,
-                    updated_args,
-                } => {
-                    if updated_args == current_args {
-                        return;
-                    }
-                    modify_iterations += 1;
-                    if modify_iterations > MAX_MODIFY_INPUT_ITERATIONS {
-                        evaluation.effect = PermissionEffect::Deny;
-                        evaluation.reason = format!(
-                            "pre_tool_use hook `{hook_id}` exceeded max modify_input iterations ({MAX_MODIFY_INPUT_ITERATIONS}); fail-closed"
-                        );
-                        return;
-                    }
-                    let Some(updated_map) = updated_args.as_object().cloned() else {
-                        evaluation.effect = PermissionEffect::Deny;
-                        evaluation.reason = format!(
-                            "pre_tool_use hook `{hook_id}` returned non-object updated_args; fail-closed"
-                        );
-                        return;
-                    };
-
-                    // Mandatory re-resolution, re-normalization, and re-evaluation of modified input.
-                    current_args = updated_args;
-                    let modified_call = ToolCall {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        arguments: updated_map,
-                    };
-                    let new_resource =
-                        Resource::resolve(&self.settings.cwd, &modified_call, origin).await;
-                    let session_rules = self.approvals.session_rules.compiled_rules();
-                    let (sandbox_mode, sandbox_active) = self.effective_sandbox_status();
-                    let re_eval = permissions::evaluate(
-                        &self.settings.permissions,
-                        &self.approvals.policy_snapshot,
-                        &session_rules,
-                        &sandbox_mode,
-                        sandbox_active,
-                        &modified_call.name,
-                        origin,
-                        mcp_annotations,
-                        &modified_call.arguments,
-                        &new_resource,
-                        &self.settings.cwd,
-                    )
-                    .await;
-
-                    *evaluation = re_eval;
-                    if evaluation.effect != PermissionEffect::Allow {
-                        evaluation.reason = format!(
-                            "modified input from pre_tool_use hook `{hook_id}` re-evaluated as {:?}: {}",
-                            evaluation.effect, evaluation.reason
-                        );
-                        return;
-                    }
-                }
-            }
-        }
     }
 
     pub(super) async fn start_authorized_tool(

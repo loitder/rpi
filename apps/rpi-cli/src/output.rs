@@ -130,15 +130,14 @@ pub(crate) fn exit_code(run: &Run) -> ExitCode {
 pub(crate) fn format_command_outcome(outcome: &Outcome) -> anyhow::Result<Vec<String>> {
     let mut lines = Vec::new();
     match outcome {
-        Outcome::ApprovalResponded(id) => {
-            lines.push(format!("Approval {id} resolved."));
-        }
-        Outcome::Started { .. }
+        Outcome::ApprovalResponded
+        | Outcome::Started { .. }
         | Outcome::Steering(_)
         | Outcome::Queued(_)
         | Outcome::Cancelled(_)
         | Outcome::Switched(_)
         | Outcome::Skills(_)
+        | Outcome::PermissionsPanel(_)
         | Outcome::ExitRequested => {}
         Outcome::SessionUpdated(session) => {
             lines.push(format!(
@@ -216,71 +215,11 @@ pub(crate) fn format_command_outcome(outcome: &Outcome) -> anyhow::Result<Vec<St
                 "Compacted context; retained history starts at item {item}."
             ));
         }
-        Outcome::Permissions(view) => {
+        Outcome::PermissionsUpdated(view) => {
             lines.push(format!(
-                "Permissions · session {} · mode: {:?} · sandbox: {} · trust: {}",
-                view.session_id, view.mode, view.sandbox_mode, view.workspace_trust
+                "Permission mode updated to {:?} (sandbox: {}, trust: {}).",
+                view.mode, view.sandbox_mode, view.workspace_trust
             ));
-            let mut locks = Vec::new();
-            if view.disable_bypass_mode {
-                locks.push("disable_bypass_mode");
-            }
-            if view.disable_auto_mode {
-                locks.push("disable_auto_mode");
-            }
-            if view.allow_managed_hooks_only {
-                locks.push("allow_managed_hooks_only");
-            }
-            if !locks.is_empty() {
-                lines.push(format!("  Managed locks: {}", locks.join(", ")));
-            }
-            if view.effective_rules.is_empty() {
-                lines.push("  Effective rules: <none>".into());
-            } else {
-                lines.push(format!(
-                    "  Effective rules ({}):",
-                    view.effective_rules.len()
-                ));
-                for rule in &view.effective_rules {
-                    let shadow = rule
-                        .shadowed_by
-                        .as_deref()
-                        .map(|s| format!(" [shadowed by {s}]"))
-                        .unwrap_or_default();
-                    lines.push(format!(
-                        "    - [{:?}] ({}, p={}) {} — {}{shadow}",
-                        rule.effect, rule.tier, rule.priority, rule.id, rule.summary
-                    ));
-                }
-            }
-            if !view.shadowed_warnings.is_empty() {
-                lines.push(format!(
-                    "  Shadowed warnings ({}):",
-                    view.shadowed_warnings.len()
-                ));
-                for warn in &view.shadowed_warnings {
-                    lines.push(format!("    ! {warn}"));
-                }
-            }
-            if view.session_grants.is_empty() {
-                lines.push("  Session grants: <none>".into());
-            } else {
-                lines.push(format!("  Session grants ({}):", view.session_grants.len()));
-                for grant in &view.session_grants {
-                    lines.push(format!("    - {} · {}", grant.id, grant.summary));
-                }
-            }
-            if !view.recent_decisions.is_empty() {
-                let tail_start = view.recent_decisions.len().saturating_sub(10);
-                let recent = &view.recent_decisions[tail_start..];
-                lines.push(format!("  Recent decisions (last {}):", recent.len()));
-                for dec in recent {
-                    lines.push(format!(
-                        "    - [{:?}/{}/{}] {} — {}",
-                        dec.decision, dec.source, dec.action_kind, dec.action_summary, dec.reason
-                    ));
-                }
-            }
         }
         Outcome::GrantsRevoked {
             grant_id,

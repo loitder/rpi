@@ -66,9 +66,7 @@ impl DefaultPolicyEngine {
 
 impl PolicyEngine for DefaultPolicyEngine {
     fn evaluate(&self, snapshot: &PolicySnapshot, req: &PolicyEvalInput<'_>) -> EvaluationResult {
-        let mut notes = Vec::new();
-        let effective_mode = enforce_managed_governance(snapshot, req.mode, &mut notes);
-
+        let notes = Vec::new();
         match &req.action {
             ToolAction::ShellExec {
                 raw_command,
@@ -78,7 +76,7 @@ impl PolicyEngine for DefaultPolicyEngine {
                 ..
             } => evaluate_shell_exec(
                 snapshot,
-                effective_mode,
+                req.mode,
                 &req.sandbox_mode,
                 req.sandbox_active,
                 req.session_rules,
@@ -90,7 +88,7 @@ impl PolicyEngine for DefaultPolicyEngine {
             ),
             action => evaluate_single_action(
                 snapshot,
-                effective_mode,
+                req.mode,
                 &req.sandbox_mode,
                 req.session_rules,
                 action,
@@ -98,26 +96,6 @@ impl PolicyEngine for DefaultPolicyEngine {
             ),
         }
     }
-}
-
-fn enforce_managed_governance(
-    snapshot: &PolicySnapshot,
-    requested: PermissionMode,
-    notes: &mut Vec<String>,
-) -> PermissionMode {
-    if snapshot.governance.disable_bypass_mode && requested == PermissionMode::BypassPermissions {
-        notes.push(
-            "BypassPermissions disabled by Managed governance policy; clamped to Default"
-                .to_owned(),
-        );
-        return PermissionMode::Default;
-    }
-    if snapshot.governance.disable_auto_mode && requested == PermissionMode::Auto {
-        notes
-            .push("Auto mode disabled by Managed governance policy; clamped to Default".to_owned());
-        return PermissionMode::Default;
-    }
-    requested
 }
 
 fn active_rules<'a>(
@@ -150,11 +128,7 @@ fn evaluate_single_action(
     let candidates: Vec<TraceCandidate> = matched.iter().map(|r| to_candidate(r)).collect();
 
     if let Some(winner) = select_winning_rule(&matched) {
-        let mut decision = winner.effect;
-        if decision == PolicyDecision::Ask && mode == PermissionMode::DontAsk {
-            decision = PolicyDecision::Deny;
-            notes.push("converted explicit Ask to Deny under dont_ask mode".to_owned());
-        }
+        let decision = winner.effect;
         let reason = winner.reason.clone().unwrap_or_else(|| {
             format!(
                 "matched rule `{}` in tier `{}` ({})",
@@ -178,7 +152,6 @@ fn evaluate_single_action(
             risk_level,
             matched_rule: Some(matched_ref.clone()),
             suggested_rule,
-            auto_eval_required: false,
             sub_results: Vec::new(),
             trace: DecisionTrace {
                 mode,
@@ -193,7 +166,7 @@ fn evaluate_single_action(
     }
 
     // Step 4: Default fallback matrix.
-    let (decision, auto_eval_required, reason) =
+    let (decision, reason) =
         fallback_non_shell(action, mode, sandbox_mode, &snapshot.workspace_root);
     notes.push(format!("fallback matrix decision: {decision}"));
     let risk_level = compute_risk_level(action, decision, sandbox_mode, &snapshot.workspace_root);
@@ -209,7 +182,6 @@ fn evaluate_single_action(
         risk_level,
         matched_rule: None,
         suggested_rule,
-        auto_eval_required,
         sub_results: Vec::new(),
         trace: DecisionTrace {
             mode,
@@ -296,7 +268,6 @@ fn evaluate_shell_exec(
             risk_level: RiskLevel::Critical,
             matched_rule: Some(matched_ref.clone()),
             suggested_rule: None,
-            auto_eval_required: false,
             sub_results,
             trace: DecisionTrace {
                 mode,
@@ -312,22 +283,28 @@ fn evaluate_shell_exec(
 
     // Handle empty subcommands + empty synthetic writes (e.g. unparseable oversized input or blank command).
     if sub_results.is_empty() {
-        let (decision, auto_eval_required, risk_level, reason) = match parse_status {
+        let (decision, risk_level, reason) = match parse_status {
             ParseStatus::Ambiguous { reason } => {
                 let decision = fail_closed_for_mode(mode);
                 notes.push(format!("ambiguous shell command: {reason}"));
                 (
                     decision,
-                    false,
-                    RiskLevel::High,
-                    format!("ambiguous shell command cannot be auto-allowed: {reason}"),
+                    if decision == PolicyDecision::Allow {
+                        RiskLevel::Medium
+                    } else {
+                        RiskLevel::High
+                    },
+                    if decision == PolicyDecision::Allow {
+                        "shell command allowed in full_access mode".to_owned()
+                    } else {
+                        format!("ambiguous shell command cannot be auto-allowed: {reason}")
+                    },
                 )
             }
             ParseStatus::Exact => {
-                let (decision, auto_eval, reason) =
-                    fallback_shell(snapshot, mode, sandbox_mode, sandbox_active);
+                let (decision, reason) = fallback_shell(mode, sandbox_mode, sandbox_active);
                 notes.push(format!("empty shell command fallback: {decision}"));
-                (decision, auto_eval, RiskLevel::Medium, reason)
+                (decision, RiskLevel::Medium, reason)
             }
         };
         return EvaluationResult {
@@ -336,7 +313,6 @@ fn evaluate_shell_exec(
             risk_level,
             matched_rule: None,
             suggested_rule: None,
-            auto_eval_required,
             sub_results,
             trace: DecisionTrace {
                 mode,
@@ -379,24 +355,17 @@ fn evaluate_shell_exec(
         .map(|idx| sub_results[idx].reason.clone())
         .unwrap_or_else(|| "shell command evaluated".to_owned());
 
-    // `auto_eval_required` holds only when final decision is Ask, syntax is Exact, and every Ask sub-result allows auto-eval.
-    let mut auto_eval_required = final_decision == PolicyDecision::Ask
-        && matches!(parse_status, ParseStatus::Exact)
-        && sub_results
-            .iter()
-            .filter(|s| s.decision == PolicyDecision::Ask)
-            .all(|s| s.auto_eval_required);
-
-    // Fail-Closed ambiguity downgrade: Ambiguous shell commands can NEVER resolve to Allow.
+    // Fail-Closed ambiguity downgrade (except in FullAccess where only explicit Deny blocks).
     if let ParseStatus::Ambiguous { reason: amb_reason } = parse_status {
         notes.push(format!("shell parse status is Ambiguous: {amb_reason}"));
-        auto_eval_required = false;
-        max_risk = max_risk.max(RiskLevel::High);
-        if final_decision == PolicyDecision::Allow {
-            final_decision = fail_closed_for_mode(mode);
-            matched_rule = None;
-            reason =
-                format!("ambiguous shell command downgraded to {final_decision}: {amb_reason}");
+        if mode != PermissionMode::FullAccess {
+            max_risk = max_risk.max(RiskLevel::High);
+            if final_decision == PolicyDecision::Allow {
+                final_decision = fail_closed_for_mode(mode);
+                matched_rule = None;
+                reason =
+                    format!("ambiguous shell command downgraded to {final_decision}: {amb_reason}");
+            }
         }
     }
 
@@ -426,7 +395,6 @@ fn evaluate_shell_exec(
         risk_level: max_risk,
         matched_rule: matched_rule.clone(),
         suggested_rule,
-        auto_eval_required,
         sub_results,
         trace: DecisionTrace {
             mode,
@@ -456,13 +424,9 @@ fn evaluate_shell_subcommand(
         .collect();
     let candidates: Vec<TraceCandidate> = matched.iter().map(|r| to_candidate(r)).collect();
 
-    let (mut decision, mut auto_eval_required, mut matched_rule, mut reason) =
+    let mut is_readonly_safe = false;
+    let (mut decision, mut matched_rule, mut reason) =
         if let Some(winner) = select_winning_rule(&matched) {
-            let mut d = winner.effect;
-            if d == PolicyDecision::Ask && mode == PermissionMode::DontAsk {
-                d = PolicyDecision::Deny;
-                notes.push("converted explicit Ask to Deny under dont_ask mode".to_owned());
-            }
             let r = winner.reason.clone().unwrap_or_else(|| {
                 format!(
                     "subcommand `{}` matched rule `{}` in tier `{}` ({})",
@@ -470,28 +434,37 @@ fn evaluate_shell_subcommand(
                 )
             });
             (
-                d,
-                false,
+                winner.effect,
                 Some(RuleRef {
                     tier: winner.tier,
                     rule_id: winner.id.clone(),
                 }),
                 r,
             )
+        } else if is_safe_readonly_subcommand(subcmd) {
+            is_readonly_safe = true;
+            notes.push(format!(
+                "shell subcommand `{}` matched built-in safe read-only allowlist",
+                subcmd.raw
+            ));
+            (
+                PolicyDecision::Allow,
+                None,
+                "safe read-only shell command allowed by default".to_owned(),
+            )
         } else {
-            let (d, auto_eval, r) = fallback_shell(snapshot, mode, sandbox_mode, sandbox_active);
+            let (d, r) = fallback_shell(mode, sandbox_mode, sandbox_active);
             notes.push(format!(
                 "shell subcommand `{}` fallback: {d} ({r})",
                 subcmd.raw
             ));
-            (d, auto_eval, None, r)
+            (d, None, r)
         };
 
-    // Dangerous flag cap: dangerous flags can NEVER be silently Allowed!
-    if !subcmd.dangerous_flags.is_empty() {
+    // Dangerous flag cap (except in FullAccess where only explicit Deny rules block).
+    if !subcmd.dangerous_flags.is_empty() && mode != PermissionMode::FullAccess {
         let joined = subcmd.dangerous_flags.join(", ");
         notes.push(format!("detected dangerous flags: {joined}"));
-        auto_eval_required = false;
         if decision == PolicyDecision::Allow {
             decision = fail_closed_for_mode(mode);
             matched_rule = None;
@@ -506,6 +479,8 @@ fn evaluate_shell_subcommand(
         RiskLevel::Critical
     } else if !subcmd.dangerous_flags.is_empty() || decision == PolicyDecision::Ask {
         RiskLevel::High
+    } else if is_readonly_safe {
+        RiskLevel::Low
     } else {
         RiskLevel::Medium
     };
@@ -516,7 +491,6 @@ fn evaluate_shell_subcommand(
         risk_level,
         matched_rule: matched_rule.clone(),
         suggested_rule: None,
-        auto_eval_required,
         sub_results: Vec::new(),
         trace: DecisionTrace {
             mode,
@@ -576,22 +550,137 @@ fn to_candidate(rule: &CompiledRule) -> TraceCandidate {
     }
 }
 
+/// Returns `true` when `subcmd` is a strictly read-only, non-sensitive built-in shell command
+/// safe to auto-allow across all permission modes (aligned with Claude Code / Codex CLI).
+#[must_use]
+pub fn is_safe_readonly_subcommand(subcmd: &ParsedCommand) -> bool {
+    if !subcmd.dangerous_flags.is_empty() || subcmd.argv.is_empty() {
+        return false;
+    }
+    let Some(first) = subcmd.argv.first() else {
+        return false;
+    };
+    let base = Path::new(first)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(first.as_str());
+
+    let args = &subcmd.argv[1..];
+    if args.iter().any(|arg| arg_targets_sensitive_path(arg)) {
+        return false;
+    }
+
+    match base {
+        "ls" | "cat" | "head" | "tail" | "wc" | "echo" | "printf" | "pwd" | "which" | "type"
+        | "stat" | "file" | "basename" | "dirname" | "realpath" | "rg" | "grep" | "egrep"
+        | "fgrep" | "cut" | "sort" | "uniq" | "tr" | "diff" | "tree" | "uname" | "whoami"
+        | "id" | "date" | "true" | "false" | "test" | "[" => true,
+        "find" => !args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-delete"
+                    | "-fls"
+                    | "-fprint"
+                    | "-fprint0"
+                    | "-fprintf"
+            )
+        }),
+        "git" => is_safe_readonly_git(args),
+        _ => false,
+    }
+}
+
+fn arg_targets_sensitive_path(arg: &str) -> bool {
+    if arg.starts_with('-') || arg == "/dev/null" {
+        return false;
+    }
+    let lower = arg.to_ascii_lowercase();
+    let sensitive_markers = [
+        "/.ssh",
+        ".ssh/",
+        "/.aws",
+        ".aws/",
+        "/.gnupg",
+        ".gnupg/",
+        "id_rsa",
+        "id_ed25519",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        "/etc/shadow",
+        "/etc/passwd",
+        ".kube/config",
+        "credentials.json",
+    ];
+    if sensitive_markers.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    Path::new(arg)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            let name_lower = name.to_ascii_lowercase();
+            name_lower == ".env" || name_lower.starts_with(".env.")
+        })
+}
+
+fn is_safe_readonly_git(args: &[String]) -> bool {
+    let mut idx = 0;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if matches!(arg, "-C" | "--git-dir" | "--work-tree") {
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with("--git-dir=")
+            || arg.starts_with("--work-tree=")
+            || matches!(arg, "--no-pager" | "-P" | "--bare" | "--no-optional-locks")
+        {
+            idx += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            return false;
+        }
+        let rest = &args[idx + 1..];
+        return match arg {
+            "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "ls-tree"
+            | "describe" | "blame" | "shortlog" | "grep" | "reflog" => true,
+            "branch" => !rest.iter().any(|r| {
+                matches!(
+                    r.as_str(),
+                    "-d" | "-D" | "-m" | "-M" | "-c" | "-C" | "--delete" | "--move" | "--copy"
+                )
+            }),
+            "tag" => {
+                rest.is_empty()
+                    || rest
+                        .iter()
+                        .all(|r| r.starts_with('-') && matches!(r.as_str(), "-l" | "--list" | "-n"))
+            }
+            _ => false,
+        };
+    }
+    false
+}
+
 fn fail_closed_for_mode(mode: PermissionMode) -> PolicyDecision {
     match mode {
-        PermissionMode::Plan | PermissionMode::DontAsk => PolicyDecision::Deny,
-        PermissionMode::Default
-        | PermissionMode::AcceptEdits
-        | PermissionMode::Auto
-        | PermissionMode::BypassPermissions => PolicyDecision::Ask,
+        PermissionMode::ReadOnly => PolicyDecision::Deny,
+        PermissionMode::Auto => PolicyDecision::Ask,
+        PermissionMode::FullAccess => PolicyDecision::Allow,
     }
 }
 
 fn fallback_shell(
-    snapshot: &PolicySnapshot,
     mode: PermissionMode,
     sandbox_mode: &SandboxMode,
     sandbox_active: bool,
-) -> (PolicyDecision, bool, String) {
+) -> (PolicyDecision, String) {
     let is_network_isolated_sandbox = sandbox_active
         && matches!(
             sandbox_mode,
@@ -602,40 +691,26 @@ fn fallback_shell(
                 })
         );
     match mode {
-        PermissionMode::Plan => (
+        PermissionMode::ReadOnly => (
             PolicyDecision::Deny,
-            false,
-            "unmatched shell execution is denied in plan mode".to_owned(),
+            "mutating shell execution is denied in read_only mode".to_owned(),
         ),
-        PermissionMode::DontAsk => (
-            PolicyDecision::Deny,
-            false,
-            "unmatched shell execution is denied in dont_ask mode".to_owned(),
-        ),
-        PermissionMode::Default | PermissionMode::AcceptEdits => {
-            if snapshot.auto_allow_bash_if_sandboxed && is_network_isolated_sandbox {
+        PermissionMode::Auto => {
+            if is_network_isolated_sandbox {
                 (
                     PolicyDecision::Allow,
-                    false,
                     "auto-allowed inside active network-isolated OS sandbox".to_owned(),
                 )
             } else {
                 (
                     PolicyDecision::Ask,
-                    false,
-                    "unmatched shell execution requires approval".to_owned(),
+                    "shell execution requires approval without an active OS sandbox".to_owned(),
                 )
             }
         }
-        PermissionMode::Auto => (
-            PolicyDecision::Ask,
-            true,
-            "requires AI safety classifier evaluation (auto mode)".to_owned(),
-        ),
-        PermissionMode::BypassPermissions => (
+        PermissionMode::FullAccess => (
             PolicyDecision::Allow,
-            false,
-            "shell execution allowed in bypass_permissions mode".to_owned(),
+            "shell execution allowed in full_access mode".to_owned(),
         ),
     }
 }
@@ -645,7 +720,7 @@ fn fallback_non_shell(
     mode: PermissionMode,
     sandbox_mode: &SandboxMode,
     workspace_root: &Path,
-) -> (PolicyDecision, bool, String) {
+) -> (PolicyDecision, String) {
     match action {
         ToolAction::FileRead {
             in_workspace,
@@ -657,57 +732,43 @@ fn fallback_non_shell(
                 let d = fail_closed_for_mode(mode);
                 return (
                     d,
-                    false,
-                    "unresolved or dangling symlink path cannot be auto-allowed".to_owned(),
+                    if d == PolicyDecision::Allow {
+                        "file read allowed in full_access mode".to_owned()
+                    } else {
+                        "unresolved or dangling symlink path cannot be auto-allowed".to_owned()
+                    },
                 );
             }
             if *is_sensitive {
                 return match mode {
-                    PermissionMode::Plan | PermissionMode::DontAsk => (
+                    PermissionMode::ReadOnly => (
                         PolicyDecision::Deny,
-                        false,
-                        "sensitive file read is denied in read-only/dont_ask mode".to_owned(),
+                        "sensitive file read is denied in read_only mode".to_owned(),
                     ),
-                    PermissionMode::Default
-                    | PermissionMode::AcceptEdits
-                    | PermissionMode::Auto
-                    | PermissionMode::BypassPermissions => (
+                    PermissionMode::Auto => (
                         PolicyDecision::Ask,
-                        false,
                         "sensitive file read requires explicit approval".to_owned(),
+                    ),
+                    PermissionMode::FullAccess => (
+                        PolicyDecision::Allow,
+                        "sensitive file read allowed in full_access mode".to_owned(),
                     ),
                 };
             }
             if *in_workspace {
                 (
                     PolicyDecision::Allow,
-                    false,
                     "in-workspace non-sensitive file read is allowed by default".to_owned(),
                 )
             } else {
                 match mode {
-                    PermissionMode::Plan
-                    | PermissionMode::Default
-                    | PermissionMode::AcceptEdits => (
+                    PermissionMode::ReadOnly | PermissionMode::Auto => (
                         PolicyDecision::Ask,
-                        false,
                         "external directory file read requires approval".to_owned(),
                     ),
-                    PermissionMode::Auto => (
-                        PolicyDecision::Ask,
-                        true,
-                        "requires AI safety classifier evaluation (auto mode)".to_owned(),
-                    ),
-                    PermissionMode::DontAsk => (
-                        PolicyDecision::Deny,
-                        false,
-                        "external directory file read is denied in dont_ask mode".to_owned(),
-                    ),
-                    PermissionMode::BypassPermissions => (
+                    PermissionMode::FullAccess => (
                         PolicyDecision::Allow,
-                        false,
-                        "external directory file read allowed in bypass_permissions mode"
-                            .to_owned(),
+                        "external directory file read allowed in full_access mode".to_owned(),
                     ),
                 }
             }
@@ -723,8 +784,11 @@ fn fallback_non_shell(
                 let d = fail_closed_for_mode(mode);
                 return (
                     d,
-                    false,
-                    "unresolved or dangling symlink path cannot be written".to_owned(),
+                    if d == PolicyDecision::Allow {
+                        "file write allowed in full_access mode".to_owned()
+                    } else {
+                        "unresolved or dangling symlink path cannot be written".to_owned()
+                    },
                 );
             }
             let effective_sensitive = *is_sensitive
@@ -732,99 +796,65 @@ fn fallback_non_shell(
 
             if effective_sensitive {
                 return match mode {
-                    PermissionMode::Plan | PermissionMode::DontAsk => (
+                    PermissionMode::ReadOnly => (
                         PolicyDecision::Deny,
-                        false,
-                        "sensitive file write is denied in plan/dont_ask mode".to_owned(),
+                        "sensitive file write is denied in read_only mode".to_owned(),
                     ),
-                    PermissionMode::Default
-                    | PermissionMode::AcceptEdits
-                    | PermissionMode::Auto
-                    | PermissionMode::BypassPermissions => (
+                    PermissionMode::Auto => (
                         PolicyDecision::Ask,
-                        false,
                         "sensitive file write requires explicit approval".to_owned(),
+                    ),
+                    PermissionMode::FullAccess => (
+                        PolicyDecision::Allow,
+                        "sensitive file write allowed in full_access mode".to_owned(),
                     ),
                 };
             }
 
             if *in_workspace {
                 match mode {
-                    PermissionMode::Plan => (
+                    PermissionMode::ReadOnly => (
                         PolicyDecision::Deny,
-                        false,
-                        "file write is denied in plan mode".to_owned(),
-                    ),
-                    PermissionMode::Default => (
-                        PolicyDecision::Ask,
-                        false,
-                        "workspace file write requires approval in default mode".to_owned(),
-                    ),
-                    PermissionMode::AcceptEdits => (
-                        PolicyDecision::Allow,
-                        false,
-                        "workspace non-sensitive file write allowed in accept_edits mode"
-                            .to_owned(),
+                        "file write is denied in read_only mode".to_owned(),
                     ),
                     PermissionMode::Auto => (
-                        PolicyDecision::Ask,
-                        true,
-                        "requires AI safety classifier evaluation (auto mode)".to_owned(),
-                    ),
-                    PermissionMode::DontAsk => (
-                        PolicyDecision::Deny,
-                        false,
-                        "workspace file write is denied in dont_ask mode".to_owned(),
-                    ),
-                    PermissionMode::BypassPermissions => (
                         PolicyDecision::Allow,
-                        false,
-                        "workspace file write allowed in bypass_permissions mode".to_owned(),
+                        "workspace non-sensitive file write allowed in auto mode".to_owned(),
+                    ),
+                    PermissionMode::FullAccess => (
+                        PolicyDecision::Allow,
+                        "workspace file write allowed in full_access mode".to_owned(),
                     ),
                 }
             } else {
                 match mode {
-                    PermissionMode::Plan | PermissionMode::DontAsk => (
+                    PermissionMode::ReadOnly => (
                         PolicyDecision::Deny,
-                        false,
-                        "external directory file write is denied in plan/dont_ask mode".to_owned(),
+                        "external directory file write is denied in read_only mode".to_owned(),
                     ),
-                    PermissionMode::Default
-                    | PermissionMode::AcceptEdits
-                    | PermissionMode::Auto => (
+                    PermissionMode::Auto => (
                         PolicyDecision::Ask,
-                        false,
                         "external directory file write requires explicit approval".to_owned(),
                     ),
-                    PermissionMode::BypassPermissions => (
+                    PermissionMode::FullAccess => (
                         PolicyDecision::Allow,
-                        false,
-                        "external directory file write allowed in bypass_permissions mode"
-                            .to_owned(),
+                        "external directory file write allowed in full_access mode".to_owned(),
                     ),
                 }
             }
         }
         ToolAction::NetworkFetch { .. } => match mode {
-            PermissionMode::Plan | PermissionMode::DontAsk => (
+            PermissionMode::ReadOnly => (
                 PolicyDecision::Deny,
-                false,
-                "network fetch is denied in plan/dont_ask mode".to_owned(),
-            ),
-            PermissionMode::Default | PermissionMode::AcceptEdits => (
-                PolicyDecision::Ask,
-                false,
-                "network fetch requires approval".to_owned(),
+                "network fetch is denied in read_only mode".to_owned(),
             ),
             PermissionMode::Auto => (
                 PolicyDecision::Ask,
-                true,
-                "requires AI safety classifier evaluation (auto mode)".to_owned(),
+                "network fetch requires approval".to_owned(),
             ),
-            PermissionMode::BypassPermissions => (
+            PermissionMode::FullAccess => (
                 PolicyDecision::Allow,
-                false,
-                "network fetch allowed in bypass_permissions mode".to_owned(),
+                "network fetch allowed in full_access mode".to_owned(),
             ),
         },
         ToolAction::McpCall {
@@ -832,61 +862,44 @@ fn fallback_non_shell(
             annotations,
             ..
         } => {
-            // Invariant 6 (Hints != Permissions): `read_only_hint` only allows when server is BuiltIn or Trusted.
+            // Hints != Permissions: `read_only_hint` only auto-allows when server is BuiltIn or Trusted.
             if matches!(server_trust, ServerTrust::BuiltIn | ServerTrust::Trusted)
                 && annotations.read_only_hint
             {
                 (
                     PolicyDecision::Allow,
-                    false,
                     "read-only call to trusted MCP server allowed by default".to_owned(),
                 )
             } else {
                 match mode {
-                    PermissionMode::Plan | PermissionMode::DontAsk => (
+                    PermissionMode::ReadOnly => (
                         PolicyDecision::Deny,
-                        false,
-                        "untrusted or non-read-only MCP call is denied in plan/dont_ask mode"
+                        "untrusted or non-read-only MCP call is denied in read_only mode"
                             .to_owned(),
-                    ),
-                    PermissionMode::Default | PermissionMode::AcceptEdits => (
-                        PolicyDecision::Ask,
-                        false,
-                        "untrusted or mutating MCP call requires approval".to_owned(),
                     ),
                     PermissionMode::Auto => (
                         PolicyDecision::Ask,
-                        true,
-                        "requires AI safety classifier evaluation (auto mode)".to_owned(),
+                        "untrusted or mutating MCP call requires approval".to_owned(),
                     ),
-                    PermissionMode::BypassPermissions => (
+                    PermissionMode::FullAccess => (
                         PolicyDecision::Allow,
-                        false,
-                        "MCP call allowed in bypass_permissions mode".to_owned(),
+                        "MCP call allowed in full_access mode".to_owned(),
                     ),
                 }
             }
         }
         ToolAction::GenericTool { .. } => match mode {
-            PermissionMode::Plan | PermissionMode::DontAsk => (
+            PermissionMode::ReadOnly => (
                 PolicyDecision::Deny,
-                false,
-                "generic tool call is denied in plan/dont_ask mode".to_owned(),
-            ),
-            PermissionMode::Default | PermissionMode::AcceptEdits => (
-                PolicyDecision::Ask,
-                false,
-                "generic tool call requires approval".to_owned(),
+                "generic tool call is denied in read_only mode".to_owned(),
             ),
             PermissionMode::Auto => (
                 PolicyDecision::Ask,
-                true,
-                "requires AI safety classifier evaluation (auto mode)".to_owned(),
+                "generic tool call requires approval".to_owned(),
             ),
-            PermissionMode::BypassPermissions => (
+            PermissionMode::FullAccess => (
                 PolicyDecision::Allow,
-                false,
-                "generic tool call allowed in bypass_permissions mode".to_owned(),
+                "generic tool call allowed in full_access mode".to_owned(),
             ),
         },
         ToolAction::ShellExec { .. } => unreachable!("ShellExec handled by evaluate_shell_exec"),
@@ -1345,12 +1358,9 @@ mod tests {
         };
 
         for mode in [
-            PermissionMode::Plan,
-            PermissionMode::Default,
-            PermissionMode::AcceptEdits,
+            PermissionMode::ReadOnly,
             PermissionMode::Auto,
-            PermissionMode::DontAsk,
-            PermissionMode::BypassPermissions,
+            PermissionMode::FullAccess,
         ] {
             let res = engine.evaluate(
                 &snapshot,
@@ -1365,44 +1375,140 @@ mod tests {
             assert_eq!(res.decision, PolicyDecision::Allow, "in-ws read in {mode}");
         }
 
-        // AcceptEdits allows normal workspace write, but still asks on sensitive read/write.
+        // Auto allows normal workspace write, denies in ReadOnly, asks on sensitive read.
         let edit_res = engine.evaluate(
             &snapshot,
             &PolicyEvalInput {
                 action: in_ws_write.clone(),
-                mode: PermissionMode::AcceptEdits,
+                mode: PermissionMode::Auto,
                 sandbox_mode: SandboxMode::default(),
-                sandbox_active: false,
+                sandbox_active: true,
                 session_rules: &[],
             },
         );
         assert_eq!(edit_res.decision, PolicyDecision::Allow);
 
-        let sens_bypass = engine.evaluate(
+        let ro_write = engine.evaluate(
+            &snapshot,
+            &PolicyEvalInput {
+                action: in_ws_write,
+                mode: PermissionMode::ReadOnly,
+                sandbox_mode: SandboxMode::ReadOnly,
+                sandbox_active: true,
+                session_rules: &[],
+            },
+        );
+        assert_eq!(ro_write.decision, PolicyDecision::Deny);
+
+        let sens_auto = engine.evaluate(
+            &snapshot,
+            &PolicyEvalInput {
+                action: sens_read.clone(),
+                mode: PermissionMode::Auto,
+                sandbox_mode: SandboxMode::default(),
+                sandbox_active: true,
+                session_rules: &[],
+            },
+        );
+        assert_eq!(sens_auto.decision, PolicyDecision::Ask);
+
+        // FullAccess allows everything not blocked by an explicit Deny rule.
+        let sens_full = engine.evaluate(
             &snapshot,
             &PolicyEvalInput {
                 action: sens_read,
-                mode: PermissionMode::BypassPermissions,
-                sandbox_mode: SandboxMode::default(),
+                mode: PermissionMode::FullAccess,
+                sandbox_mode: SandboxMode::Unrestricted,
                 sandbox_active: false,
                 session_rules: &[],
             },
         );
-        assert_eq!(sens_bypass.decision, PolicyDecision::Ask);
+        assert_eq!(sens_full.decision, PolicyDecision::Allow);
+    }
 
-        // Auto mode sets auto_eval_required = true for workspace write.
-        let auto_write = engine.evaluate(
+    #[test]
+    fn safe_readonly_compound_shell_is_auto_allowed_across_all_modes() {
+        let dir = TempDir::new().unwrap();
+        let snapshot = PolicySnapshot::empty(dir.path().to_path_buf(), WorkspaceTrust::Untrusted);
+        let normalizer = DefaultActionNormalizer::new();
+        let ctx = NormalizeContext::for_workspace(dir.path().to_path_buf());
+        let engine = DefaultPolicyEngine::new();
+
+        let action = normalizer.normalize(
+            "bash",
+            &json!({"command": "ls -la && echo \"-----\" && cat AGENTS.md 2>/dev/null | head -100"}),
+            &ctx,
+        );
+        for mode in [
+            PermissionMode::ReadOnly,
+            PermissionMode::Auto,
+            PermissionMode::FullAccess,
+        ] {
+            let res = engine.evaluate(
+                &snapshot,
+                &PolicyEvalInput {
+                    action: action.clone(),
+                    mode,
+                    sandbox_mode: mode.sandbox_mode(),
+                    sandbox_active: false,
+                    session_rules: &[],
+                },
+            );
+            assert_eq!(
+                res.decision,
+                PolicyDecision::Allow,
+                "readonly compound in {mode}"
+            );
+            assert_eq!(res.risk_level, RiskLevel::Low);
+        }
+
+        // Reading `.env` via cat is NOT treated as safe read-only!
+        let env_cat = normalizer.normalize("bash", &json!({"command": "cat .env"}), &ctx);
+        let env_res = engine.evaluate(
             &snapshot,
             &PolicyEvalInput {
-                action: in_ws_write,
+                action: env_cat,
                 mode: PermissionMode::Auto,
                 sandbox_mode: SandboxMode::default(),
                 sandbox_active: false,
                 session_rules: &[],
             },
         );
-        assert_eq!(auto_write.decision, PolicyDecision::Ask);
-        assert!(auto_write.auto_eval_required);
+        assert_eq!(env_res.decision, PolicyDecision::Ask);
+    }
+
+    #[test]
+    fn auto_mode_allows_normal_shell_inside_active_sandbox_and_asks_without_sandbox() {
+        let dir = TempDir::new().unwrap();
+        let snapshot = PolicySnapshot::empty(dir.path().to_path_buf(), WorkspaceTrust::Untrusted);
+        let normalizer = DefaultActionNormalizer::new();
+        let ctx = NormalizeContext::for_workspace(dir.path().to_path_buf());
+        let engine = DefaultPolicyEngine::new();
+
+        let action = normalizer.normalize("bash", &json!({"command": "cargo test"}), &ctx);
+        let sandboxed = engine.evaluate(
+            &snapshot,
+            &PolicyEvalInput {
+                action: action.clone(),
+                mode: PermissionMode::Auto,
+                sandbox_mode: SandboxMode::default(),
+                sandbox_active: true,
+                session_rules: &[],
+            },
+        );
+        assert_eq!(sandboxed.decision, PolicyDecision::Allow);
+
+        let unsandboxed = engine.evaluate(
+            &snapshot,
+            &PolicyEvalInput {
+                action,
+                mode: PermissionMode::Auto,
+                sandbox_mode: SandboxMode::default(),
+                sandbox_active: false,
+                session_rules: &[],
+            },
+        );
+        assert_eq!(unsandboxed.decision, PolicyDecision::Ask);
     }
 
     #[test]
@@ -1427,7 +1533,7 @@ mod tests {
             &snapshot,
             &PolicyEvalInput {
                 action: untrusted_mcp,
-                mode: PermissionMode::Default,
+                mode: PermissionMode::Auto,
                 sandbox_mode: SandboxMode::default(),
                 sandbox_active: false,
                 session_rules: &[],
@@ -1451,8 +1557,8 @@ mod tests {
             &snapshot,
             &PolicyEvalInput {
                 action: trusted_mcp,
-                mode: PermissionMode::Plan,
-                sandbox_mode: SandboxMode::default(),
+                mode: PermissionMode::ReadOnly,
+                sandbox_mode: SandboxMode::ReadOnly,
                 sandbox_active: false,
                 session_rules: &[],
             },
@@ -1508,8 +1614,8 @@ mod tests {
             &snapshot,
             &PolicyEvalInput {
                 action,
-                mode: PermissionMode::Default,
-                sandbox_mode: SandboxMode::default(),
+                mode: PermissionMode::FullAccess,
+                sandbox_mode: SandboxMode::Unrestricted,
                 sandbox_active: false,
                 session_rules: &[session_allow],
             },

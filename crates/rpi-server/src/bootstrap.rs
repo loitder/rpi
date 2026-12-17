@@ -196,9 +196,9 @@ pub struct ServerSectionConfig {
     /// Explicit allowlist of permitted browser `Origin` headers.
     #[serde(default)]
     pub allowed_origins: Vec<String>,
-    /// Whether clients are permitted to request `auto_approve` mode.
+    /// Whether clients are permitted to request `full_access` mode.
     #[serde(default)]
-    pub allow_auto_approve: bool,
+    pub allow_full_access: bool,
     /// Idle session auto-unload timeout in seconds (`None` disables).
     #[serde(default)]
     pub idle_unload_seconds: Option<u64>,
@@ -211,7 +211,7 @@ impl fmt::Debug for ServerSectionConfig {
             .field("token", &self.token.as_ref().map(|_| "[redacted]"))
             .field("allowed_roots", &self.allowed_roots)
             .field("allowed_origins", &self.allowed_origins)
-            .field("allow_auto_approve", &self.allow_auto_approve)
+            .field("allow_full_access", &self.allow_full_access)
             .field("idle_unload_seconds", &self.idle_unload_seconds)
             .finish()
     }
@@ -234,8 +234,8 @@ pub struct BootstrapOverrides {
     pub allowed_origins: Option<Vec<String>>,
     /// Override for the idle session auto-unload timeout in seconds.
     pub idle_unload_seconds: Option<u64>,
-    /// Override for whether `auto_approve` mode is permitted.
-    pub allow_auto_approve: Option<bool>,
+    /// Override for whether `full_access` mode is permitted.
+    pub allow_full_access: Option<bool>,
 }
 
 impl fmt::Debug for BootstrapOverrides {
@@ -248,7 +248,7 @@ impl fmt::Debug for BootstrapOverrides {
             .field("allowed_roots", &self.allowed_roots)
             .field("allowed_origins", &self.allowed_origins)
             .field("idle_unload_seconds", &self.idle_unload_seconds)
-            .field("allow_auto_approve", &self.allow_auto_approve)
+            .field("allow_full_access", &self.allow_full_access)
             .finish()
     }
 }
@@ -505,9 +505,9 @@ impl ConfigFile {
             .allowed_origins
             .clone()
             .unwrap_or(self.server.allowed_origins);
-        let allow_auto_approve = overrides
-            .allow_auto_approve
-            .unwrap_or(self.server.allow_auto_approve);
+        let allow_full_access = overrides
+            .allow_full_access
+            .unwrap_or(self.server.allow_full_access);
         let idle_timeout = overrides
             .idle_unload_seconds
             .or(self.server.idle_unload_seconds)
@@ -522,8 +522,7 @@ impl ConfigFile {
         server_config.allowed_roots = allowed_roots;
         server_config.policy_ceiling = PolicyCeiling {
             permissions: PermissionOptions::from_dto(&self.defaults.permissions),
-            allow_auto_approve,
-            ..PolicyCeiling::default()
+            allow_full_access,
         };
         if let Some(tools) = self.defaults.builtin_tools {
             server_config.default_builtin_tools = tools;
@@ -868,7 +867,7 @@ mod tests {
                 "contextBudget": 120000,
                 "autoCompact": true,
                 "permissions": {
-                    "mode": "ask",
+                    "mode": "auto",
                     "rules": []
                 },
                 "skillDirectories": []
@@ -879,7 +878,7 @@ mod tests {
                 "token": "${RPI_SERVER_TOKEN}",
                 "allowedRoots": [],
                 "allowedOrigins": [],
-                "allowAutoApprove": false,
+                "allowFullAccess": false,
                 "idleUnloadSeconds": 300
             }
         }"#;

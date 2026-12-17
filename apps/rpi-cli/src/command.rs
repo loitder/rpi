@@ -7,7 +7,7 @@ use crate::{
 use clap::{CommandFactory, Parser, Subcommand};
 use rpi_client::{Client, ListSessionsQuery, PageQuery, TreeItems};
 use rpi_protocol::{
-    ApprovalId, CheckoutRequest, CheckoutResponse, CompactSessionRequest, CompactSessionResponse,
+    CheckoutRequest, CheckoutResponse, CompactSessionRequest, CompactSessionResponse,
     CreateSessionRequest, EnqueueInputRequest, ExpandSkillRequest, ForkSessionRequest,
     Input as ProtocolInput, InputDelivery, ItemId, ModelInfo, OpenSessionRequest,
     PermissionModeDto, ResourceEntry, RunId, Session, SessionId, SessionPermissionsView,
@@ -149,7 +149,7 @@ fn field(text: &str) -> (&str, &str) {
 }
 
 pub(crate) enum Outcome {
-    ApprovalResponded(ApprovalId),
+    ApprovalResponded,
     Started {
         #[allow(dead_code)]
         session_id: SessionId,
@@ -172,7 +172,8 @@ pub(crate) enum Outcome {
         response: Box<CompactSessionResponse>,
     },
     Skills(Vec<ResourceEntry>),
-    Permissions(Box<SessionPermissionsView>),
+    PermissionsPanel(Box<SessionPermissionsView>),
+    PermissionsUpdated(Box<SessionPermissionsView>),
     GrantsRevoked {
         grant_id: Option<String>,
         revoked_count: usize,
@@ -329,7 +330,7 @@ pub(crate) async fn execute(ctx: CommandContext, input: Input) -> anyhow::Result
             return submit(&ctx, expanded.expanded_text).await;
         }
         Slash::Permissions { action } => match action {
-            None => Outcome::Permissions(Box::new(
+            None => Outcome::PermissionsPanel(Box::new(
                 ctx.client.get_session_permissions(&ctx.session_id).await?,
             )),
             Some(PermissionsSubcommand::Mode { mode }) => {
@@ -339,10 +340,11 @@ pub(crate) async fn execute(ctx: CommandContext, input: Input) -> anyhow::Result
                         &ctx.session_id,
                         UpdateSessionPermissionsRequest {
                             mode: Some(PermissionModeDto::from(mode)),
+                            ..UpdateSessionPermissionsRequest::default()
                         },
                     )
                     .await?;
-                Outcome::Permissions(Box::new(updated))
+                Outcome::PermissionsUpdated(Box::new(updated))
             }
             Some(PermissionsSubcommand::Revoke { grant_id }) => {
                 let resp = ctx
@@ -457,7 +459,7 @@ mod tests {
         assert!(Input::parse("/models").is_ok());
         assert!(Input::parse("/sessions").is_ok());
         assert!(Input::parse("/permissions").is_ok());
-        assert!(Input::parse("/permissions mode accept-edits").is_ok());
+        assert!(Input::parse("/permissions mode read-only").is_ok());
         assert!(Input::parse("/permissions revoke grt_1").is_ok());
         assert!(Input::parse("/permissions clear").is_ok());
         assert!(Input::parse("/permissions revoke").is_err());

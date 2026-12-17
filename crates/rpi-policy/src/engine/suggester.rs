@@ -1,13 +1,40 @@
 //! Safe rule suggestion engine (`RuleSuggester`) with No-Wildcard-Persist protection.
 
-use crate::{
-    broker::ApprovalOption,
-    model::{
-        EvaluationResult, ParseStatus, ParsedCommand, PersistScope, PolicyDecision, RuleDraft,
-        ServerTrust, ToolAction,
-    },
+use crate::model::{
+    EvaluationResult, ParseStatus, ParsedCommand, PersistScope, PolicyDecision, RuleDraft,
+    ServerTrust, ToolAction,
 };
+use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+/// One interactive approval option offered to the user for a pending tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ApprovalOption {
+    /// Allow only this single tool invocation.
+    AllowOnce,
+    /// Allow matching actions for the remainder of the current session.
+    AllowSession {
+        /// Rule draft to install into [`crate::SessionRuleStore`].
+        rule: RuleDraft,
+    },
+    /// Persist a matching allow rule to disk (`.rpi/policy.local.toml` or `~/.rpi/policy.toml`).
+    AllowAlways {
+        /// Rule draft to persist atomically.
+        rule: RuleDraft,
+        /// Target persistence tier.
+        scope: PersistScope,
+    },
+    /// Deny this invocation and optionally steer the agent with feedback.
+    DenyOnce,
+    /// Persist a matching deny rule to disk.
+    DenyAlways {
+        /// Rule draft to persist atomically.
+        rule: RuleDraft,
+        /// Target persistence tier.
+        scope: PersistScope,
+    },
+}
 
 /// Commands prohibited from generating broad prefix-based `AllowAlways` persistence rules.
 ///
@@ -65,7 +92,12 @@ impl RuleSuggester {
                 synthetic_writes,
                 parse_status,
                 ..
-            } => suggest_for_shell(subcommands, synthetic_writes, parse_status),
+            } => suggest_for_shell(
+                subcommands,
+                synthetic_writes,
+                parse_status,
+                &evaluation.sub_results,
+            ),
             ToolAction::FileWrite {
                 raw_path,
                 canonical_path,
@@ -207,6 +239,7 @@ fn suggest_for_shell(
     subcommands: &[ParsedCommand],
     synthetic_writes: &[ToolAction],
     parse_status: &ParseStatus,
+    sub_results: &[EvaluationResult],
 ) -> (Option<RuleDraft>, bool, bool, Option<RuleDraft>) {
     // Check deny draft for single exact subcommand if feasible.
     let deny_draft = if subcommands.len() == 1
@@ -234,10 +267,9 @@ fn suggest_for_shell(
     };
 
     // Fail-closed guards: ANY ambiguity, dangerous flag, synthetic redirection write,
-    // compound command, or blacklisted subcommand disables prefix persistence.
+    // or blacklisted subcommand disables prefix persistence.
     if matches!(parse_status, ParseStatus::Ambiguous { .. })
         || subcommands.is_empty()
-        || subcommands.len() > 1
         || !synthetic_writes.is_empty()
         || subcommands
             .iter()
@@ -247,8 +279,25 @@ fn suggest_for_shell(
         return (None, false, false, deny_draft);
     }
 
-    let subcmd = &subcommands[0];
-    let Some(prefix) = extract_safe_command_prefix(&subcmd.argv) else {
+    // For a single command, suggest its prefix; for a compound command where exactly one
+    // subcommand triggered Ask (e.g. `cargo test && echo done`), suggest that subcommand's prefix.
+    let target_subcmd = if subcommands.len() == 1 {
+        &subcommands[0]
+    } else {
+        let asking: Vec<&ParsedCommand> = subcommands
+            .iter()
+            .zip(sub_results.iter())
+            .filter(|(_, res)| res.decision == PolicyDecision::Ask)
+            .map(|(cmd, _)| cmd)
+            .collect();
+        if asking.len() == 1 {
+            asking[0]
+        } else {
+            return (None, false, false, deny_draft);
+        }
+    };
+
+    let Some(prefix) = extract_safe_command_prefix(&target_subcmd.argv) else {
         return (None, false, false, deny_draft);
     };
 
@@ -492,8 +541,8 @@ mod tests {
 
         for (cmd, expected_prefix) in [
             ("cargo test -p rpi-policy", vec!["cargo", "test"]),
+            ("cargo test && echo done", vec!["cargo", "test"]),
             ("npm run lint -- --fix", vec!["npm", "run", "lint"]),
-            ("git status -s", vec!["git", "status"]),
             ("gh pr view 123", vec!["gh", "pr", "view"]),
             (
                 "kubectl get pods -n default",
@@ -505,7 +554,7 @@ mod tests {
                 &snap,
                 &PolicyEvalInput {
                     action: action.clone(),
-                    mode: PermissionMode::Default,
+                    mode: PermissionMode::Auto,
                     sandbox_mode: SandboxMode::default(),
                     sandbox_active: false,
                     session_rules: &[],
@@ -538,7 +587,7 @@ mod tests {
                 &snap,
                 &PolicyEvalInput {
                     action: action.clone(),
-                    mode: PermissionMode::Default,
+                    mode: PermissionMode::Auto,
                     sandbox_mode: SandboxMode::default(),
                     sandbox_active: false,
                     session_rules: &[],
@@ -568,7 +617,7 @@ mod tests {
             &snap,
             &PolicyEvalInput {
                 action: action.clone(),
-                mode: PermissionMode::Default,
+                mode: PermissionMode::Auto,
                 sandbox_mode: SandboxMode::default(),
                 sandbox_active: false,
                 session_rules: &[],

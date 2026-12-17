@@ -33,8 +33,8 @@ pub use options::{
     reasoning_effort_from_level, reasoning_level_from_effort,
 };
 pub use permissions::{
-    ApprovalChannel, ApprovalMode, ApprovalOptions, ModelSafetyClassifier, PermissionEffect,
-    PermissionOptions, PermissionRule, ResourceMatcher, ToolSelector,
+    ApprovalChannel, ApprovalMode, ApprovalOptions, PermissionEffect, PermissionOptions,
+    PermissionRule, ResourceMatcher, ToolSelector,
 };
 pub use projection::{ContextProjection, SessionEntry, SessionTree};
 pub use prompt::PromptSnapshot;

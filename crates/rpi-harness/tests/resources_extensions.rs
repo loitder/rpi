@@ -473,6 +473,6 @@ async fn context_budget_rejects_before_provider_and_preserves_accepted_input() {
 
 fn unrestricted_workspace(cwd: impl Into<std::path::PathBuf>) -> rpi_harness::WorkspaceOptions {
     let mut options = rpi_harness::WorkspaceOptions::new(cwd);
-    options.permissions.mode = rpi_harness::ApprovalMode::AutoApprove;
+    options.permissions.mode = rpi_harness::ApprovalMode::FullAccess;
     options
 }

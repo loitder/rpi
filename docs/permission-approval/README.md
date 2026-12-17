@@ -18,6 +18,7 @@
 | **Phase 3** | [plan-03-os-sandbox.md](./plans/plan-03-os-sandbox.md) | macOS Seatbelt / Linux bwrap+Landlock 硬沙箱、沙箱内低打扰与 Sandbox Expansion 动态提权 | Phase 2 | 可与 Phase 4 并行 | 2 周 | `[x]` 已完成 |
 | **Phase 4** | [plan-04-hooks-mcp-sdk.md](./plans/plan-04-hooks-mcp-sdk.md) | `PreToolUse` / `PermissionRequest` Hook、Managed 锁控、MCP 信任与 Annotations 治理、SDK 回调 | Phase 2 | 可与 Phase 3 并行 | 1–1.5 周 | `[x]` 已完成 |
 | **Phase 5** | [plan-05-guardian-audit.md](./plans/plan-05-guardian-audit.md) | `Auto` 模式 AI 安全分类器（Guardian）、结构化审计日志、`/permissions` 运行时诊断面板 | Phase 3, 4 | — | 1.5–2 周 | `[x]` 已完成 |
+| **Phase 6** | [plan-06-tui-ux.md](./plans/plan-06-tui-ux.md) | TUI 权限与审批交互重构：常驻模式栏与 `Shift+Tab`、规则透明化审批卡、Unified Diff/全屏审阅、防误触、交互式 `/permissions` 面板与失焦通知 | Phase 5 | — | 0.5 周 | `[x]` 已完成 |
 
 ## 依赖与推进路线
 
@@ -28,6 +29,7 @@ flowchart LR
     P2 --> P4["Phase 4\nHook / MCP / SDK"]
     P3 --> P5["Phase 5\nAI 分类器与审计观测"]
     P4 --> P5
+    P5 --> P6["Phase 6\nTUI 权限与审批交互重构"]
 ```
 
 ## 使用建议

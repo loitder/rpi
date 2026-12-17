@@ -1,14 +1,13 @@
 //! Policy introspection diagnostics: merged rule precedence sorting and shadowed-rule detection.
 
 use crate::{
-    audit::logger::PermissionAuditEvent,
-    broker::SessionRuleEntry,
-    config::{CompiledRule, GovernancePolicy, PolicySnapshot},
+    config::{CompiledRule, PolicySnapshot},
     model::{
         ConfigTier, IgnoredRuleEntry, PermissionMode, PolicyDecision, RuleRef, SandboxMode,
         WorkspaceTrust,
     },
     sandbox::{SandboxAvailability, default_sandbox_runtime},
+    session_store::SessionRuleEntry,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -65,18 +64,14 @@ pub struct PermissionsDiagnosticView {
     pub sandbox_availability: SandboxAvailability,
     /// Active [`WorkspaceTrust`] state.
     pub workspace_trust: WorkspaceTrust,
-    /// Active enterprise Managed governance locks.
-    pub governance: GovernancePolicy,
     /// All merged effective rules sorted in exact evaluation precedence order.
     pub effective_rules: Vec<EffectiveRuleSummary>,
     /// Detected shadowed-rule conflicts (for example an `allow` rule covered by a `deny` rule).
     pub shadowed_warnings: Vec<ShadowedRuleWarning>,
-    /// Rules or settings stripped due to `WorkspaceTrust::Untrusted` or governance locks.
+    /// Rules or settings stripped due to `WorkspaceTrust::Untrusted`.
     pub ignored_untrusted: Vec<IgnoredRuleEntry>,
     /// Live in-memory session grants.
     pub session_grants: Vec<SessionGrantSummary>,
-    /// Recent authorization audit decisions.
-    pub recent_decisions: Vec<PermissionAuditEvent>,
 }
 
 /// Formats a concise human-readable selector summary for a [`CompiledRule`].
@@ -126,16 +121,14 @@ pub fn summarize_compiled_rule(rule: &CompiledRule) -> String {
     }
 }
 
-/// Inspects a [`PolicySnapshot`] together with runtime mode, sandbox mode, live session rules,
-/// and recent audit decisions, returning a sorted [`PermissionsDiagnosticView`] with shadowed-rule
-/// conflict warnings.
+/// Inspects a [`PolicySnapshot`] together with runtime mode, sandbox mode, and live session rules,
+/// returning a sorted [`PermissionsDiagnosticView`] with shadowed-rule conflict warnings.
 #[must_use]
 pub fn inspect_policy_snapshot(
     snapshot: &PolicySnapshot,
     mode: PermissionMode,
     sandbox_mode: SandboxMode,
     session_rules: &[SessionRuleEntry],
-    recent_decisions: &[PermissionAuditEvent],
 ) -> PermissionsDiagnosticView {
     let mut combined: Vec<&CompiledRule> = snapshot.rules.iter().collect();
     for entry in session_rules {
@@ -200,20 +193,15 @@ pub fn inspect_policy_snapshot(
 
     let sandbox_availability = default_sandbox_runtime().probe_capabilities();
 
-    let mut ignored_untrusted = snapshot.ignored_untrusted.clone();
-    ignored_untrusted.extend(snapshot.ignored_hooks.iter().cloned());
-
     PermissionsDiagnosticView {
         permission_mode: mode,
         sandbox_mode,
         sandbox_availability,
         workspace_trust: snapshot.workspace_trust,
-        governance: snapshot.governance,
         effective_rules,
         shadowed_warnings,
-        ignored_untrusted,
+        ignored_untrusted: snapshot.ignored_untrusted.clone(),
         session_grants,
-        recent_decisions: recent_decisions.to_vec(),
     }
 }
 
@@ -406,9 +394,9 @@ mod tests {
     fn detects_allow_rule_shadowed_by_higher_priority_deny() {
         let mut snap = PolicySnapshot::empty("/repo".into(), WorkspaceTrust::Trusted);
         let deny = CompiledRule::from_config(
-            ConfigTier::Managed,
+            ConfigTier::UserGlobal,
             &RuleConfig {
-                id: "managed-deny-env".into(),
+                id: "user-deny-env".into(),
                 effect: PolicyDecision::Deny,
                 priority: 100,
                 tool: Some(StringOrVec::Single("file_read".into())),
@@ -450,22 +438,17 @@ mod tests {
         snap.rules.push(allow);
         snap.rules.push(deny);
 
-        let view = inspect_policy_snapshot(
-            &snap,
-            PermissionMode::Default,
-            SandboxMode::default(),
-            &[],
-            &[],
-        );
+        let view =
+            inspect_policy_snapshot(&snap, PermissionMode::Auto, SandboxMode::default(), &[]);
         assert_eq!(view.effective_rules.len(), 2);
-        assert_eq!(view.effective_rules[0].rule_id, "managed-deny-env");
+        assert_eq!(view.effective_rules[0].rule_id, "user-deny-env");
         assert_eq!(view.effective_rules[1].rule_id, "local-allow-env");
         assert_eq!(
             view.effective_rules[1]
                 .shadowed_by
                 .as_ref()
                 .map(|r| r.rule_id.as_str()),
-            Some("managed-deny-env")
+            Some("user-deny-env")
         );
         assert_eq!(view.shadowed_warnings.len(), 1);
     }

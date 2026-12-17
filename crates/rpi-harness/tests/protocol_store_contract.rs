@@ -45,7 +45,7 @@ fn scripted_client(scripts: Vec<Vec<ScriptStep>>) -> (Client, Model, ScriptedAda
 
 fn auto_workspace(cwd: impl Into<std::path::PathBuf>) -> WorkspaceOptions {
     let mut options = WorkspaceOptions::new(cwd);
-    options.permissions.mode = ApprovalMode::AutoApprove;
+    options.permissions.mode = ApprovalMode::FullAccess;
     options
 }
 
@@ -889,7 +889,7 @@ async fn server_ready_metadata_patch_force_close_multimodal_and_approval_contrac
 
     // 4. PermissionsConfigDto conversion + ApprovalKind mapping + approvals()/approval() APIs.
     let dto = PermissionsConfigDto {
-        mode: PermissionModeDto::Ask,
+        mode: PermissionModeDto::Auto,
         rules: vec![PermissionRuleDto {
             id: "ask-bash".into(),
             tool: ToolSelectorDto::Builtin {

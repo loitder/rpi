@@ -72,7 +72,7 @@ rpi session close <SESSION_ID> [--force] [--json]         # 关闭并卸载活�
     "token": "${RPI_SERVER_TOKEN}",
     "allowedRoots": [],
     "allowedOrigins": [],
-    "allowAutoApprove": false,
+    "allowFullAccess": false,
     "idleUnloadSeconds": null
   }
 }

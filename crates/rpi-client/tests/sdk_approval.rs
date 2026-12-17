@@ -13,7 +13,8 @@ use rpi_client::{
 };
 use rpi_protocol::{
     ApprovalDecision, ApprovalReply, ContentPart, CreateSessionRequest, Input, Item, ItemStatus,
-    PermissionModeDto, PermissionsConfigDto, PersistenceMode, RunStatus, StartRunRequest,
+    PermissionEffectDto, PermissionModeDto, PermissionRuleDto, PermissionsConfigDto,
+    PersistenceMode, RunStatus, StartRunRequest, ToolSelectorDto,
 };
 use rpi_server::{
     AuthConfig, AuthToken, BoundAddr, HttpServer, ListenAddr, ModelProfile, ModelRegistry,
@@ -108,8 +109,15 @@ async fn run_sdk_approval_scenario(client: &Client, workspace: &std::path::Path,
             title: Some("sdk-approval".into()),
             persistence: Some(PersistenceMode::Memory),
             permissions: Some(PermissionsConfigDto {
-                mode: PermissionModeDto::Ask,
-                rules: Vec::new(),
+                mode: PermissionModeDto::Auto,
+                rules: vec![PermissionRuleDto {
+                    id: "ask-bash".into(),
+                    tool: ToolSelectorDto::Builtin {
+                        name: "bash".into(),
+                    },
+                    resource: None,
+                    effect: PermissionEffectDto::Ask,
+                }],
             }),
             ..CreateSessionRequest::default()
         })

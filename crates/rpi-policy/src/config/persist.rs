@@ -4,8 +4,8 @@ use crate::{
     config::{
         loader::read_and_parse_policy_file,
         schema::{
-            DefaultsConfig, GovernanceConfig, PolicyFile, RuleConfig, SUPPORTED_POLICY_VERSION,
-            SandboxConfig, SandboxModeName, StringOrVec,
+            DefaultsConfig, PolicyFile, RuleConfig, SUPPORTED_POLICY_VERSION, SandboxConfig,
+            SandboxModeName, StringOrVec,
         },
     },
     error::{PersistError, PolicyConfigError},
@@ -40,18 +40,16 @@ pub struct UntrustedPolicySummary {
     pub policy_path: PathBuf,
     /// Identifiers of `allow` rules declared in the repository-shared policy.
     pub allow_rules: Vec<String>,
-    /// Descriptions of `[[hooks]]` entries declared in the repository-shared policy.
-    pub hooks: Vec<String>,
     /// Descriptions of mode/sandbox/MCP relaxations declared in the repository-shared policy.
     pub mode_relaxations: Vec<String>,
 }
 
 impl UntrustedPolicySummary {
-    /// Returns `true` when the repository policy defines any grant, hook, or relaxation
+    /// Returns `true` when the repository policy defines any grant or relaxation
     /// that requires explicit Workspace Trust before taking effect.
     #[must_use]
     pub fn has_trust_gated_entries(&self) -> bool {
-        !self.allow_rules.is_empty() || !self.hooks.is_empty() || !self.mode_relaxations.is_empty()
+        !self.allow_rules.is_empty() || !self.mode_relaxations.is_empty()
     }
 }
 
@@ -148,9 +146,7 @@ pub fn persist_rule(path: &Path, draft: &RuleDraft) -> Result<RuleConfig, Persis
             version: SUPPORTED_POLICY_VERSION,
             defaults: DefaultsConfig::default(),
             sandbox: SandboxConfig::default(),
-            governance: GovernanceConfig::default(),
             rules: Vec::new(),
-            hooks: Vec::new(),
             mcp_servers: BTreeMap::new(),
         }
     };
@@ -278,13 +274,43 @@ fn matches_local_policy_in_rpi_dir(pattern: &str) -> bool {
     )
 }
 
-/// On-disk TOML representation of trusted canonical workspace roots.
+/// Persisted user decision for a workspace directory in [`WorkspaceTrustStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceTrustDecision {
+    /// Explicitly trusted (exact match or inherited from a trusted ancestor folder).
+    Trusted,
+    /// Explicitly marked untrusted (safe mode) by the user.
+    Untrusted,
+    /// No persisted decision yet; interactive clients may show the onboarding trust gate.
+    Unknown,
+}
+
+impl WorkspaceTrustDecision {
+    /// Converts the store decision into the runtime [`WorkspaceTrust`] gate (fail-closed for [`Self::Unknown`]).
+    #[must_use]
+    pub const fn to_workspace_trust(self) -> WorkspaceTrust {
+        match self {
+            Self::Trusted => WorkspaceTrust::Trusted,
+            Self::Untrusted | Self::Unknown => WorkspaceTrust::Untrusted,
+        }
+    }
+
+    /// Returns `true` when the user has already recorded an explicit decision for this directory.
+    #[must_use]
+    pub const fn is_known(self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+}
+
+/// On-disk TOML representation of trusted and explicitly untrusted canonical workspace roots.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct TrustedWorkspacesFile {
     #[serde(default = "default_trust_version")]
     version: u32,
     #[serde(default)]
     trusted_roots: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    untrusted_roots: Vec<PathBuf>,
 }
 
 const fn default_trust_version() -> u32 {
@@ -322,51 +348,117 @@ impl WorkspaceTrustStore {
         &self.path
     }
 
-    /// Returns [`WorkspaceTrust::Trusted`] if `workspace_root` is recorded in the store,
-    /// or [`WorkspaceTrust::Untrusted`] otherwise (including when the store file does not exist).
+    /// Returns the persisted [`WorkspaceTrustDecision`] for `workspace_root`.
+    ///
+    /// Exact entries in `untrusted_roots` take precedence over inherited ancestor trust,
+    /// allowing users to trust a parent folder (e.g. `~/workspace`) while keeping one
+    /// specific child repository explicitly untrusted.
     #[must_use]
-    pub fn trust_for(&self, workspace_root: &Path) -> WorkspaceTrust {
+    pub fn decision_for(&self, workspace_root: &Path) -> WorkspaceTrustDecision {
         let canonical = canonicalize_best_effort(workspace_root);
         let Ok(file) = self.read_file() else {
-            return WorkspaceTrust::Untrusted;
+            return WorkspaceTrustDecision::Unknown;
         };
         if file
-            .trusted_roots
+            .untrusted_roots
             .iter()
             .any(|stored| canonicalize_best_effort(stored) == canonical)
         {
-            WorkspaceTrust::Trusted
-        } else {
-            WorkspaceTrust::Untrusted
+            return WorkspaceTrustDecision::Untrusted;
         }
+        if file.trusted_roots.iter().any(|stored| {
+            let root = canonicalize_best_effort(stored);
+            canonical == root || canonical.starts_with(&root)
+        }) {
+            return WorkspaceTrustDecision::Trusted;
+        }
+        WorkspaceTrustDecision::Unknown
     }
 
-    /// Atomically updates the trust decision for `workspace_root`.
+    /// Returns [`WorkspaceTrust::Trusted`] if `workspace_root` (or an ancestor) is trusted,
+    /// or [`WorkspaceTrust::Untrusted`] otherwise (fail-closed when undecided or missing).
+    #[must_use]
+    pub fn trust_for(&self, workspace_root: &Path) -> WorkspaceTrust {
+        self.decision_for(workspace_root).to_workspace_trust()
+    }
+
+    /// Atomically updates the persisted trust decision for `workspace_root`.
     pub fn set_trusted(
         &self,
         workspace_root: &Path,
         trust: WorkspaceTrust,
     ) -> Result<(), PersistError> {
         let canonical = canonicalize_best_effort(workspace_root);
-        let mut set: BTreeSet<PathBuf> = self
-            .read_file()?
+        let file = self.read_file()?;
+        let mut trusted: BTreeSet<PathBuf> = file
             .trusted_roots
+            .into_iter()
+            .map(|p| canonicalize_best_effort(&p))
+            .collect();
+        let mut untrusted: BTreeSet<PathBuf> = file
+            .untrusted_roots
             .into_iter()
             .map(|p| canonicalize_best_effort(&p))
             .collect();
 
         match trust {
             WorkspaceTrust::Trusted => {
-                set.insert(canonical);
+                untrusted.remove(&canonical);
+                trusted.insert(canonical);
             }
             WorkspaceTrust::Untrusted => {
-                set.remove(&canonical);
+                trusted.remove(&canonical);
+                untrusted.insert(canonical);
             }
         }
 
+        self.write_sets(trusted, untrusted)
+    }
+
+    /// Atomically trusts the parent directory of `workspace_root` (when the parent is not a
+    /// filesystem root) and clears any explicit untrust override on `workspace_root` itself.
+    ///
+    /// Returns the canonical path that was added to `trusted_roots`.
+    pub fn trust_parent(&self, workspace_root: &Path) -> Result<PathBuf, PersistError> {
+        let canonical = canonicalize_best_effort(workspace_root);
+        let target = canonical
+            .parent()
+            .filter(|parent| parent.parent().is_some())
+            .map_or_else(|| canonical.clone(), Path::to_path_buf);
+
+        let file = self.read_file()?;
+        let mut trusted: BTreeSet<PathBuf> = file
+            .trusted_roots
+            .into_iter()
+            .map(|p| canonicalize_best_effort(&p))
+            .collect();
+        let mut untrusted: BTreeSet<PathBuf> = file
+            .untrusted_roots
+            .into_iter()
+            .map(|p| canonicalize_best_effort(&p))
+            .collect();
+
+        untrusted.remove(&canonical);
+        untrusted.remove(&target);
+        trusted.insert(target.clone());
+        self.write_sets(trusted, untrusted)?;
+        Ok(target)
+    }
+
+    /// Lists all currently trusted canonical workspace roots stored on disk.
+    pub fn trusted_workspaces(&self) -> Result<Vec<PathBuf>, PersistError> {
+        Ok(self.read_file()?.trusted_roots)
+    }
+
+    fn write_sets(
+        &self,
+        trusted: BTreeSet<PathBuf>,
+        untrusted: BTreeSet<PathBuf>,
+    ) -> Result<(), PersistError> {
         let updated = TrustedWorkspacesFile {
             version: SUPPORTED_POLICY_VERSION,
-            trusted_roots: set.into_iter().collect(),
+            trusted_roots: trusted.into_iter().collect(),
+            untrusted_roots: untrusted.into_iter().collect(),
         };
         let serialized =
             toml::to_string_pretty(&updated).map_err(|source| PersistError::TomlSerialize {
@@ -376,16 +468,12 @@ impl WorkspaceTrustStore {
         atomic_write_string(&self.path, &serialized)
     }
 
-    /// Lists all currently trusted canonical workspace roots stored on disk.
-    pub fn trusted_workspaces(&self) -> Result<Vec<PathBuf>, PersistError> {
-        Ok(self.read_file()?.trusted_roots)
-    }
-
     fn read_file(&self) -> Result<TrustedWorkspacesFile, PersistError> {
         if !self.path.exists() {
             return Ok(TrustedWorkspacesFile {
                 version: SUPPORTED_POLICY_VERSION,
                 trusted_roots: Vec::new(),
+                untrusted_roots: Vec::new(),
             });
         }
         let raw = fs::read_to_string(&self.path).map_err(|source| PersistError::Io {
@@ -429,33 +517,14 @@ pub fn summarize_project_policy(
         .map(|rule| rule.id.clone())
         .collect();
 
-    let hooks: Vec<String> = parsed
-        .hooks
-        .iter()
-        .enumerate()
-        .map(|(idx, hook)| {
-            let id = hook.id.clone().unwrap_or_else(|| format!("hook[{idx}]"));
-            if let Some(cmd) = &hook.command {
-                format!("{id} ({}: {})", hook.event, cmd.join(" "))
-            } else if let Some(url) = &hook.url {
-                format!("{id} ({}: {url})", hook.event)
-            } else {
-                format!("{id} ({})", hook.event)
-            }
-        })
-        .collect();
-
     let mut mode_relaxations = Vec::new();
     if let Some(mode) = parsed.defaults.permission_mode
-        && mode.strictness_rank() < PermissionMode::Default.strictness_rank()
+        && mode.strictness_rank() < PermissionMode::Auto.strictness_rank()
     {
         mode_relaxations.push(format!("defaults.permission_mode = \"{mode}\""));
     }
     if let Some(SandboxModeName::Unrestricted) = parsed.defaults.sandbox_mode {
         mode_relaxations.push("defaults.sandbox_mode = \"unrestricted\"".to_owned());
-    }
-    if parsed.sandbox.auto_allow_bash_if_sandboxed {
-        mode_relaxations.push("sandbox.auto_allow_bash_if_sandboxed = true".to_owned());
     }
     if parsed.sandbox.workspace_write.is_some() {
         mode_relaxations.push("sandbox.workspace_write custom overrides".to_owned());
@@ -469,7 +538,6 @@ pub fn summarize_project_policy(
     Ok(Some(UntrustedPolicySummary {
         policy_path,
         allow_rules,
-        hooks,
         mode_relaxations,
     }))
 }
@@ -579,10 +647,43 @@ mod tests {
             .set_trusted(ws.path(), WorkspaceTrust::Untrusted)
             .unwrap();
         assert_eq!(store.trust_for(ws.path()), WorkspaceTrust::Untrusted);
+        assert_eq!(
+            store.decision_for(ws.path()),
+            WorkspaceTrustDecision::Untrusted
+        );
     }
 
     #[test]
-    fn summarize_project_policy_collects_allows_hooks_and_relaxations() {
+    fn workspace_trust_store_supports_parent_inheritance_and_child_override() {
+        let dir = TempDir::new().unwrap();
+        let parent = TempDir::new().unwrap();
+        let repo_a = parent.path().join("repo-a");
+        let repo_b = parent.path().join("repo-b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+
+        let store = WorkspaceTrustStore::with_path(dir.path().join("trusted-workspaces.toml"));
+        assert_eq!(store.decision_for(&repo_a), WorkspaceTrustDecision::Unknown);
+
+        let trusted_root = store.trust_parent(&repo_a).unwrap();
+        assert_eq!(trusted_root, fs::canonicalize(parent.path()).unwrap());
+        assert_eq!(store.decision_for(&repo_a), WorkspaceTrustDecision::Trusted);
+        assert_eq!(store.decision_for(&repo_b), WorkspaceTrustDecision::Trusted);
+
+        // Explicitly untrusting one child overrides inherited parent trust without breaking siblings.
+        store
+            .set_trusted(&repo_b, WorkspaceTrust::Untrusted)
+            .unwrap();
+        assert_eq!(
+            store.decision_for(&repo_b),
+            WorkspaceTrustDecision::Untrusted
+        );
+        assert_eq!(store.trust_for(&repo_b), WorkspaceTrust::Untrusted);
+        assert_eq!(store.decision_for(&repo_a), WorkspaceTrustDecision::Trusted);
+    }
+
+    #[test]
+    fn summarize_project_policy_collects_allows_and_relaxations() {
         let dir = TempDir::new().unwrap();
         assert!(summarize_project_policy(dir.path()).unwrap().is_none());
 
@@ -593,18 +694,13 @@ mod tests {
 version = 1
 
 [defaults]
-permission_mode = "accept_edits"
+permission_mode = "full_access"
 
 [[rules]]
 id = "allow-tests"
 effect = "allow"
 tool = "shell_exec"
 command_prefix = [["cargo", "test"]]
-
-[[hooks]]
-id = "audit-hook"
-event = "pre_tool_use"
-command = ["./hook.sh"]
 "#,
         )
         .unwrap();
@@ -612,12 +708,11 @@ command = ["./hook.sh"]
         let summary = summarize_project_policy(dir.path()).unwrap().unwrap();
         assert!(summary.has_trust_gated_entries());
         assert_eq!(summary.allow_rules, vec!["allow-tests"]);
-        assert_eq!(summary.hooks.len(), 1);
         assert!(
             summary
                 .mode_relaxations
                 .iter()
-                .any(|m| m.contains("accept_edits"))
+                .any(|m| m.contains("full_access"))
         );
     }
 }

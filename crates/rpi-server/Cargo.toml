@@ -14,6 +14,7 @@ http = "1"
 http-body-util = "0.1"
 rpi-ai = { path = "../rpi-ai" }
 rpi-harness = { path = "../rpi-harness" }
+rpi-policy = { path = "../rpi-policy" }
 rpi-protocol = { path = "../rpi-protocol", features = ["openapi"] }
 serde.workspace = true
 serde_json.workspace = true

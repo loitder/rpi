@@ -1,14 +1,10 @@
 //! Headless single-prompt execution (`rpi run`).
 
-use crate::{
-    args::{Approval, RunSubcommand},
-    connect::{self, AutoApprovePolicy},
-    error::CliError,
-    output,
-};
+use crate::{args::RunSubcommand, connect, error::CliError, output};
 use futures::StreamExt;
 use rpi_protocol::{
-    Input, ModelOptionsPatch, PermissionModeDto, ServerEventPayload, StartRunRequest,
+    ApprovalDecision, ApprovalReply, Input, ModelOptionsPatch, PermissionModeDto,
+    ServerEventPayload, StartRunRequest,
 };
 use std::{
     io::{self, IsTerminal, Read},
@@ -18,19 +14,15 @@ use std::{
 pub(crate) async fn run(args: RunSubcommand) -> anyhow::Result<ExitCode> {
     let prompt = resolve_prompt(args.run.prompt, io::stdin().is_terminal(), &mut io::stdin())?;
 
-    let auto_approve = if args.session.approval == Some(Approval::AutoApprove) {
-        AutoApprovePolicy::AllowFromCli
-    } else {
-        AutoApprovePolicy::FromConfig
-    };
-    let conn = connect::connect(&args.connect, auto_approve).await?;
+    let conn = connect::connect(&args.connect).await?;
 
     let result = async {
-        // Non-interactive `rpi run` defaults to fail-closed (`never`) when `--approval` is omitted.
+        // Non-interactive `rpi run` defaults to `read_only` when `--approval` is omitted,
+        // and auto-denies any interactive approval prompts so headless runs fail closed.
         let session = connect::resolve_session(
             &conn.client,
             &args.session,
-            Some(PermissionModeDto::Never),
+            Some(PermissionModeDto::ReadOnly),
             &conn.cwd,
         )
         .await?;
@@ -77,6 +69,21 @@ pub(crate) async fn run(args: RunSubcommand) -> anyhow::Result<ExitCode> {
                                 output::emit_server_event(&event)?;
                             } else {
                                 output::render_run_event_stderr(&event, args.run.verbose);
+                            }
+                            if let ServerEventPayload::ApprovalRequested { ref approval } = event.payload {
+                                let _ = conn
+                                    .client
+                                    .reply_approval(
+                                        &approval.id,
+                                        ApprovalReply {
+                                            decision: ApprovalDecision::Deny,
+                                            reason: Some(
+                                                "non-interactive `rpi run` cannot prompt for approval"
+                                                    .into(),
+                                            ),
+                                        },
+                                    )
+                                    .await;
                             }
                             if let ServerEventPayload::RunCompleted { run } = event.payload
                                 && run.id == run_id

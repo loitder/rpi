@@ -479,6 +479,6 @@ async fn oversized_files_are_rejected_and_exact_edits_preserve_line_endings() {
 
 fn unrestricted_workspace(cwd: impl Into<std::path::PathBuf>) -> rpi_harness::WorkspaceOptions {
     let mut options = rpi_harness::WorkspaceOptions::new(cwd);
-    options.permissions.mode = rpi_harness::ApprovalMode::AutoApprove;
+    options.permissions.mode = rpi_harness::ApprovalMode::FullAccess;
     options
 }

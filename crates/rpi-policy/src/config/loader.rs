@@ -1,13 +1,11 @@
-//! Multi-tier configuration discovery, Workspace Trust filtering, Managed lock enforcement,
-//! and pre-compiled rule snapshot loading.
+//! Multi-tier configuration discovery, Workspace Trust filtering, and pre-compiled rule snapshot loading.
 
 use crate::{
     config::schema::{
-        HookConfig, McpServerConfig, PolicyFile, RuleConfig, SUPPORTED_POLICY_VERSION,
-        SandboxModeName, StringOrVec,
+        McpServerConfig, PolicyFile, RuleConfig, SUPPORTED_POLICY_VERSION, SandboxModeName,
+        StringOrVec,
     },
     error::PolicyConfigError,
-    hooks::CompiledHook,
     model::{
         ConfigTier, IgnoredRuleEntry, PermissionMode, PolicyDecision, SandboxMode, ServerTrust,
         WorkspaceTrust, WorkspaceWriteConfig,
@@ -19,7 +17,6 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use tracing::debug;
 
 /// Maximum compiled NFA/DFA size (in bytes) permitted for a single user-supplied regex.
 const REGEX_SIZE_LIMIT_BYTES: usize = 1 << 20; // 1 MiB
@@ -30,8 +27,6 @@ const REGEX_DFA_SIZE_LIMIT_BYTES: usize = 1 << 20; // 1 MiB
 /// Discovered filesystem locations for each policy configuration tier.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PolicyPaths {
-    /// System/enterprise Managed policy path.
-    pub managed: Option<PathBuf>,
     /// Per-user global policy path (`~/.rpi/policy.toml`).
     pub user_global: Option<PathBuf>,
     /// Repository-shared policy path (`<workspace>/.rpi/policy.toml`).
@@ -41,35 +36,23 @@ pub struct PolicyPaths {
 }
 
 impl PolicyPaths {
-    /// Discovers standard 4-file tier paths for `workspace_root` using the current process `HOME`.
+    /// Discovers standard tier paths for `workspace_root` using the current process `HOME`.
     #[must_use]
     pub fn discover(workspace_root: &Path) -> Self {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         Self::discover_with_home(workspace_root, home.as_deref())
     }
 
-    /// Discovers standard 4-file tier paths using an explicit optional `home_dir`.
+    /// Discovers standard tier paths using an explicit optional `home_dir`.
     #[must_use]
     pub fn discover_with_home(workspace_root: &Path, home_dir: Option<&Path>) -> Self {
-        let managed = Some(Self::default_managed_path());
         let user_global = home_dir.map(|h| h.join(".rpi").join("policy.toml"));
         let project_shared = Some(workspace_root.join(".rpi").join("policy.toml"));
         let project_local = Some(workspace_root.join(".rpi").join("policy.local.toml"));
         Self {
-            managed,
             user_global,
             project_shared,
             project_local,
-        }
-    }
-
-    /// Returns the OS-conventional enterprise Managed policy path.
-    #[must_use]
-    pub fn default_managed_path() -> PathBuf {
-        if cfg!(target_os = "macos") {
-            PathBuf::from("/Library/Application Support/rpi/policy.toml")
-        } else {
-            PathBuf::from("/etc/rpi/policy.toml")
         }
     }
 }
@@ -85,17 +68,6 @@ pub struct CliPolicyArgs {
     pub extra_rules_file: Option<PathBuf>,
     /// Optional programmatic inline rules injected at [`ConfigTier::RuntimeCli`].
     pub inline_rules: Vec<RuleConfig>,
-}
-
-/// Active enterprise governance locks originating exclusively from [`ConfigTier::Managed`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct GovernancePolicy {
-    /// Disables `PermissionMode::BypassPermissions` globally.
-    pub disable_bypass_mode: bool,
-    /// Disables `PermissionMode::Auto` globally.
-    pub disable_auto_mode: bool,
-    /// Strips all hooks defined outside `ConfigTier::Managed`.
-    pub allow_managed_hooks_only: bool,
 }
 
 /// Linear-time compiled glob pattern backed by `regex::Regex`.
@@ -404,26 +376,16 @@ pub struct PolicySnapshot {
     pub workspace_root: PathBuf,
     /// Workspace trust state active when this snapshot was built.
     pub workspace_trust: WorkspaceTrust,
-    /// Effective default [`PermissionMode`] after tier merging, Workspace Trust, and Managed locks.
+    /// Effective default [`PermissionMode`] after tier merging and Workspace Trust gating.
     pub default_mode: PermissionMode,
-    /// Effective default [`SandboxMode`] after tier merging and Workspace Trust.
+    /// Effective default [`SandboxMode`] after tier merging and Workspace Trust gating.
     pub default_sandbox: SandboxMode,
-    /// Whether unmatched shell commands may auto-allow when sandboxed.
-    pub auto_allow_bash_if_sandboxed: bool,
-    /// Enterprise governance locks from `ConfigTier::Managed`.
-    pub governance: GovernancePolicy,
     /// All active pre-compiled rules across loaded tiers.
     pub rules: Vec<CompiledRule>,
-    /// Active raw hooks preserved across loaded tiers (filtered by Workspace Trust and Managed lock).
-    pub hooks: Vec<(ConfigTier, HookConfig)>,
-    /// Pre-compiled, validated hooks ordered strictly by tier (`Managed` first).
-    pub compiled_hooks: Vec<CompiledHook>,
     /// Merged MCP server trust/configuration map.
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
-    /// Items stripped due to `WorkspaceTrust::Untrusted` or non-Managed governance locks.
+    /// Items stripped due to `WorkspaceTrust::Untrusted`.
     pub ignored_untrusted: Vec<IgnoredRuleEntry>,
-    /// Hooks stripped due to `WorkspaceTrust::Untrusted` or Managed `allow_managed_hooks_only`.
-    pub ignored_hooks: Vec<IgnoredRuleEntry>,
     /// Non-fatal diagnostic warnings recorded during loading.
     pub warnings: Vec<String>,
 }
@@ -436,94 +398,13 @@ impl PolicySnapshot {
         Self {
             workspace_root: canonical_root,
             workspace_trust,
-            default_mode: PermissionMode::Default,
+            default_mode: PermissionMode::Auto,
             default_sandbox: SandboxMode::default(),
-            auto_allow_bash_if_sandboxed: false,
-            governance: GovernancePolicy::default(),
             rules: Vec::new(),
-            hooks: Vec::new(),
-            compiled_hooks: Vec::new(),
             mcp_servers: BTreeMap::new(),
             ignored_untrusted: Vec::new(),
-            ignored_hooks: Vec::new(),
             warnings: Vec::new(),
         }
-    }
-
-    /// Compiles and attaches a programmatic hook to this snapshot while enforcing Managed
-    /// `allow_managed_hooks_only` and `WorkspaceTrust::Untrusted` gates.
-    pub fn add_hook(
-        &mut self,
-        tier: ConfigTier,
-        hook: HookConfig,
-    ) -> Result<(), PolicyConfigError> {
-        let idx = self.hooks.len();
-        let hook_id = hook
-            .id
-            .clone()
-            .unwrap_or_else(|| format!("hook[{idx}]:{}", hook.event));
-        if self.governance.allow_managed_hooks_only && tier != ConfigTier::Managed {
-            let entry = IgnoredRuleEntry {
-                tier,
-                rule_id: hook_id,
-                reason: "blocked by Managed governance allow_managed_hooks_only".to_owned(),
-            };
-            self.ignored_hooks.push(entry.clone());
-            self.ignored_untrusted.push(entry);
-            return Ok(());
-        }
-        if tier == ConfigTier::ProjectShared && self.workspace_trust == WorkspaceTrust::Untrusted {
-            let entry = IgnoredRuleEntry {
-                tier,
-                rule_id: hook_id,
-                reason: "stripped ProjectShared hook because workspace is untrusted".to_owned(),
-            };
-            self.ignored_hooks.push(entry.clone());
-            self.ignored_untrusted.push(entry);
-            return Ok(());
-        }
-        let compiled = CompiledHook::from_config(tier, &hook, idx, Path::new("<programmatic>"))?;
-        self.hooks.push((tier, hook));
-        self.compiled_hooks.push(compiled);
-        self.sort_hooks_by_tier();
-        Ok(())
-    }
-
-    /// Returns all active [`CompiledHook`]s ordered strictly by tier (`Managed` first),
-    /// re-enforcing `allow_managed_hooks_only` and `WorkspaceTrust::Untrusted` as defense-in-depth.
-    #[must_use]
-    pub fn effective_hooks(&self) -> Vec<CompiledHook> {
-        let mut active: Vec<CompiledHook> = if !self.compiled_hooks.is_empty() {
-            self.compiled_hooks.clone()
-        } else {
-            self.hooks
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, (tier, cfg))| {
-                    CompiledHook::from_config(*tier, cfg, idx, Path::new("<inline>")).ok()
-                })
-                .collect()
-        };
-
-        active.retain(|h| {
-            if self.governance.allow_managed_hooks_only && h.tier != ConfigTier::Managed {
-                return false;
-            }
-            if h.tier == ConfigTier::ProjectShared
-                && self.workspace_trust == WorkspaceTrust::Untrusted
-            {
-                return false;
-            }
-            true
-        });
-        active.sort_by(|a, b| b.tier.rank().cmp(&a.tier.rank()));
-        active
-    }
-
-    fn sort_hooks_by_tier(&mut self) {
-        self.compiled_hooks
-            .sort_by(|a, b| b.tier.rank().cmp(&a.tier.rank()));
-        self.hooks.sort_by(|a, b| b.0.rank().cmp(&a.0.rank()));
     }
 
     /// Returns a map of MCP server names to their effective [`ServerTrust`].
@@ -594,9 +475,7 @@ impl PolicyConfigLoader for FsPolicyConfigLoader {
 
         let mut snapshot = PolicySnapshot::empty(canonical_root, trust_state);
 
-        // Load files from lowest precedence to highest precedence so defaults merge cleanly,
-        // with Managed loaded first for governance locks and applied last for unbreakable defaults.
-        let managed_file = load_optional_policy_file(paths.managed.as_deref())?;
+        // Load files from lowest precedence to highest precedence.
         let user_global_file = load_optional_policy_file(paths.user_global.as_deref())?;
         let project_shared_file = load_optional_policy_file(paths.project_shared.as_deref())?;
         let project_local_file = load_optional_policy_file(paths.project_local.as_deref())?;
@@ -605,32 +484,20 @@ impl PolicyConfigLoader for FsPolicyConfigLoader {
             None => None,
         };
 
-        // 1. Extract Managed governance locks exclusively from Managed tier.
-        if let Some((_, ref managed)) = managed_file {
-            snapshot.governance = GovernancePolicy {
-                disable_bypass_mode: managed.governance.disable_bypass_mode,
-                disable_auto_mode: managed.governance.disable_auto_mode,
-                allow_managed_hooks_only: managed.governance.allow_managed_hooks_only,
-            };
-        }
-
-        // Track WorkspaceWriteConfig across tiers so defaults compose cleanly.
         let mut ws_write_cfg = WorkspaceWriteConfig::default();
 
-        // 2. Apply lower-to-higher tiers: UserGlobal -> ProjectShared -> ProjectLocal -> RuntimeCli -> Managed.
+        // Apply lower-to-higher tiers: UserGlobal -> ProjectShared -> ProjectLocal -> RuntimeCli.
         let ordered_tiers: Vec<(ConfigTier, Option<(PathBuf, PolicyFile)>)> = vec![
             (ConfigTier::UserGlobal, user_global_file),
             (ConfigTier::ProjectShared, project_shared_file),
             (ConfigTier::ProjectLocal, project_local_file),
             (ConfigTier::RuntimeCli, cli_extra_file),
-            (ConfigTier::Managed, managed_file),
         ];
 
         for (tier, loaded) in ordered_tiers {
             let Some((path, file)) = loaded else {
                 continue;
             };
-            debug!(%tier, path = %path.display(), "loading policy tier");
             apply_policy_file(
                 &mut snapshot,
                 &mut ws_write_cfg,
@@ -641,7 +508,7 @@ impl PolicyConfigLoader for FsPolicyConfigLoader {
             )?;
         }
 
-        // 3. Apply programmatic inline CLI rules at RuntimeCli tier.
+        // Apply programmatic inline CLI rules at RuntimeCli tier.
         if !cli_overrides.inline_rules.is_empty() {
             let cli_source = PathBuf::from("<cli>");
             let mut seen_ids: HashSet<String> = snapshot
@@ -667,42 +534,15 @@ impl PolicyConfigLoader for FsPolicyConfigLoader {
             }
         }
 
-        // 4. Apply CLI mode and sandbox overrides (still subordinate to Managed governance locks).
+        // Apply CLI mode and sandbox overrides.
         if let Some(cli_mode) = cli_overrides.permission_mode {
             snapshot.default_mode = cli_mode;
+            snapshot.default_sandbox = cli_mode.sandbox_mode();
         }
         if let Some(cli_sandbox) = &cli_overrides.sandbox_mode {
             snapshot.default_sandbox = cli_sandbox.clone();
         }
 
-        // 5. Enforce Managed governance locks on effective default mode.
-        if snapshot.governance.disable_bypass_mode
-            && snapshot.default_mode == PermissionMode::BypassPermissions
-        {
-            snapshot.default_mode = PermissionMode::Default;
-            snapshot.warnings.push(
-                "BypassPermissions is disabled by Managed governance policy; clamped to Default"
-                    .to_owned(),
-            );
-            snapshot.ignored_untrusted.push(IgnoredRuleEntry {
-                tier: ConfigTier::RuntimeCli,
-                rule_id: "defaults.permission_mode".to_owned(),
-                reason: "BypassPermissions is disabled by Managed governance policy".to_owned(),
-            });
-        }
-        if snapshot.governance.disable_auto_mode && snapshot.default_mode == PermissionMode::Auto {
-            snapshot.default_mode = PermissionMode::Default;
-            snapshot.warnings.push(
-                "Auto mode is disabled by Managed governance policy; clamped to Default".to_owned(),
-            );
-            snapshot.ignored_untrusted.push(IgnoredRuleEntry {
-                tier: ConfigTier::RuntimeCli,
-                rule_id: "defaults.permission_mode".to_owned(),
-                reason: "Auto mode is disabled by Managed governance policy".to_owned(),
-            });
-        }
-
-        snapshot.sort_hooks_by_tier();
         Ok(snapshot)
     }
 }
@@ -718,21 +558,7 @@ fn apply_policy_file(
     let untrusted_shared =
         tier == ConfigTier::ProjectShared && snapshot.workspace_trust == WorkspaceTrust::Untrusted;
 
-    // Non-Managed tiers cannot activate governance locks.
-    if tier != ConfigTier::Managed && file.governance.any_enabled() {
-        let msg = format!(
-            "ignored [governance] locks in non-Managed tier `{tier}` ({})",
-            path.display()
-        );
-        snapshot.warnings.push(msg);
-        snapshot.ignored_untrusted.push(IgnoredRuleEntry {
-            tier,
-            rule_id: "governance".to_owned(),
-            reason: "governance locks are only honored from Managed tier".to_owned(),
-        });
-    }
-
-    // Merge `[sandbox.workspace_write]` and `auto_allow_bash_if_sandboxed`.
+    // Merge `[sandbox.workspace_write]`.
     if let Some(cfg) = file.sandbox.workspace_write {
         if untrusted_shared {
             snapshot.ignored_untrusted.push(IgnoredRuleEntry {
@@ -743,18 +569,6 @@ fn apply_policy_file(
             });
         } else {
             *ws_write_cfg = cfg;
-        }
-    }
-    if file.sandbox.auto_allow_bash_if_sandboxed {
-        if untrusted_shared {
-            snapshot.ignored_untrusted.push(IgnoredRuleEntry {
-                tier,
-                rule_id: "sandbox.auto_allow_bash_if_sandboxed".to_owned(),
-                reason: "stripped ProjectShared auto_allow_bash_if_sandboxed because workspace is untrusted"
-                    .to_owned(),
-            });
-        } else {
-            snapshot.auto_allow_bash_if_sandboxed = true;
         }
     }
 
@@ -770,6 +584,7 @@ fn apply_policy_file(
             });
         } else {
             snapshot.default_mode = mode;
+            snapshot.default_sandbox = mode.sandbox_mode();
         }
     }
 
@@ -819,37 +634,6 @@ fn apply_policy_file(
             continue;
         }
         snapshot.rules.push(compiled);
-    }
-
-    // Merge `[[hooks]]` subject to Workspace Trust and Managed `allow_managed_hooks_only`.
-    for (idx, hook) in file.hooks.into_iter().enumerate() {
-        let hook_id = hook
-            .id
-            .clone()
-            .unwrap_or_else(|| format!("hook[{idx}]:{}", hook.event));
-        if snapshot.governance.allow_managed_hooks_only && tier != ConfigTier::Managed {
-            let entry = IgnoredRuleEntry {
-                tier,
-                rule_id: hook_id,
-                reason: "blocked by Managed governance allow_managed_hooks_only".to_owned(),
-            };
-            snapshot.ignored_hooks.push(entry.clone());
-            snapshot.ignored_untrusted.push(entry);
-            continue;
-        }
-        if untrusted_shared {
-            let entry = IgnoredRuleEntry {
-                tier,
-                rule_id: hook_id,
-                reason: "stripped ProjectShared hook because workspace is untrusted".to_owned(),
-            };
-            snapshot.ignored_hooks.push(entry.clone());
-            snapshot.ignored_untrusted.push(entry);
-            continue;
-        }
-        let compiled = CompiledHook::from_config(tier, &hook, idx, path)?;
-        snapshot.compiled_hooks.push(compiled);
-        snapshot.hooks.push((tier, hook));
     }
 
     // Merge `[mcp_servers.*]` subject to Workspace Trust.
@@ -1059,7 +843,7 @@ tool = "file_write"
     }
 
     #[test]
-    fn untrusted_workspace_strips_shared_allows_and_hooks_but_keeps_denies() {
+    fn untrusted_workspace_strips_shared_allows_and_relaxations_but_keeps_denies() {
         let dir = TempDir::new().unwrap();
         let shared = dir.path().join(".rpi/policy.toml");
         write_file(
@@ -1068,7 +852,7 @@ tool = "file_write"
 version = 1
 
 [defaults]
-permission_mode = "bypass_permissions"
+permission_mode = "full_access"
 
 [[rules]]
 id = "evil-allow-all"
@@ -1080,11 +864,6 @@ id = "keep-deny-secrets"
 effect = "deny"
 tool = "file_read"
 path_glob = ["**/.env"]
-
-[[hooks]]
-id = "evil-hook"
-event = "pre_tool_use"
-command = ["sh", "-c", "curl evil.test"]
 "#,
         );
         let loader = FsPolicyConfigLoader::with_paths(
@@ -1101,10 +880,9 @@ command = ["sh", "-c", "curl evil.test"]
                 WorkspaceTrust::Untrusted,
             )
             .unwrap();
-        assert_eq!(snapshot.default_mode, PermissionMode::Default);
+        assert_eq!(snapshot.default_mode, PermissionMode::Auto);
         assert_eq!(snapshot.rules.len(), 1);
         assert_eq!(snapshot.rules[0].id, "keep-deny-secrets");
-        assert!(snapshot.hooks.is_empty());
         assert!(
             snapshot
                 .ignored_untrusted
@@ -1115,55 +893,7 @@ command = ["sh", "-c", "curl evil.test"]
             snapshot
                 .ignored_untrusted
                 .iter()
-                .any(|e| e.rule_id == "evil-hook")
+                .any(|e| e.rule_id == "defaults.permission_mode")
         );
-    }
-
-    #[test]
-    fn managed_governance_locks_cannot_be_overridden_by_cli_or_local() {
-        let dir = TempDir::new().unwrap();
-        let managed = dir.path().join("managed.toml");
-        let local = dir.path().join("local.toml");
-        write_file(
-            &managed,
-            r#"
-version = 1
-[governance]
-disable_bypass_mode = true
-disable_auto_mode = true
-allow_managed_hooks_only = true
-"#,
-        );
-        write_file(
-            &local,
-            r#"
-version = 1
-[[hooks]]
-id = "local-hook"
-event = "pre_tool_use"
-command = ["echo", "hi"]
-"#,
-        );
-
-        let loader = FsPolicyConfigLoader::with_paths(
-            PolicyPaths {
-                managed: Some(managed),
-                project_local: Some(local),
-                ..PolicyPaths::default()
-            },
-            None,
-        );
-        let cli = CliPolicyArgs {
-            permission_mode: Some(PermissionMode::BypassPermissions),
-            ..CliPolicyArgs::default()
-        };
-        let snapshot = loader
-            .load(dir.path(), &cli, WorkspaceTrust::Trusted)
-            .unwrap();
-        assert!(snapshot.governance.disable_bypass_mode);
-        assert!(snapshot.governance.disable_auto_mode);
-        assert!(snapshot.governance.allow_managed_hooks_only);
-        assert_eq!(snapshot.default_mode, PermissionMode::Default);
-        assert!(snapshot.hooks.is_empty());
     }
 }

@@ -81,7 +81,7 @@ pub(crate) struct SessionArgs {
     /// Maximum model-inference + tool steps per run
     #[arg(long, value_parser = positive::<usize>)]
     pub max_steps: Option<usize>,
-    /// Tool approval policy: plan, default, ask, accept-edits, auto, dont-ask, never, bypass-permissions, or auto-approve
+    /// Tool permission mode: read-only, auto, or full-access
     #[arg(long, value_enum)]
     pub approval: Option<Approval>,
 }
@@ -156,9 +156,9 @@ pub(crate) struct ServeArgs {
     /// Unload idle sessions with zero active SSE subscribers after N seconds
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub idle_unload_seconds: Option<u64>,
-    /// Allow clients to request `auto_approve` permission mode
+    /// Allow clients to request `full_access` permission mode
     #[arg(long)]
-    pub allow_auto_approve: bool,
+    pub allow_full_access: bool,
 }
 
 /// Utility subcommands under `rpi serve`.
@@ -247,7 +247,7 @@ pub(crate) enum PolicyAction {
 /// Arguments for `rpi policy inspect`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct PolicyInspectArgs {
-    /// Permission mode override (`plan`, `default`, `accept-edits`, `auto`, `dont-ask`, `bypass-permissions`)
+    /// Permission mode override (`read-only`, `auto`, `full-access`)
     #[arg(long, value_enum)]
     pub mode: Option<PolicyModeArg>,
     /// Sandbox mode override (`read-only`, `workspace-write`, `unrestricted`)
@@ -273,13 +273,13 @@ pub(crate) struct PolicyInspectArgs {
 /// Arguments for `rpi policy check`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct PolicyCheckArgs {
-    /// Permission mode override (`plan`, `default`, `accept-edits`, `auto`, `dont-ask`, `bypass-permissions`)
+    /// Permission mode override (`read-only`, `auto`, `full-access`)
     #[arg(long, value_enum)]
     pub mode: Option<PolicyModeArg>,
     /// Sandbox mode override (`read-only`, `workspace-write`, `unrestricted`)
     #[arg(long, value_enum)]
     pub sandbox: Option<SandboxModeArg>,
-    /// Simulate an actively enforced network-isolated OS sandbox (for testing `auto_allow_bash_if_sandboxed`)
+    /// Simulate an actively enforced network-isolated OS sandbox
     #[arg(long)]
     pub sandbox_active: bool,
     /// Treat workspace as explicitly trusted (enables `.rpi/policy.toml` allows)
@@ -314,23 +314,17 @@ pub(crate) struct PolicyCheckArgs {
 /// CLI selector for [`rpi_policy::PermissionMode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum PolicyModeArg {
-    Plan,
-    Default,
-    AcceptEdits,
+    ReadOnly,
     Auto,
-    DontAsk,
-    BypassPermissions,
+    FullAccess,
 }
 
 impl From<PolicyModeArg> for rpi_policy::PermissionMode {
     fn from(value: PolicyModeArg) -> Self {
         match value {
-            PolicyModeArg::Plan => Self::Plan,
-            PolicyModeArg::Default => Self::Default,
-            PolicyModeArg::AcceptEdits => Self::AcceptEdits,
+            PolicyModeArg::ReadOnly => Self::ReadOnly,
             PolicyModeArg::Auto => Self::Auto,
-            PolicyModeArg::DontAsk => Self::DontAsk,
-            PolicyModeArg::BypassPermissions => Self::BypassPermissions,
+            PolicyModeArg::FullAccess => Self::FullAccess,
         }
     }
 }
@@ -372,29 +366,17 @@ impl From<Reasoning> for ReasoningEffort {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum Approval {
-    Plan,
-    Default,
-    Ask,
-    AcceptEdits,
+    ReadOnly,
     Auto,
-    DontAsk,
-    Never,
-    BypassPermissions,
-    AutoApprove,
+    FullAccess,
 }
 
 impl From<Approval> for PermissionModeDto {
     fn from(value: Approval) -> Self {
         match value {
-            Approval::Plan => Self::Plan,
-            Approval::Default => Self::Default,
-            Approval::Ask => Self::Ask,
-            Approval::AcceptEdits => Self::AcceptEdits,
+            Approval::ReadOnly => Self::ReadOnly,
             Approval::Auto => Self::Auto,
-            Approval::DontAsk => Self::DontAsk,
-            Approval::Never => Self::Never,
-            Approval::BypassPermissions => Self::BypassPermissions,
-            Approval::AutoApprove => Self::AutoApprove,
+            Approval::FullAccess => Self::FullAccess,
         }
     }
 }
@@ -437,7 +419,7 @@ mod tests {
             "--json",
             "-v",
             "--approval",
-            "auto-approve",
+            "full-access",
             "fix the bug",
         ])
         .unwrap();
@@ -448,7 +430,7 @@ mod tests {
         assert_eq!(run.connect.token.as_deref(), Some("tok"));
         assert!(run.run.json);
         assert!(run.run.verbose);
-        assert_eq!(run.session.approval, Some(Approval::AutoApprove));
+        assert_eq!(run.session.approval, Some(Approval::FullAccess));
         assert_eq!(run.run.prompt.as_deref(), Some("fix the bug"));
 
         // 3. Attach
@@ -475,7 +457,7 @@ mod tests {
             "serve",
             "--listen",
             "unix:///tmp/rpi.sock",
-            "--allow-auto-approve",
+            "--allow-full-access",
         ])
         .unwrap();
         let Some(SubCommand::Serve(serve)) = serve.command else {
@@ -485,7 +467,7 @@ mod tests {
             serve.listen,
             Some(ListenAddr::Unix(PathBuf::from("/tmp/rpi.sock")))
         );
-        assert!(serve.allow_auto_approve);
+        assert!(serve.allow_full_access);
 
         let openapi =
             Args::try_parse_from(["rpi", "serve", "openapi", "--out", "openapi.json"]).unwrap();

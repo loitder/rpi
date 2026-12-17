@@ -12,13 +12,14 @@ use rpi_protocol::{
     ListMeta, ListPage, MessagePhase, ModelCapabilitiesDto, ModelInfo, ModelOptionsPatch,
     OpenSessionRequest, OpenSessionResponse, PermissionEffectDto, PermissionModeDto,
     PermissionRuleDto, PermissionsConfigDto, PersistenceMode, PublicConfig, ReadyResponse,
-    ReasoningEffort, RecentDecisionDto, RecoverySummary, RequiredAction, ResourceEntry,
+    ReasoningEffort, RecoverySummary, RepoPolicySummaryDto, RequiredAction, ResourceEntry,
     ResourceMatcherDto, ResyncReason, RevokeGrantResponse, RiskLevelDto, Run, RunId, RunStatus,
     Sequence, ServerEvent, ServerEventPayload, ServerInfo, Session, SessionCloseReason,
     SessionGrantDto, SessionId, SessionModelRef, SessionPermissionsView, SessionResources,
     SessionScopeFilter, SessionStatus, SessionTreeNode, SessionTreeView, SortOrder,
     StartRunRequest, StepFinishReason, StepStatus, StepSummary, Timestamp, ToolDeclaration,
     ToolOrigin, ToolSelectorDto, UpdateSessionPermissionsRequest, UpdateSessionRequest, Usage,
+    WorkspaceTrustActionDto,
 };
 use utoipa::{
     Modify, OpenApi,
@@ -161,8 +162,8 @@ impl Modify for BearerSecurityAddon {
         PublicConfig,
         ReadyResponse,
         ReasoningEffort,
-        RecentDecisionDto,
         RecoverySummary,
+        RepoPolicySummaryDto,
         RequiredAction,
         ResourceEntry,
         ResourceMatcherDto,
@@ -199,6 +200,7 @@ impl Modify for BearerSecurityAddon {
         UpdateSessionPermissionsRequest,
         UpdateSessionRequest,
         Usage,
+        WorkspaceTrustActionDto,
     ))
 )]
 pub struct ApiDoc;

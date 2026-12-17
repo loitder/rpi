@@ -1126,7 +1126,7 @@ fn api_dtos_tree_and_resources_round_trip_in_camel_case() {
             reasoning: Some(ReasoningEffort::High),
         }),
         permissions: Some(PermissionsConfigDto {
-            mode: PermissionModeDto::Ask,
+            mode: PermissionModeDto::Auto,
             rules: vec![PermissionRuleDto {
                 id: "allow-read".into(),
                 tool: ToolSelectorDto::Builtin {
@@ -1201,7 +1201,7 @@ fn api_dtos_tree_and_resources_round_trip_in_camel_case() {
         allowed_roots: vec!["/workspace".into()],
         default_model_id: Some("claude-sonnet-4".into()),
         permissions_ceiling: PermissionsConfigDto::default(),
-        allow_auto_approve: false,
+        allow_full_access: false,
         builtin_tools: vec!["read".into(), "bash".into()],
         default_max_steps: 32,
         default_approval_timeout_ms: Some(60_000),

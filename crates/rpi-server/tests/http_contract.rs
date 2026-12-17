@@ -290,6 +290,17 @@ async fn scenario_1_multistep_reasoning_and_approval_loop_over_http_and_sse() {
         .post(format!("{}/v1/sessions", server.base_url))
         .json(&CreateSessionRequest {
             title: Some("Multi-step test".into()),
+            permissions: Some(PermissionsConfigDto {
+                mode: PermissionModeDto::Auto,
+                rules: vec![PermissionRuleDto {
+                    id: "ask-write".into(),
+                    tool: ToolSelectorDto::Builtin {
+                        name: "write".into(),
+                    },
+                    resource: None,
+                    effect: PermissionEffectDto::Ask,
+                }],
+            }),
             ..Default::default()
         })
         .send()
@@ -552,7 +563,7 @@ async fn scenario_2_headless_sdk_idempotency_and_wait_timeout() {
     script.extend(text_only_script(&["Headless answer"], 50, 10));
 
     let mut cfg = loopback_config(&workspace, &sessions);
-    cfg.policy_ceiling.allow_auto_approve = true;
+    cfg.policy_ceiling.allow_full_access = true;
 
     let server = RunningServer::start(cfg, scripted_registry(vec![script])).await;
     let http = reqwest::Client::new();
@@ -561,7 +572,7 @@ async fn scenario_2_headless_sdk_idempotency_and_wait_timeout() {
         .post(format!("{}/v1/sessions", server.base_url))
         .json(&CreateSessionRequest {
             permissions: Some(PermissionsConfigDto {
-                mode: PermissionModeDto::AutoApprove,
+                mode: PermissionModeDto::FullAccess,
                 rules: Vec::new(),
             }),
             ..Default::default()
@@ -702,7 +713,7 @@ async fn scenario_3_races_busy_stale_run_approval_conflict_and_mandatory_ask() {
     let mut cfg = loopback_config(&workspace, &sessions);
     cfg.policy_ceiling = PolicyCeiling {
         permissions: rpi_harness::PermissionOptions {
-            mode: rpi_harness::ApprovalMode::Ask,
+            mode: rpi_harness::ApprovalMode::Auto,
             rules: vec![PermissionRule {
                 id: "server-mandatory-write-ask".into(),
                 tool: ToolSelector::Builtin {
@@ -712,8 +723,7 @@ async fn scenario_3_races_busy_stale_run_approval_conflict_and_mandatory_ask() {
                 effect: PermissionEffect::Ask,
             }],
         },
-        allow_auto_approve: true,
-        ..PolicyCeiling::default()
+        allow_full_access: true,
     };
 
     let server = RunningServer::start(cfg, scripted_registry(vec![step1, step2])).await;
@@ -724,7 +734,7 @@ async fn scenario_3_races_busy_stale_run_approval_conflict_and_mandatory_ask() {
         .post(format!("{}/v1/sessions", server.base_url))
         .json(&CreateSessionRequest {
             permissions: Some(PermissionsConfigDto {
-                mode: PermissionModeDto::AutoApprove,
+                mode: PermissionModeDto::FullAccess,
                 rules: vec![PermissionRuleDto {
                     id: "client-try-allow-write".into(),
                     tool: ToolSelectorDto::Builtin {
@@ -1390,7 +1400,7 @@ async fn scenario_6_security_auth_origin_policy_ceiling_unix_socket_and_openapi(
         "expected AuthRequiredForNonLoopback, got {err:?}"
     );
 
-    // 2. Start authenticated server with allowed_roots, allowed_origins, and allow_auto_approve = false
+    // 2. Start authenticated server with allowed_roots, allowed_origins, and allow_full_access = false
     let mut cfg = loopback_config(&allowed_root, &sessions);
     cfg.auth = AuthConfig {
         token: Some(AuthToken::new("top-secret-bearer-token")),
@@ -1399,8 +1409,7 @@ async fn scenario_6_security_auth_origin_policy_ceiling_unix_socket_and_openapi(
     cfg.allowed_roots = vec![allowed_root.clone()];
     cfg.policy_ceiling = PolicyCeiling {
         permissions: rpi_harness::PermissionOptions::default(),
-        allow_auto_approve: false,
-        ..PolicyCeiling::default()
+        allow_full_access: false,
     };
 
     let server = RunningServer::start(cfg, scripted_registry(vec![])).await;
@@ -1490,13 +1499,13 @@ async fn scenario_6_security_auth_origin_policy_ceiling_unix_socket_and_openapi(
     let root_err: ApiErrorEnvelope = out_of_root.json().await.unwrap();
     assert_eq!(root_err.error.code, "workspace_not_allowed");
 
-    // Policy ceiling rejection: requesting auto_approve when disallowed -> 403 policy_ceiling_exceeded
+    // Policy ceiling rejection: requesting full_access when disallowed -> 403 policy_ceiling_exceeded
     let ceil_resp = http
         .post(format!("{}/v1/sessions", server.base_url))
         .bearer_auth("top-secret-bearer-token")
         .json(&CreateSessionRequest {
             permissions: Some(PermissionsConfigDto {
-                mode: PermissionModeDto::AutoApprove,
+                mode: PermissionModeDto::FullAccess,
                 rules: Vec::new(),
             }),
             ..Default::default()
@@ -1521,7 +1530,7 @@ async fn scenario_6_security_auth_origin_policy_ceiling_unix_socket_and_openapi(
     assert!(!config_raw.contains("top-secret-bearer-token"));
     assert!(!config_raw.contains("super-secret-model-api-key"));
     let pub_cfg: PublicConfig = serde_json::from_str(&config_raw).unwrap();
-    assert!(!pub_cfg.allow_auto_approve);
+    assert!(!pub_cfg.allow_full_access);
 
     let models_raw = http
         .get(format!("{}/v1/models", server.base_url))

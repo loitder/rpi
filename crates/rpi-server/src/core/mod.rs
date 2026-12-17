@@ -34,11 +34,11 @@ use rpi_protocol::{
     ReadyResponse, ResourceEntry, RevokeGrantResponse, Run, RunId, ServerInfo, Session,
     SessionCloseReason, SessionId, SessionPermissionsView, SessionResources, SessionScopeFilter,
     SessionStatus, SessionTreeView, SortOrder, StartRunRequest, StepSummary,
-    UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    UpdateSessionPermissionsRequest, UpdateSessionRequest, WorkspaceTrustActionDto,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -244,7 +244,7 @@ impl ServerCore {
             allowed_roots,
             default_model_id: self.models.default_model_id().map(str::to_owned),
             permissions_ceiling: self.config.policy_ceiling.to_dto(),
-            allow_auto_approve: self.config.policy_ceiling.allow_auto_approve,
+            allow_full_access: self.config.policy_ceiling.allow_full_access,
             builtin_tools,
             default_max_steps: self.config.default_max_steps,
             default_approval_timeout_ms: self
@@ -520,8 +520,12 @@ impl ServerCore {
             }
         };
 
+        let (workspace_trust, workspace_trust_known) = self.resolve_workspace_trust(&cwd);
         let mut workspace = WorkspaceOptions::new(cwd);
         workspace.permissions = permissions;
+        workspace.workspace_trust = workspace_trust;
+        workspace.workspace_trust_known = workspace_trust_known;
+        workspace.allow_full_access = self.config.policy_ceiling.allow_full_access;
         workspace.max_steps = max_steps;
         workspace.model_retries = self.config.default_model_retries;
         workspace.bash_timeout = self.config.default_bash_timeout;
@@ -611,13 +615,13 @@ impl ServerCore {
         handle.permissions_view().await.map_err(ServerError::from)
     }
 
-    /// Updates a loaded session's permission mode while enforcing the server [`crate::config::PolicyCeiling`]
-    /// and Managed governance locks (`PATCH /v1/sessions/{sessionId}/permissions`).
+    /// Updates a loaded session's permission mode or workspace trust while enforcing the server
+    /// [`crate::config::PolicyCeiling`] (`PATCH /v1/sessions/{sessionId}/permissions`).
     ///
     /// # Errors
     /// Returns [`ServerError::PolicyCeilingExceeded`] if the requested mode exceeds the server
-    /// policy ceiling or governance lock, or [`ServerError::SessionNotFound`] /
-    /// [`ServerError::InvalidParameter`] for unknown or unloaded sessions.
+    /// policy ceiling, or [`ServerError::SessionNotFound`] / [`ServerError::InvalidParameter`]
+    /// for unknown or unloaded sessions.
     pub async fn update_session_permissions(
         &self,
         session_id: &SessionId,
@@ -638,12 +642,46 @@ impl ServerCore {
                 .await
                 .map_err(|err| match err {
                     rpi_harness::SessionError::Invalid(msg)
-                        if msg.contains("governance") || msg.contains("escalate") =>
+                        if msg.contains("full_access") || msg.contains("ceiling") =>
                     {
                         ServerError::PolicyCeilingExceeded(msg)
                     }
                     other => ServerError::from(other),
                 })?;
+        }
+        if let Some(action) = req.workspace_trust {
+            let cwd = PathBuf::from(handle.snapshot().session.cwd);
+            let trust = match action {
+                WorkspaceTrustActionDto::Trust => {
+                    if let Some(store) = self.trust_store() {
+                        store
+                            .set_trusted(&cwd, rpi_policy::WorkspaceTrust::Trusted)
+                            .map_err(|err| ServerError::Internal(err.to_string()))?;
+                    }
+                    rpi_policy::WorkspaceTrust::Trusted
+                }
+                WorkspaceTrustActionDto::TrustParent => {
+                    if let Some(store) = self.trust_store() {
+                        store
+                            .trust_parent(&cwd)
+                            .map_err(|err| ServerError::Internal(err.to_string()))?;
+                    }
+                    rpi_policy::WorkspaceTrust::Trusted
+                }
+                WorkspaceTrustActionDto::Untrust => {
+                    if let Some(store) = self.trust_store() {
+                        store
+                            .set_trusted(&cwd, rpi_policy::WorkspaceTrust::Untrusted)
+                            .map_err(|err| ServerError::Internal(err.to_string()))?;
+                    }
+                    rpi_policy::WorkspaceTrust::Untrusted
+                }
+                WorkspaceTrustActionDto::SessionUntrusted => rpi_policy::WorkspaceTrust::Untrusted,
+            };
+            handle
+                .set_workspace_trust(trust, true)
+                .await
+                .map_err(ServerError::from)?;
         }
         self.events.touch_activity(session_id);
         handle.permissions_view().await.map_err(ServerError::from)
@@ -740,8 +778,12 @@ impl ServerCore {
         };
 
         let permissions = self.config.policy_ceiling.resolve(None)?;
+        let (workspace_trust, workspace_trust_known) = self.resolve_workspace_trust(&cwd);
         let mut workspace = WorkspaceOptions::new(cwd);
         workspace.permissions = permissions;
+        workspace.workspace_trust = workspace_trust;
+        workspace.workspace_trust_known = workspace_trust_known;
+        workspace.allow_full_access = self.config.policy_ceiling.allow_full_access;
         workspace.max_steps = self.config.default_max_steps;
         workspace.model_retries = self.config.default_model_retries;
         workspace.bash_timeout = self.config.default_bash_timeout;
@@ -1462,6 +1504,21 @@ impl ServerCore {
                 "session `{session_id}` is not loaded; open it via POST /v1/sessions/{session_id}/open first"
             ),
         ))
+    }
+    fn trust_store(&self) -> Option<rpi_policy::WorkspaceTrustStore> {
+        if let Some(path) = &self.config.trust_store_path {
+            Some(rpi_policy::WorkspaceTrustStore::with_path(path.clone()))
+        } else {
+            rpi_policy::WorkspaceTrustStore::new().ok()
+        }
+    }
+
+    fn resolve_workspace_trust(&self, cwd: &Path) -> (rpi_policy::WorkspaceTrust, bool) {
+        let Some(store) = self.trust_store() else {
+            return (rpi_policy::WorkspaceTrust::Untrusted, false);
+        };
+        let decision = store.decision_for(cwd);
+        (decision.to_workspace_trust(), decision.is_known())
     }
 }
 

@@ -15,8 +15,9 @@ use rpi_client::{
 use rpi_protocol::{
     ApprovalDecision, ApprovalReply, CheckoutRequest, CompactSessionRequest, CreateSessionRequest,
     ErrorCode, ExpandSkillRequest, ForkSessionRequest, Input, OpenSessionRequest,
-    PermissionModeDto, PermissionsConfigDto, PersistenceMode, ResyncReason, RunStatus, Sequence,
-    ServerEvent, ServerEventPayload, SessionId, StartRunRequest, Timestamp, UpdateSessionRequest,
+    PermissionEffectDto, PermissionModeDto, PermissionRuleDto, PermissionsConfigDto,
+    PersistenceMode, ResyncReason, RunStatus, Sequence, ServerEvent, ServerEventPayload, SessionId,
+    StartRunRequest, Timestamp, ToolSelectorDto, UpdateSessionRequest,
 };
 use rpi_server::{
     AuthConfig, AuthToken, BoundAddr, HttpServer, ListenAddr, ModelProfile, ModelRegistry,
@@ -245,8 +246,15 @@ async fn run_contract_suite(client: Client, workspace: &Path, expected_local: bo
             title: Some("Equivalence Contract".into()),
             persistence: Some(PersistenceMode::Jsonl),
             permissions: Some(PermissionsConfigDto {
-                mode: PermissionModeDto::Ask,
-                rules: Vec::new(),
+                mode: PermissionModeDto::Auto,
+                rules: vec![PermissionRuleDto {
+                    id: "ask-bash".into(),
+                    tool: ToolSelectorDto::Builtin {
+                        name: "bash".into(),
+                    },
+                    resource: None,
+                    effect: PermissionEffectDto::Ask,
+                }],
             }),
             ..CreateSessionRequest::default()
         })

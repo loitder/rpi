@@ -20,8 +20,17 @@ async fn pending(handle: &crate::SessionHandle) -> rpi_protocol::ApprovalRequest
 
 fn approval_options(cwd: &Path) -> SessionOptions {
     let (client, model, _) = setup();
+    let mut workspace = WorkspaceOptions::new(cwd);
+    workspace.permissions.rules.push(crate::PermissionRule {
+        id: "ask_write".into(),
+        tool: crate::ToolSelector::Builtin {
+            name: "write".into(),
+        },
+        resource: None,
+        effect: crate::PermissionEffect::Ask,
+    });
     SessionOptions {
-        workspace: WorkspaceOptions::new(cwd),
+        workspace,
         approval: ApprovalOptions {
             channel: ApprovalChannel::Handle,
             timeout: None,
@@ -99,7 +108,7 @@ async fn request_allow_and_start_prefixes_recover_without_recreating_authority()
         .respond_approval(
             &request.id,
             ApprovalReply {
-                decision: ApprovalDecision::AllowSession,
+                decision: ApprovalDecision::AllowOnce,
                 reason: None,
             },
         )
@@ -213,7 +222,7 @@ async fn non_v3_logs_are_rejected_without_modification() {
 async fn missing_permit_cannot_start_a_committed_call() {
     let root = tempfile::tempdir().unwrap();
     let mut session = memory_session(root.path()).await.unwrap();
-    session.settings.permissions.mode = ApprovalMode::AutoApprove;
+    session.settings.permissions.mode = ApprovalMode::FullAccess;
     let run = session
         .submit(Input::from("work"), None, None)
         .await

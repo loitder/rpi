@@ -102,6 +102,11 @@ pub(crate) enum Command {
         mode: ApprovalMode,
         reply: Reply<ApprovalMode>,
     },
+    SetWorkspaceTrust {
+        trust: rpi_policy::WorkspaceTrust,
+        known: bool,
+        reply: Reply<()>,
+    },
     PermissionsView {
         reply: Reply<SessionPermissionsView>,
     },

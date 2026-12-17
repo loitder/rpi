@@ -67,6 +67,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 fn trusted_workspace(cwd: impl Into<std::path::PathBuf>) -> WorkspaceOptions {
     let mut settings = WorkspaceOptions::new(cwd);
     // This example has no approval UI and explicitly trusts the project.
-    settings.permissions.mode = rpi_harness::ApprovalMode::AutoApprove;
+    settings.permissions.mode = rpi_harness::ApprovalMode::FullAccess;
     settings
 }

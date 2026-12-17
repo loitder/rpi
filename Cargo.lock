@@ -1905,8 +1905,6 @@ name = "rpi-policy"
 version = "0.1.0"
 dependencies = [
  "regex",
- "reqwest",
- "rpi-protocol",
  "serde",
  "serde_json",
  "tempfile",
@@ -1914,7 +1912,6 @@ dependencies = [
  "time",
  "tokio",
  "toml",
- "tracing",
  "url",
  "uuid",
 ]
@@ -1944,6 +1941,7 @@ dependencies = [
  "rpi-ai",
  "rpi-client",
  "rpi-harness",
+ "rpi-policy",
  "rpi-protocol",
  "serde",
  "serde_json",

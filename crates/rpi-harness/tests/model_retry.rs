@@ -322,6 +322,6 @@ async fn cooperative_cancellation_while_awaiting_a_request_hook_is_a_cancelled_r
 
 fn unrestricted_workspace(cwd: impl Into<std::path::PathBuf>) -> rpi_harness::WorkspaceOptions {
     let mut options = rpi_harness::WorkspaceOptions::new(cwd);
-    options.permissions.mode = rpi_harness::ApprovalMode::AutoApprove;
+    options.permissions.mode = rpi_harness::ApprovalMode::FullAccess;
     options
 }

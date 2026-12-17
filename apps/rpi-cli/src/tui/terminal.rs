@@ -1,6 +1,9 @@
 use crossterm::{
     cursor::Show,
-    event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
+    event::{
+        DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture,
+    },
     execute,
 };
 use std::io;
@@ -28,13 +31,19 @@ impl Terminal {
         std::panic::set_hook(Box::new(move |info| {
             let _ = execute!(
                 io::stdout(),
+                DisableFocusChange,
                 DisableMouseCapture,
                 DisableBracketedPaste,
                 Show
             );
             hook(info);
         }));
-        if let Err(error) = execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture) {
+        if let Err(error) = execute!(
+            io::stdout(),
+            EnableBracketedPaste,
+            EnableMouseCapture,
+            EnableFocusChange
+        ) {
             terminal.restore();
             return Err(error);
         }
@@ -46,6 +55,7 @@ impl Terminal {
             self.restored = true;
             let _ = execute!(
                 io::stdout(),
+                DisableFocusChange,
                 DisableMouseCapture,
                 DisableBracketedPaste,
                 Show
@@ -111,6 +121,7 @@ for mode in ['return', 'error', 'unwind']:
         assert b'\x1b[?1049h' in output and b'\x1b[?1049l' in output, 'alternate screen was not restored: ' + mode
         assert b'\x1b[?2004h' in output and b'\x1b[?2004l' in output, 'paste mode was not restored: ' + mode
         assert b'\x1b[?1006h' in output and b'\x1b[?1006l' in output, 'mouse capture was not restored: ' + mode
+        assert b'\x1b[?1004h' in output and b'\x1b[?1004l' in output, 'focus reporting was not restored: ' + mode
         if mode == 'unwind':
             assert b'terminal unwind fixture' in output, 'original panic hook was not chained'
     finally:

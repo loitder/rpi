@@ -35,7 +35,7 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<ExitCode> {
         allowed_roots: (!args.allowed_roots.is_empty()).then_some(args.allowed_roots),
         allowed_origins: (!args.allowed_origins.is_empty()).then_some(args.allowed_origins),
         idle_unload_seconds: args.idle_unload_seconds,
-        allow_auto_approve: args.allow_auto_approve.then_some(true),
+        allow_full_access: args.allow_full_access.then_some(true),
     };
 
     let host = ServerHost::from_config_file(&config_path, overrides)

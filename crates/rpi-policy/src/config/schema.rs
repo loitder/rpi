@@ -51,15 +51,9 @@ pub struct PolicyFile {
     /// Optional sandbox configuration parameters.
     #[serde(default)]
     pub sandbox: SandboxConfig,
-    /// Governance lock directives (honored ONLY from [`crate::ConfigTier::Managed`]).
-    #[serde(default)]
-    pub governance: GovernanceConfig,
     /// Declarative policy rules.
     #[serde(default)]
     pub rules: Vec<RuleConfig>,
-    /// Declarative hook definitions (parsed here for Phase 4 reuse and Workspace Trust gating).
-    #[serde(default)]
-    pub hooks: Vec<HookConfig>,
     /// Per-server MCP trust and tool allow/deny configuration.
     #[serde(default)]
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
@@ -70,10 +64,8 @@ pub struct PolicyFile {
 #[serde(rename_all = "kebab-case")]
 pub enum SandboxModeName {
     /// Entire filesystem read-only.
-    #[serde(alias = "read_only")]
     ReadOnly,
     /// Workspace writable with protected read-only paths.
-    #[serde(alias = "workspace_write")]
     WorkspaceWrite,
     /// Unrestricted (no OS sandbox).
     Unrestricted,
@@ -84,7 +76,7 @@ impl FromStr for SandboxModeName {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "read-only" | "read_only" | "readonly" => Ok(Self::ReadOnly),
+            "read-only" | "read_only" => Ok(Self::ReadOnly),
             "workspace-write" | "workspace_write" => Ok(Self::WorkspaceWrite),
             "unrestricted" => Ok(Self::Unrestricted),
             _ => Err(PolicyConfigError::InvalidSandboxMode {
@@ -106,33 +98,8 @@ pub struct DefaultsConfig {
 /// `[sandbox]` section of a policy TOML file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxConfig {
-    /// Whether unmatched shell commands may be auto-allowed when running inside an OS sandbox.
-    #[serde(default)]
-    pub auto_allow_bash_if_sandboxed: bool,
     /// Optional `[sandbox.workspace_write]` settings.
     pub workspace_write: Option<WorkspaceWriteConfig>,
-}
-
-/// `[governance]` lock section of a policy TOML file (only active in Managed tier).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GovernanceConfig {
-    /// Prevents `PermissionMode::BypassPermissions` from being activated.
-    #[serde(default)]
-    pub disable_bypass_mode: bool,
-    /// Prevents `PermissionMode::Auto` from being activated.
-    #[serde(default)]
-    pub disable_auto_mode: bool,
-    /// Strips all hooks defined outside the `Managed` tier.
-    #[serde(default)]
-    pub allow_managed_hooks_only: bool,
-}
-
-impl GovernanceConfig {
-    /// Returns `true` if any governance lock flag is enabled.
-    #[must_use]
-    pub const fn any_enabled(&self) -> bool {
-        self.disable_bypass_mode || self.disable_auto_mode || self.allow_managed_hooks_only
-    }
 }
 
 /// Single `[[rules]]` entry in a policy TOML file.
@@ -167,37 +134,6 @@ pub struct RuleConfig {
     pub modes: Vec<PermissionMode>,
     /// Optional human-readable rationale surfaced in diagnostics and UI.
     pub reason: Option<String>,
-}
-
-/// Single `[[hooks]]` entry parsed for Phase 4 hook execution and Workspace Trust gating.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HookConfig {
-    /// Optional hook identifier.
-    #[serde(default)]
-    pub id: Option<String>,
-    /// Hook lifecycle event name (for example `pre_tool_use` or `permission_request`).
-    pub event: String,
-    /// Optional command argv to execute for script hooks.
-    #[serde(default)]
-    pub command: Option<Vec<String>>,
-    /// Optional endpoint URL for HTTP hooks.
-    #[serde(default)]
-    pub url: Option<String>,
-    /// Optional HTTP request headers sent with HTTP webhook calls.
-    #[serde(default)]
-    pub headers: BTreeMap<String, String>,
-    /// Optional timeout in milliseconds.
-    #[serde(default)]
-    pub timeout_ms: Option<u64>,
-    /// Optional tool selector filter.
-    #[serde(default)]
-    pub tools: Option<StringOrVec>,
-    /// Optional MCP server name or glob matcher.
-    #[serde(default)]
-    pub mcp_server: Option<String>,
-    /// Optional maximum stdout or HTTP response size in bytes.
-    #[serde(default)]
-    pub max_output_bytes: Option<usize>,
 }
 
 /// `[mcp_servers.<name>]` entry configuring MCP server trust and tool lists.

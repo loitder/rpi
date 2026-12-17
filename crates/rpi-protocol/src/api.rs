@@ -59,8 +59,8 @@ pub struct PublicConfig {
     pub default_model_id: Option<String>,
     /// Server-enforced permission ceiling merged with client session policies.
     pub permissions_ceiling: PermissionsConfigDto,
-    /// Whether clients are allowed to select `auto_approve` permission mode.
-    pub allow_auto_approve: bool,
+    /// Whether clients are allowed to select `full_access` permission mode.
+    pub allow_full_access: bool,
     /// Built-in tool names available by default.
     #[serde(default)]
     pub builtin_tools: Vec<String>,
@@ -180,30 +180,19 @@ pub struct ModelOptionsPatch {
     pub reasoning: Option<ReasoningEffort>,
 }
 
-/// Default approval mode configured for a session's permission policy.
+/// Permission operating mode governing both approval policy and OS sandbox boundary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionModeDto {
-    /// Read-only exploration mode; denies file writes, mutating shell, and non-read-only MCP calls.
-    Plan,
-    /// Standard interactive mode (canonical alias for `ask`).
-    Default,
-    /// Ask an approval client for unresolved calls (default).
+    /// Read-only exploration (`read-only` OS sandbox); denies file writes, mutating shell, and non-read-only MCP calls.
+    ReadOnly,
+    /// Sandboxed auto mode (`workspace-write` OS sandbox, default): workspace edits, safe read-only shell,
+    /// and sandboxed shell commands run without prompts; external/sensitive/unsandboxed/untrusted actions ask.
     #[default]
-    Ask,
-    /// Auto-allow non-sensitive in-workspace file edits; still ask for shell, sensitive, and external actions.
-    AcceptEdits,
-    /// Classifier-assisted mode evaluating unmatched actions via AI safety classifier.
     Auto,
-    /// Reject unresolved calls without prompting (canonical alias for `never`).
-    DontAsk,
-    /// Reject unresolved calls without prompting.
-    Never,
-    /// Allow default unresolved calls while still honoring explicit `deny` and mandatory `ask` rules.
-    AutoApprove,
-    /// Full-allow mode for isolated environments; still bound by explicit `deny` and Managed locks.
-    BypassPermissions,
+    /// Full access (`unrestricted`, no OS sandbox); skips approval prompts while honoring explicit `deny` rules.
+    FullAccess,
 }
 
 /// Effect of an explicit permission rule.
@@ -612,25 +601,25 @@ pub struct EffectiveRuleDto {
     pub shadowed_by: Option<String>,
 }
 
-/// Concise secret-redacted record of a recent tool authorization decision in a live session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Summary of trust-gated declarations inside `<workspace>/.rpi/policy.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct RecentDecisionDto {
-    /// RFC3339 UTC timestamp when the decision was recorded.
-    pub timestamp: String,
-    /// Correlated tool call identifier.
-    pub tool_call_id: String,
-    /// Normalized action category (for example `"shell_exec"`, `"file_write"`, `"mcp_call"`).
-    pub action_kind: String,
-    /// Secret-redacted summary of the evaluated action.
-    pub action_summary: String,
-    /// Settled authorization decision (`allow`, `ask`, or `deny`).
-    pub decision: PermissionEffectDto,
-    /// Component that produced the decision (`policy_rule`, `mode_default`, `hook`, `classifier`, `user`, `sandbox_escalation`).
-    pub source: String,
-    /// Human-readable reason explaining the decision.
-    pub reason: String,
+pub struct RepoPolicySummaryDto {
+    /// Number of `allow` rules declared in repository-shared policy.
+    #[serde(default)]
+    pub allow_rule_count: usize,
+    /// Mode, sandbox, or MCP trust relaxations declared in repository-shared policy.
+    #[serde(default)]
+    pub mode_relaxations: Vec<String>,
+}
+
+impl RepoPolicySummaryDto {
+    /// Returns `true` when the repository policy contains trust-gated grants or relaxations.
+    #[must_use]
+    pub fn has_trust_gated_entries(&self) -> bool {
+        self.allow_rule_count > 0 || !self.mode_relaxations.is_empty()
+    }
 }
 
 /// Live runtime `/permissions` introspection view for a session (`GET /v1/sessions/{sessionId}/permissions`).
@@ -640,18 +629,30 @@ pub struct RecentDecisionDto {
 pub struct SessionPermissionsView {
     /// Owning session identity (`ses_*`).
     pub session_id: SessionId,
-    /// Active effective permission mode.
+    /// Active effective permission mode (`read_only`, `auto`, or `full_access`).
     pub mode: PermissionModeDto,
-    /// Active OS sandbox mode (`read-only`, `workspace-write`, or `unrestricted`).
+    /// Active OS sandbox mode derived from `mode` (`read-only`, `workspace-write`, or `unrestricted`).
     pub sandbox_mode: String,
+    /// Whether OS-level sandboxing is actively enforced by the host runtime for this session.
+    #[serde(default)]
+    pub sandbox_active: bool,
+    /// Human-readable reason when OS sandboxing is configured but unavailable on the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_unavailable_reason: Option<String>,
+    /// Whether the server permits switching this session to `full_access`.
+    #[serde(default)]
+    pub allow_full_access: bool,
     /// Active workspace trust state (`trusted` or `untrusted`).
     pub workspace_trust: String,
-    /// Managed governance lock disabling `bypass_permissions` / `auto_approve`.
-    pub disable_bypass_mode: bool,
-    /// Managed governance lock disabling `auto` mode.
-    pub disable_auto_mode: bool,
-    /// Managed governance lock restricting hooks to `Managed` tier only.
-    pub allow_managed_hooks_only: bool,
+    /// Whether an explicit trust decision (trusted or untrusted) is recorded for this workspace.
+    #[serde(default)]
+    pub workspace_trust_known: bool,
+    /// Number of repository-shared rules or relaxations currently ignored because the workspace is untrusted.
+    #[serde(default)]
+    pub ignored_untrusted_count: usize,
+    /// Optional summary of trust-gated declarations found in `<workspace>/.rpi/policy.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_policy_summary: Option<RepoPolicySummaryDto>,
     /// Merged effective rules sorted in exact evaluation precedence order.
     #[serde(default)]
     pub effective_rules: Vec<EffectiveRuleDto>,
@@ -661,9 +662,21 @@ pub struct SessionPermissionsView {
     /// Active live session-scoped approval grants.
     #[serde(default)]
     pub session_grants: Vec<SessionGrantDto>,
-    /// Recent authorization decisions recorded for this session (bounded ring buffer).
-    #[serde(default)]
-    pub recent_decisions: Vec<RecentDecisionDto>,
+}
+
+/// Requested workspace trust update for `PATCH /v1/sessions/{sessionId}/permissions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceTrustActionDto {
+    /// Persist trust for the session's workspace directory and reload policy.
+    Trust,
+    /// Persist trust for the workspace's parent directory (when not filesystem root) and reload policy.
+    TrustParent,
+    /// Persist explicit untrusted state for the session's workspace and reload policy.
+    Untrust,
+    /// Continue this session as untrusted without writing to the persistent trust store.
+    SessionUntrusted,
 }
 
 /// Request body for `PATCH /v1/sessions/{sessionId}/permissions`.
@@ -671,9 +684,12 @@ pub struct SessionPermissionsView {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateSessionPermissionsRequest {
-    /// Optional replacement permission mode (enforcing server policy ceiling and Managed governance locks).
+    /// Optional replacement permission mode (atomically updates linked OS sandbox mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<PermissionModeDto>,
+    /// Optional workspace trust decision update (`trust`, `trust_parent`, `untrust`, or `session_untrusted`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_trust: Option<WorkspaceTrustActionDto>,
 }
 
 /// Response body for `DELETE /v1/sessions/{sessionId}/permissions/grants` and `DELETE /v1/sessions/{sessionId}/permissions/grants/{grantId}`.

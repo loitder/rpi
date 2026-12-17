@@ -148,16 +148,14 @@ pub struct WorkspaceOptions {
     pub auto_compact: bool,
     /// Optional pre-loaded multi-tier policy snapshot (`rpi-policy`).
     pub policy_snapshot: Option<rpi_policy::PolicySnapshot>,
-    /// Workspace trust state gating `.rpi/policy.toml` allow rules and hooks.
+    /// Workspace trust state gating `.rpi/policy.toml` allow rules.
     pub workspace_trust: rpi_policy::WorkspaceTrust,
-    /// Optional monotonically-restricted subagent scope attached when spawning a child session.
-    pub subagent_scope: Option<rpi_policy::SubagentPolicyScope>,
-    /// OS-level sandbox mode applied to built-in shell execution (defaults to `Unrestricted`).
-    pub sandbox_mode: rpi_policy::SandboxMode,
-    /// Optional custom OS [`rpi_policy::SandboxRuntime`] backend (defaults to platform backend when `sandbox_mode != Unrestricted`).
+    /// Whether an explicit trust decision (trusted or untrusted) is already known for this workspace.
+    pub workspace_trust_known: bool,
+    /// Whether this session is permitted to switch to [`crate::ApprovalMode::FullAccess`].
+    pub allow_full_access: bool,
+    /// Optional custom OS [`rpi_policy::SandboxRuntime`] backend (defaults to platform backend when sandboxed).
     pub sandbox_runtime: Option<Arc<dyn rpi_policy::SandboxRuntime>>,
-    /// Optional AI safety classifier (Guardian) backing `ApprovalMode::Auto`.
-    pub guardian: Option<Arc<dyn rpi_policy::SafetyClassifier>>,
 }
 
 impl fmt::Debug for WorkspaceOptions {
@@ -176,10 +174,9 @@ impl fmt::Debug for WorkspaceOptions {
             .field("auto_compact", &self.auto_compact)
             .field("policy_snapshot", &self.policy_snapshot)
             .field("workspace_trust", &self.workspace_trust)
-            .field("subagent_scope", &self.subagent_scope)
-            .field("sandbox_mode", &self.sandbox_mode)
+            .field("workspace_trust_known", &self.workspace_trust_known)
+            .field("allow_full_access", &self.allow_full_access)
             .field("has_sandbox_runtime", &self.sandbox_runtime.is_some())
-            .field("has_guardian", &self.guardian.is_some())
             .finish()
     }
 }
@@ -201,10 +198,9 @@ impl WorkspaceOptions {
             auto_compact: false,
             policy_snapshot: None,
             workspace_trust: rpi_policy::WorkspaceTrust::Untrusted,
-            subagent_scope: None,
-            sandbox_mode: rpi_policy::SandboxMode::Unrestricted,
+            workspace_trust_known: false,
+            allow_full_access: true,
             sandbox_runtime: None,
-            guardian: None,
         }
     }
 }

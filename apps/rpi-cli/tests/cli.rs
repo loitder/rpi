@@ -38,7 +38,7 @@ fn write_rpi_json(root: &Path, base_url: &str) {
             ],
             "defaults": {
                 "permissions": {
-                    "mode": "ask",
+                    "mode": "auto",
                     "rules": []
                 }
             }
@@ -111,7 +111,7 @@ fn spawn_rpi_serve(root: &Path, listen: &str, token: &str) -> (ChildGuard, Strin
             listen,
             "--token",
             token,
-            "--allow-auto-approve",
+            "--allow-full-access",
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -204,10 +204,10 @@ fn embedded_run_supports_arg_piped_stdin_dash_json_and_approval_policies() {
         json!({"choices":[{"index":0,"delta":{"content":"PIPE_OK"},"finish_reason":"stop"}]}),
         // 3. Explicit `-` stdin prompt + `--json`
         json!({"choices":[{"index":0,"delta":{"content":"JSON_OK"},"finish_reason":"stop"}]}),
-        // 4. Fail-closed write tool attempt (denied under default `never`)
+        // 4. Fail-closed write tool attempt (denied under default `read_only` for `rpi run`)
         json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"w1","type":"function","function":{"name":"write","arguments":"{\"path\":\"denied.txt\",\"content\":\"nope\"}"}}]},"finish_reason":"tool_calls"}]}),
         json!({"choices":[{"index":0,"delta":{"content":"WRITE_DENIED"},"finish_reason":"stop"}]}),
-        // 5. `--approval auto-approve` allows write tool
+        // 5. `--approval full-access` allows write tool
         json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"w2","type":"function","function":{"name":"write","arguments":"{\"path\":\"allowed.txt\",\"content\":\"yes\"}"}}]},"finish_reason":"tool_calls"}]}),
         json!({"choices":[{"index":0,"delta":{"content":"WRITE_ALLOWED"},"finish_reason":"stop"}]}),
     ]);
@@ -308,14 +308,14 @@ fn embedded_run_supports_arg_piped_stdin_dash_json_and_approval_policies() {
     assert!(!root.path().join("denied.txt").exists());
     assert!(String::from_utf8_lossy(&out4.stderr).contains("[write] failed"));
 
-    // 5. Explicit `--approval auto-approve`
+    // 5. Explicit `--approval full-access`
     let out5 = binary()
         .args([
             "run",
             "-C",
             root.path().to_str().unwrap(),
             "--approval",
-            "auto-approve",
+            "full-access",
             "write allowed.txt",
         ])
         .output()
@@ -518,6 +518,7 @@ fn serve_and_remote_cli_work_over_unix_domain_socket_with_bearer_auth() {
 #[test]
 fn default_tui_pty_restores_terminal_mode_after_commands_and_exit() {
     let root = tempfile::tempdir().unwrap();
+    let fake_home = tempfile::tempdir().unwrap();
     write_rpi_json(root.path(), "http://127.0.0.1:1/v1");
     let script = r#"
 import errno, fcntl, os, pty, select, struct, subprocess, sys, termios, time
@@ -525,6 +526,7 @@ master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 100, 0, 0))
 before = termios.tcgetattr(slave)
 env = dict(os.environ)
+env['HOME'] = sys.argv[3]
 env.pop('RPI_SERVER', None)
 env.pop('RPI_SERVER_TOKEN', None)
 env.pop('RPI_CONFIG', None)
@@ -557,7 +559,9 @@ def until(predicate, label):
         read_for(0.03)
     assert predicate(), label + ': ' + repr(output[-1500:])
 try:
-    until(lambda: b'\x1b[?1049h' in output and b'Welcome to rpi' in output, 'initial welcome frame missing')
+    until(lambda: b'\x1b[?1049h' in output and b'Welcome to rpi' in output, 'initial welcome frame missing (ordinary workspace must skip trust gate)')
+    assert b'Trust this workspace?' not in output, 'ordinary workspace without .rpi/policy.toml must not open trust gate'
+    assert b'[Default]' not in output and b'[untrusted]' not in output and b'[workspace-write]' not in output, 'legacy bracket badges leaked'
     os.write(master, b'/help\r')
     until(lambda: b'checkout' in output and b'models' in output, 'command help missing')
     os.write(master, b'/new\r')
@@ -590,6 +594,7 @@ finally:
             script,
             env!("CARGO_BIN_EXE_rpi"),
             root.path().to_str().unwrap(),
+            fake_home.path().to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -650,7 +655,7 @@ reason = "Secrets forbidden"
             "--rules",
             rules_file.to_str().unwrap(),
             "--mode",
-            "default",
+            "auto",
             "--cmd",
             "git status && rm -rf /",
             "--json",

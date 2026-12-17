@@ -6,6 +6,12 @@ use ratatui_textarea::{CursorMove, TextArea, WrapMode};
 pub(super) enum Action {
     Submit(String),
     Approve(rpi_protocol::ApprovalId, rpi_protocol::ApprovalReply),
+    CyclePermissionMode,
+    SetPermissionMode(rpi_protocol::PermissionModeDto),
+    SetWorkspaceTrust(rpi_protocol::WorkspaceTrustActionDto),
+    RevokeGrant(String),
+    ClearGrants,
+    RefreshPermissions,
     Cancel,
     Exit,
     NewSession,
@@ -86,6 +92,7 @@ impl Editor {
             KeyCode::Char('o') if control => Action::ToggleDetails,
             KeyCode::Char('c') if control => Action::Cancel,
             KeyCode::Char('n') if control => Action::NewSession,
+            KeyCode::BackTab => Action::CyclePermissionMode,
             KeyCode::Tab => Action::NextSession,
             KeyCode::Char('d')
                 if control && self.area.lines().len() == 1 && self.area.lines()[0].is_empty() =>

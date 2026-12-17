@@ -375,6 +375,6 @@ async fn generation_errors_and_failure_hooks_expose_plain_history() {
 
 fn unrestricted_workspace(cwd: impl Into<std::path::PathBuf>) -> rpi_harness::WorkspaceOptions {
     let mut options = rpi_harness::WorkspaceOptions::new(cwd);
-    options.permissions.mode = rpi_harness::ApprovalMode::AutoApprove;
+    options.permissions.mode = rpi_harness::ApprovalMode::FullAccess;
     options
 }

@@ -1,5 +1,5 @@
-//! Phase 5 `/permissions` introspection, live grant revocation, mode hot-switching, and
-//! `ModelSafetyClassifier` integration tests over both `LocalClient` and `HttpClient`.
+//! `/permissions` introspection, live grant revocation, and 3-mode hot-switching
+//! integration tests over both `LocalClient` and `HttpClient`.
 
 #![cfg(feature = "embedded")]
 
@@ -13,7 +13,7 @@ use rpi_client::{Client, Endpoint, ListApprovalsQuery};
 use rpi_protocol::{
     ApprovalDecision, ApprovalReply, ApprovalStatusFilter, CreateSessionRequest, Input,
     PermissionModeDto, PermissionsConfigDto, PersistenceMode, RunStatus, StartRunRequest,
-    UpdateSessionPermissionsRequest,
+    UpdateSessionPermissionsRequest, WorkspaceTrustActionDto,
 };
 use rpi_server::{
     AuthConfig, AuthToken, BoundAddr, HttpServer, ListenAddr, ModelProfile, ModelRegistry,
@@ -136,7 +136,7 @@ async fn run_live_grant_revocation_flow(client: &Client, workspace: &std::path::
             title: Some("permissions-live-revoke".into()),
             persistence: Some(PersistenceMode::Memory),
             permissions: Some(PermissionsConfigDto {
-                mode: PermissionModeDto::Ask,
+                mode: PermissionModeDto::Auto,
                 rules: Vec::new(),
             }),
             ..CreateSessionRequest::default()
@@ -144,9 +144,13 @@ async fn run_live_grant_revocation_flow(client: &Client, workspace: &std::path::
         .await
         .unwrap();
 
-    // 1. Initial permissions view: Ask mode, zero grants.
+    // 1. Initial permissions view: Auto mode, zero grants, unknown workspace trust, workspace-write sandbox.
     let initial = client.get_session_permissions(&session.id).await.unwrap();
-    assert_eq!(initial.mode, PermissionModeDto::Ask);
+    assert_eq!(initial.mode, PermissionModeDto::Auto);
+    assert_eq!(initial.sandbox_mode, "workspace-write");
+    assert_eq!(initial.workspace_trust, "untrusted");
+    assert!(!initial.workspace_trust_known);
+    assert!(!initial.allow_full_access);
     assert!(initial.session_grants.is_empty());
 
     // 2. Turn 1: bash call triggers Ask -> approve with AllowSession.
@@ -179,11 +183,10 @@ async fn run_live_grant_revocation_flow(client: &Client, workspace: &std::path::
         .unwrap();
     assert_eq!(done1.status, RunStatus::Completed);
 
-    // 3. Inspect permissions: live session grant & recent decision recorded!
+    // 3. Inspect permissions: live session grant recorded!
     let after_grant = client.get_session_permissions(&session.id).await.unwrap();
     assert_eq!(after_grant.session_grants.len(), 1);
     let grant_id = after_grant.session_grants[0].id.clone();
-    assert!(!after_grant.recent_decisions.is_empty());
 
     // 4. Turn 2: identical bash call auto-allows WITHOUT triggering any approval prompt!
     let run2 = client
@@ -245,31 +248,51 @@ async fn run_live_grant_revocation_flow(client: &Client, workspace: &std::path::
         .unwrap();
     assert_eq!(done3.status, RunStatus::Completed);
 
-    // 7. Hot-switch permission mode (AcceptEdits succeeds; BypassPermissions rejected by policy ceiling).
+    // 7. Hot-switch permission mode (ReadOnly succeeds and links sandbox_mode="read-only";
+    //    FullAccess rejected by policy ceiling when allow_full_access is false).
     let switched = client
         .update_session_permissions(
             &session.id,
             UpdateSessionPermissionsRequest {
-                mode: Some(PermissionModeDto::AcceptEdits),
+                mode: Some(PermissionModeDto::ReadOnly),
+                ..UpdateSessionPermissionsRequest::default()
             },
         )
         .await
         .unwrap();
-    assert_eq!(switched.mode, PermissionModeDto::AcceptEdits);
+    assert_eq!(switched.mode, PermissionModeDto::ReadOnly);
+    assert_eq!(switched.sandbox_mode, "read-only");
 
-    let bypass_err = client
+    let full_err = client
         .update_session_permissions(
             &session.id,
             UpdateSessionPermissionsRequest {
-                mode: Some(PermissionModeDto::BypassPermissions),
+                mode: Some(PermissionModeDto::FullAccess),
+                ..UpdateSessionPermissionsRequest::default()
             },
         )
         .await
         .unwrap_err();
     assert!(
-        bypass_err.to_string().contains("ceiling") || bypass_err.to_string().contains("disallowed"),
-        "expected policy ceiling rejection, got: {bypass_err}"
+        full_err.to_string().contains("ceiling") || full_err.to_string().contains("disallowed"),
+        "expected policy ceiling rejection, got: {full_err}"
     );
+
+    // 7b. Hot-switch back to Auto (links sandbox_mode="workspace-write") and update workspace trust.
+    let back_to_auto = client
+        .update_session_permissions(
+            &session.id,
+            UpdateSessionPermissionsRequest {
+                mode: Some(PermissionModeDto::Auto),
+                workspace_trust: Some(WorkspaceTrustActionDto::Trust),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(back_to_auto.mode, PermissionModeDto::Auto);
+    assert_eq!(back_to_auto.sandbox_mode, "workspace-write");
+    assert_eq!(back_to_auto.workspace_trust, "trusted");
+    assert!(back_to_auto.workspace_trust_known);
 
     // 8. Clear grants succeeds cleanly when empty.
     let cleared = client.clear_session_grants(&session.id).await.unwrap();
@@ -283,11 +306,12 @@ async fn live_grant_revocation_and_permissions_api_over_local_and_http_clients()
     std::fs::create_dir_all(&ws).unwrap();
 
     // 1. LocalClient (embedded)
-    let local_cfg = ServerConfig::new(&ws, dir.path().join("local-sessions"));
+    let mut local_cfg = ServerConfig::new(&ws, dir.path().join("local-sessions"));
+    local_cfg.trust_store_path = Some(dir.path().join("local-trust.toml"));
     let local_core = Arc::new(
         ServerCore::new(
             local_cfg,
-            scripted_three_turn_bash_registry("echo local-grant"),
+            scripted_three_turn_bash_registry("find . -maxdepth 0 -exec echo local-grant \\;"),
         )
         .unwrap(),
     );
@@ -297,6 +321,7 @@ async fn live_grant_revocation_and_permissions_api_over_local_and_http_clients()
 
     // 2. HttpClient (live TCP server)
     let mut http_cfg = ServerConfig::new(&ws, dir.path().join("http-sessions"));
+    http_cfg.trust_store_path = Some(dir.path().join("http-trust.toml"));
     http_cfg.listen = ListenAddr::Tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
     http_cfg.auth = AuthConfig {
         token: Some(AuthToken::new(PERM_TEST_TOKEN)),
@@ -305,7 +330,7 @@ async fn live_grant_revocation_and_permissions_api_over_local_and_http_clients()
     let http_core = Arc::new(
         ServerCore::new(
             http_cfg,
-            scripted_three_turn_bash_registry("echo http-grant"),
+            scripted_three_turn_bash_registry("find . -maxdepth 0 -exec echo http-grant \\;"),
         )
         .unwrap(),
     );

@@ -1,9 +1,8 @@
 use super::{PermissionEffect, PermissionOptions, Resource};
 use rpi_policy::{
-    ActionNormalizer, CompiledRule, DefaultActionNormalizer, DefaultPolicyEngine, EvaluationResult,
-    McpAnnotations, NormalizeContext, PolicyDecision, PolicyEngine, PolicyEvalInput,
-    PolicySnapshot, RiskLevel, RuleSuggester, SandboxMode, SuggestedApproval, ToolAction,
-    compute_risk_badges,
+    ActionNormalizer, CompiledRule, DefaultActionNormalizer, DefaultPolicyEngine, McpAnnotations,
+    NormalizeContext, PolicyDecision, PolicyEngine, PolicyEvalInput, PolicySnapshot, RiskLevel,
+    RuleSuggester, SandboxMode, SuggestedApproval, ToolAction, compute_risk_badges,
 };
 use rpi_protocol::ToolOrigin;
 use serde_json::{Map, Value};
@@ -18,8 +17,6 @@ pub(crate) struct Evaluation {
     pub risk_level: RiskLevel,
     pub risk_badges: Vec<String>,
     pub suggested: SuggestedApproval,
-    pub action: ToolAction,
-    pub policy_eval: EvaluationResult,
 }
 
 fn to_permission_effect(decision: PolicyDecision) -> PermissionEffect {
@@ -106,8 +103,6 @@ pub(crate) async fn evaluate(
             risk_level: policy_eval.risk_level,
             risk_badges,
             suggested,
-            action,
-            policy_eval,
         };
     }
 
@@ -146,8 +141,6 @@ pub(crate) async fn evaluate(
             },
             risk_badges,
             suggested,
-            action,
-            policy_eval,
         };
     }
 
@@ -162,8 +155,6 @@ pub(crate) async fn evaluate(
             risk_level: policy_eval.risk_level,
             risk_badges,
             suggested,
-            action,
-            policy_eval,
         };
     }
 
@@ -184,7 +175,5 @@ pub(crate) async fn evaluate(
         risk_level: policy_eval.risk_level,
         risk_badges,
         suggested,
-        action,
-        policy_eval,
     }
 }

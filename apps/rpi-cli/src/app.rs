@@ -1,8 +1,8 @@
 //! Top-level dispatch for the five orthogonal `rpi` CLI entrypoints.
 
 use crate::{
-    args::{Approval, Args, SubCommand},
-    connect::{self, AutoApprovePolicy},
+    args::{Args, SubCommand},
+    connect,
     error::CliError,
     policy_cmd, run, serve, session_cmd, tui,
 };
@@ -31,12 +31,7 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<ExitCode> {
         }
         None => {
             ensure_terminal()?;
-            let auto_approve = if args.session.approval == Some(Approval::AutoApprove) {
-                AutoApprovePolicy::AllowFromCli
-            } else {
-                AutoApprovePolicy::FromConfig
-            };
-            let conn = connect::connect(&args.connect, auto_approve).await?;
+            let conn = connect::connect(&args.connect).await?;
             let session_result =
                 connect::resolve_session(&conn.client, &args.session, None, &conn.cwd).await;
             let session = match session_result {

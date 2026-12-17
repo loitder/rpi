@@ -45,9 +45,9 @@ fn run_inspect(args: PolicyInspectArgs) -> anyhow::Result<ExitCode> {
     let effective_sandbox = args
         .sandbox
         .map(Into::into)
-        .unwrap_or_else(|| snapshot.default_sandbox.clone());
+        .unwrap_or_else(|| effective_mode.sandbox_mode());
 
-    let view = inspect_policy_snapshot(&snapshot, effective_mode, effective_sandbox, &[], &[]);
+    let view = inspect_policy_snapshot(&snapshot, effective_mode, effective_sandbox, &[]);
 
     let mut stdout = std::io::stdout().lock();
     if args.json {
@@ -68,13 +68,6 @@ fn write_inspect_report(
     writeln!(out, "Sandbox Mode:     {}", view.sandbox_mode)?;
     writeln!(out, "Sandbox Host:     {:?}", view.sandbox_availability)?;
     writeln!(out, "Workspace Trust:  {:?}", view.workspace_trust)?;
-    writeln!(
-        out,
-        "Governance Locks: disable_bypass_mode={}, disable_auto_mode={}, allow_managed_hooks_only={}",
-        view.governance.disable_bypass_mode,
-        view.governance.disable_auto_mode,
-        view.governance.allow_managed_hooks_only
-    )?;
 
     writeln!(out)?;
     if view.effective_rules.is_empty() {
@@ -160,7 +153,7 @@ fn run_check(args: PolicyCheckArgs) -> anyhow::Result<ExitCode> {
     let effective_sandbox = args
         .sandbox
         .map(Into::into)
-        .unwrap_or_else(|| snapshot.default_sandbox.clone());
+        .unwrap_or_else(|| effective_mode.sandbox_mode());
 
     let mut norm_ctx = NormalizeContext::for_workspace(cwd);
     norm_ctx.mcp_trust = snapshot.mcp_trust_map();
@@ -255,9 +248,6 @@ fn write_human_report(
     match &result.matched_rule {
         Some(rule) => writeln!(out, "Matched Rule:   ({}, {})", rule.tier, rule.rule_id)?,
         None => writeln!(out, "Matched Rule:   <fallback>")?,
-    }
-    if result.auto_eval_required {
-        writeln!(out, "Auto Eval:      required")?;
     }
     writeln!(out, "Reason:         {}", result.reason)?;
 

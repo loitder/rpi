@@ -1,10 +1,14 @@
 //! Pure [`rpi_client::Client`] + [`rpi_protocol::ServerEvent`] driven TUI state machine.
 
 use super::{
+    approval_fmt,
     input::{Action, Editor},
+    notify,
+    permissions::PermissionsPanel,
     skills::Skills,
     terminal::Terminal,
     transcript::Transcript,
+    trust_prompt::TrustPrompt,
     view::{self, DrawPhase},
 };
 use crate::{
@@ -16,8 +20,9 @@ use crossterm::event::EventStream;
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use rpi_client::{Client, ClientEventStream, ListApprovalsQuery, ListItemsQuery};
 use rpi_protocol::{
-    ApprovalRequest, ApprovalStatusFilter, Item, ResourceEntry, RunStatus, ServerEvent,
-    ServerEventPayload, Session, SessionId, SessionStatus, SortOrder,
+    ApprovalRequest, ApprovalStatusFilter, Item, PermissionModeDto, ResourceEntry, RunStatus,
+    ServerEvent, ServerEventPayload, Session, SessionId, SessionPermissionsView, SessionStatus,
+    SortOrder, UpdateSessionPermissionsRequest,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -28,6 +33,7 @@ use tokio::time::{self, Instant};
 
 /// All input and event sources share a maximum rate of thirty frames per second.
 const FRAME_INTERVAL: Duration = Duration::from_millis(34);
+const TOAST_DURATION: Duration = Duration::from_millis(2500);
 
 struct Frames {
     dirty: bool,
@@ -58,6 +64,8 @@ type Operations = FuturesUnordered<BoxFuture<'static, (SessionId, bool, anyhow::
 type Subscriptions =
     FuturesUnordered<BoxFuture<'static, (SessionId, anyhow::Result<ClientEventStream>)>>;
 type Resyncs = FuturesUnordered<BoxFuture<'static, (SessionId, anyhow::Result<ResyncPayload>)>>;
+type PermissionsFetches =
+    FuturesUnordered<BoxFuture<'static, (SessionId, anyhow::Result<SessionPermissionsView>)>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResyncKind {
@@ -71,6 +79,7 @@ struct ResyncPayload {
     items: Vec<Item>,
     pending_approvals: Option<Vec<ApprovalRequest>>,
     skills: Option<Vec<ResourceEntry>>,
+    permissions: Option<SessionPermissionsView>,
     rebaseline: bool,
 }
 
@@ -79,9 +88,14 @@ pub(super) struct UiSession {
     pub items: Vec<Item>,
     pub pending_approvals: Vec<ApprovalRequest>,
     pub approvals: super::approvals::Approvals,
+    pub permissions: Option<SessionPermissionsView>,
+    pub permissions_panel: PermissionsPanel,
+    pub trust_prompt: TrustPrompt,
     pub editor: Editor,
     pub transcript: Transcript,
     pub skills: Skills,
+    pub last_editor_activity: Option<Instant>,
+    pub status_toast: Option<(String, Instant)>,
     pub unread: bool,
 }
 
@@ -94,11 +108,27 @@ impl UiSession {
             items: Vec::new(),
             pending_approvals: Vec::new(),
             approvals: super::approvals::Approvals::default(),
+            permissions: None,
+            permissions_panel: PermissionsPanel::default(),
+            trust_prompt: TrustPrompt::default(),
             editor: Editor::default(),
             transcript,
             skills: Skills::default(),
+            last_editor_activity: None,
+            status_toast: None,
             unread: false,
         }
+    }
+
+    pub(super) fn set_toast(&mut self, message: impl Into<String>) {
+        self.status_toast = Some((message.into(), Instant::now() + TOAST_DURATION));
+    }
+
+    pub(super) fn active_toast(&self, now: Instant) -> Option<&str> {
+        self.status_toast
+            .as_ref()
+            .filter(|(_, expires)| *expires > now)
+            .map(|(text, _)| text.as_str())
     }
 
     fn upsert_item(&mut self, item: Item) {
@@ -111,8 +141,30 @@ impl UiSession {
     }
 
     fn input(&mut self, event: crossterm::event::Event) -> Action {
-        if let Some(request) = self.pending_approvals.first() {
-            return self.approvals.event(&event, request);
+        if self.trust_prompt.is_open() {
+            return self
+                .trust_prompt
+                .event(&event, std::path::Path::new(&self.session.cwd));
+        }
+        if !self.pending_approvals.is_empty() {
+            let transcript_hit = match &event {
+                crossterm::event::Event::Mouse(mouse) => {
+                    self.transcript.contains(mouse.column, mouse.row)
+                }
+                _ => false,
+            };
+            return self.approvals.event(
+                &event,
+                &self.pending_approvals,
+                self.last_editor_activity,
+                transcript_hit,
+                Instant::now(),
+            );
+        }
+        if self.permissions_panel.is_open() {
+            return self
+                .permissions_panel
+                .event(&event, self.permissions.as_ref());
         }
         if self.skills.panel_open() {
             return self
@@ -126,7 +178,14 @@ impl UiSession {
         if let Some(action) = self.skills.event(&event, &mut self.editor) {
             return action;
         }
+        let is_typing_event = matches!(
+            event,
+            crossterm::event::Event::Key(_) | crossterm::event::Event::Paste(_)
+        );
         let action = self.editor.event(event);
+        if is_typing_event && matches!(action, Action::Changed | Action::Submit(_)) {
+            self.last_editor_activity = Some(Instant::now());
+        }
         self.skills.sync(&self.editor);
         action
     }
@@ -142,10 +201,12 @@ pub(crate) struct App {
     operations: Operations,
     subscriptions: Subscriptions,
     resyncs: Resyncs,
+    permissions_fetches: PermissionsFetches,
     queue: VecDeque<(SessionId, Input)>,
     busy: BTreeSet<SessionId>,
     events: Option<ClientEventStream>,
     frames: Frames,
+    terminal_focused: bool,
     pub(super) exiting: Option<ExitCode>,
 }
 
@@ -166,10 +227,15 @@ impl App {
             .await
             .map(|r| r.skills)
             .unwrap_or_default();
+        let initial_permissions = client.get_session_permissions(&session_id).await.ok();
 
         let mut ui = UiSession::new(session);
         ui.items = initial_items;
         ui.skills = Skills::new(initial_skills);
+        if let Some(ref perms) = initial_permissions {
+            ui.trust_prompt.sync(perms);
+        }
+        ui.permissions = initial_permissions;
         ui.transcript.baseline(&ui.session, &ui.items);
 
         let mut states = BTreeMap::new();
@@ -185,10 +251,12 @@ impl App {
             operations: Operations::new(),
             subscriptions: Subscriptions::new(),
             resyncs: Resyncs::new(),
+            permissions_fetches: PermissionsFetches::new(),
             queue: VecDeque::new(),
             busy: BTreeSet::new(),
             events: Some(stream),
             frames: Frames::new(),
+            terminal_focused: true,
             exiting: None,
         })
     }
@@ -225,6 +293,35 @@ impl App {
             }
             .boxed(),
         );
+    }
+
+    fn spawn_permissions_refresh(&mut self, session_id: SessionId) {
+        let client = self.client.clone();
+        self.permissions_fetches.push(
+            async move {
+                let res = client
+                    .get_session_permissions(&session_id)
+                    .await
+                    .map_err(anyhow::Error::from);
+                (session_id, res)
+            }
+            .boxed(),
+        );
+    }
+
+    fn next_ui_deadline(&self) -> Option<Instant> {
+        let now = Instant::now();
+        let state = self.states.get(&self.current)?;
+        let toast = state
+            .status_toast
+            .as_ref()
+            .map(|(_, expires)| *expires)
+            .filter(|expires| *expires > now);
+        let guard = state.approvals.armed_at(now);
+        match (toast, guard) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     pub(crate) fn enqueue(&mut self, id: SessionId, input: Input) {
@@ -318,6 +415,42 @@ impl App {
                     state.unread |= id != self.current;
                 }
             }
+            Ok(Outcome::PermissionsPanel(view)) => {
+                if let Some(state) = self.states.get_mut(&id) {
+                    state.transcript.leave_browse();
+                    state.skills.close();
+                    state.permissions_panel.open(&view);
+                    state.permissions = Some(*view);
+                    state.unread |= id != self.current;
+                }
+            }
+            Ok(Outcome::PermissionsUpdated(view)) => {
+                if let Some(state) = self.states.get_mut(&id) {
+                    let toast = permissions_update_toast(state.permissions.as_ref(), &view);
+                    state.permissions_panel.sync(&view);
+                    state.trust_prompt.sync(&view);
+                    state.permissions = Some(*view);
+                    state.set_toast(toast);
+                }
+            }
+            Ok(Outcome::GrantsRevoked {
+                grant_id,
+                revoked_count,
+            }) => {
+                let msg = if let Some(gid) = grant_id {
+                    if revoked_count > 0 {
+                        format!("Revoked grant {gid}")
+                    } else {
+                        format!("No active grant matched {gid}")
+                    }
+                } else {
+                    format!("Cleared {revoked_count} session grant(s)")
+                };
+                if let Some(state) = self.states.get_mut(&id) {
+                    state.set_toast(msg);
+                }
+                self.spawn_permissions_refresh(id);
+            }
             Ok(Outcome::CheckedOut(resp)) => {
                 for line in output::format_command_outcome(&Outcome::CheckedOut(resp))? {
                     self.notice(&id, &line);
@@ -382,6 +515,11 @@ impl App {
                     {
                         state.skills = Skills::new(skills);
                     }
+                    if let Some(permissions) = payload.permissions {
+                        state.permissions_panel.sync(&permissions);
+                        state.trust_prompt.sync(&permissions);
+                        state.permissions = Some(permissions);
+                    }
                     if payload.rebaseline {
                         state.transcript.baseline(&state.session, &state.items);
                     } else {
@@ -397,6 +535,21 @@ impl App {
         self.frames.dirty = true;
     }
 
+    fn apply_permissions(
+        &mut self,
+        session_id: SessionId,
+        result: anyhow::Result<SessionPermissionsView>,
+    ) {
+        if let Ok(view) = result
+            && let Some(state) = self.states.get_mut(&session_id)
+        {
+            state.permissions_panel.sync(&view);
+            state.trust_prompt.sync(&view);
+            state.permissions = Some(view);
+            self.frames.dirty = true;
+        }
+    }
+
     pub(crate) fn apply_event(&mut self, event: ServerEvent) {
         let sid = event.session_id.clone();
         let Some(state) = self.states.get_mut(&sid) else {
@@ -404,6 +557,8 @@ impl App {
         };
 
         let mut resync_kind: Option<ResyncKind> = None;
+        let mut refresh_permissions = false;
+        let mut notify_title: Option<String> = None;
         let mut notices: Vec<String> = Vec::new();
 
         match &event.payload {
@@ -484,6 +639,7 @@ impl App {
                 {
                     *existing = (**approval).clone();
                 } else {
+                    notify_title = Some(approval_fmt::action_title(approval));
                     state.pending_approvals.push((**approval).clone());
                 }
             }
@@ -494,6 +650,7 @@ impl App {
                 {
                     state.session.status = SessionStatus::Busy;
                 }
+                refresh_permissions = true;
             }
             _ => {}
         }
@@ -505,7 +662,15 @@ impl App {
             self.notice(&sid, &line);
         }
         if let Some(kind) = resync_kind {
-            self.spawn_resync(sid, kind);
+            self.spawn_resync(sid.clone(), kind);
+        }
+        if refresh_permissions {
+            self.spawn_permissions_refresh(sid);
+        }
+        if !self.terminal_focused
+            && let Some(title) = notify_title
+        {
+            notify::approval_requested(&title);
         }
         self.frames.dirty = true;
     }
@@ -521,12 +686,70 @@ impl App {
                         let result = client
                             .reply_approval(&approval_id, reply)
                             .await
-                            .map(|_| Outcome::ApprovalResponded(approval_id))
+                            .map(|_| Outcome::ApprovalResponded)
                             .map_err(Into::into);
                         (id, false, result)
                     }
                     .boxed(),
                 );
+            }
+            Action::CyclePermissionMode => {
+                let state = &self.states[&self.current];
+                let current_mode = state
+                    .permissions
+                    .as_ref()
+                    .map(|p| p.mode)
+                    .unwrap_or(PermissionModeDto::Auto);
+                let next = next_cycle_permission_mode(current_mode);
+                self.dispatch_set_permission_mode(next);
+            }
+            Action::SetPermissionMode(mode) => {
+                self.dispatch_set_permission_mode(mode);
+            }
+            Action::SetWorkspaceTrust(action) => {
+                self.dispatch_update_permissions(UpdateSessionPermissionsRequest {
+                    workspace_trust: Some(action),
+                    ..UpdateSessionPermissionsRequest::default()
+                });
+            }
+            Action::RevokeGrant(grant_id) => {
+                let client = self.client.clone();
+                let id = self.current.clone();
+                self.operations.push(
+                    async move {
+                        let result = client
+                            .revoke_session_grant(&id, &grant_id)
+                            .await
+                            .map(|resp| Outcome::GrantsRevoked {
+                                grant_id: Some(grant_id),
+                                revoked_count: resp.revoked_count,
+                            })
+                            .map_err(Into::into);
+                        (id, false, result)
+                    }
+                    .boxed(),
+                );
+            }
+            Action::ClearGrants => {
+                let client = self.client.clone();
+                let id = self.current.clone();
+                self.operations.push(
+                    async move {
+                        let result = client
+                            .clear_session_grants(&id)
+                            .await
+                            .map(|resp| Outcome::GrantsRevoked {
+                                grant_id: None,
+                                revoked_count: resp.revoked_count,
+                            })
+                            .map_err(Into::into);
+                        (id, false, result)
+                    }
+                    .boxed(),
+                );
+            }
+            Action::RefreshPermissions => {
+                self.spawn_permissions_refresh(self.current.clone());
             }
             Action::Cancel => self.cancel()?,
             Action::Exit => self.exiting = Some(ExitCode::SUCCESS),
@@ -600,12 +823,37 @@ impl App {
         Ok(())
     }
 
+    fn dispatch_set_permission_mode(&mut self, mode: PermissionModeDto) {
+        self.dispatch_update_permissions(UpdateSessionPermissionsRequest {
+            mode: Some(mode),
+            ..UpdateSessionPermissionsRequest::default()
+        });
+    }
+
+    fn dispatch_update_permissions(&mut self, req: UpdateSessionPermissionsRequest) {
+        let client = self.client.clone();
+        let id = self.current.clone();
+        self.operations.push(
+            async move {
+                let result = client
+                    .update_session_permissions(&id, req)
+                    .await
+                    .map(|updated| Outcome::PermissionsUpdated(Box::new(updated)))
+                    .map_err(Into::into);
+                (id, false, result)
+            }
+            .boxed(),
+        );
+    }
+
     fn cancel(&mut self) -> anyhow::Result<()> {
         let state = self
             .states
             .get_mut(&self.current)
             .expect("current session registered");
-        if state.pending_approvals.is_empty() && state.skills.close() {
+        if state.pending_approvals.is_empty()
+            && (state.permissions_panel.close() || state.skills.close())
+        {
             self.frames.dirty = true;
             return Ok(());
         }
@@ -644,6 +892,9 @@ impl App {
             Some((id, result)) = self.resyncs.next() => {
                 self.apply_resync(id, result);
             }
+            Some((id, result)) = self.permissions_fetches.next() => {
+                self.apply_permissions(id, result);
+            }
             frame = next_event(&mut self.events), if self.events.is_some() => {
                 match frame {
                     Some(Ok(event)) => self.apply_event(event),
@@ -659,6 +910,31 @@ impl App {
             }
         }
         Ok(())
+    }
+}
+
+fn permissions_update_toast(
+    previous: Option<&SessionPermissionsView>,
+    updated: &SessionPermissionsView,
+) -> String {
+    if let Some(prev) = previous
+        && (prev.workspace_trust != updated.workspace_trust
+            || (!prev.workspace_trust_known && updated.workspace_trust_known))
+    {
+        return if updated.workspace_trust == "trusted" {
+            "Workspace trusted".into()
+        } else {
+            "Continuing without repository allow rules".into()
+        };
+    }
+    let mode_label = view::permission_mode_label(updated.mode, false).0;
+    format!("Mode switched to {mode_label} ({})", updated.sandbox_mode)
+}
+
+pub(super) fn next_cycle_permission_mode(current: PermissionModeDto) -> PermissionModeDto {
+    match current {
+        PermissionModeDto::Auto => PermissionModeDto::ReadOnly,
+        PermissionModeDto::ReadOnly | PermissionModeDto::FullAccess => PermissionModeDto::Auto,
     }
 }
 
@@ -708,11 +984,13 @@ async fn fetch_resync(
                 .await
                 .map(|r| r.skills)
                 .ok();
+            let permissions = client.get_session_permissions(session_id).await.ok();
             Ok(ResyncPayload {
                 session: None,
                 items,
                 pending_approvals: None,
                 skills,
+                permissions,
                 rebaseline: true,
             })
         }
@@ -723,6 +1001,7 @@ async fn fetch_resync(
                 items,
                 pending_approvals: None,
                 skills: None,
+                permissions: None,
                 rebaseline: false,
             })
         }
@@ -742,11 +1021,13 @@ async fn fetch_resync(
                 .await
                 .map(|r| r.skills)
                 .ok();
+            let permissions = client.get_session_permissions(session_id).await.ok();
             Ok(ResyncPayload {
                 session: Some(session),
                 items,
                 pending_approvals: Some(approvals),
                 skills,
+                permissions,
                 rebaseline: true,
             })
         }
@@ -851,6 +1132,7 @@ async fn drive(terminal: &mut Terminal, app: &mut App) -> anyhow::Result<ExitCod
             return Ok(code);
         }
         app.drain_queue();
+        let ui_deadline = app.next_ui_deadline();
         tokio::select! {
             Some((id, serial, result)) = app.operations.next() => {
                 app.complete(id, serial, result)?;
@@ -861,12 +1143,32 @@ async fn drive(terminal: &mut Terminal, app: &mut App) -> anyhow::Result<ExitCod
             Some((id, result)) = app.resyncs.next() => {
                 app.apply_resync(id, result);
             }
+            Some((id, result)) = app.permissions_fetches.next() => {
+                app.apply_permissions(id, result);
+            }
+            _ = async {
+                if let Some(deadline) = ui_deadline {
+                    time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                app.frames.dirty = true;
+            }
             received = tokio::signal::ctrl_c() => {
                 received?;
                 app.cancel()?;
             }
             event = input.next() => {
                 let action = match event {
+                    Some(Ok(crossterm::event::Event::FocusLost)) => {
+                        app.terminal_focused = false;
+                        Action::None
+                    }
+                    Some(Ok(crossterm::event::Event::FocusGained)) => {
+                        app.terminal_focused = true;
+                        Action::None
+                    }
                     Some(Ok(event)) => app
                         .states
                         .get_mut(&app.current)
@@ -991,7 +1293,16 @@ mod tests {
                     }
                 ],
                 "defaults": {
-                    "permissions": { "mode": "ask", "rules": [] }
+                    "permissions": {
+                        "mode": "auto",
+                        "rules": [
+                            {
+                                "id": "ask-write",
+                                "tool": { "kind": "builtin", "name": "write" },
+                                "effect": "ask"
+                            }
+                        ]
+                    }
                 }
             })
             .to_string(),
@@ -1042,6 +1353,23 @@ mod tests {
                 KeyModifiers::NONE
             ))),
             Action::Submit("draft\nsecond line".into())
+        );
+    }
+
+    #[test]
+    fn shift_tab_cycles_safe_modes_and_never_enters_full_access() {
+        assert_eq!(
+            next_cycle_permission_mode(PermissionModeDto::Auto),
+            PermissionModeDto::ReadOnly
+        );
+        assert_eq!(
+            next_cycle_permission_mode(PermissionModeDto::ReadOnly),
+            PermissionModeDto::Auto
+        );
+        // FullAccess returns safely to Auto and never cycles back into FullAccess.
+        assert_eq!(
+            next_cycle_permission_mode(PermissionModeDto::FullAccess),
+            PermissionModeDto::Auto
         );
     }
 

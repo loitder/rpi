@@ -51,7 +51,7 @@ pub(crate) struct Session {
     log: Storage,
     fault: Option<String>,
     pub(super) settings: WorkspaceOptions,
-    resources: PromptSnapshot,
+    pub(super) resources: PromptSnapshot,
     pub(super) environment: Environment,
     pub(super) active: Option<ActiveRun>,
     item_id_seq: Arc<AtomicU64>,
@@ -161,43 +161,7 @@ impl Session {
         let (events, _) = broadcast::channel(256);
         let (request_tx, requests) = mpsc::channel(execution::REQUEST_CAPACITY);
         let (display_tx, display) = broadcast::channel(256);
-        let mut policy_snapshot = match options.workspace.policy_snapshot.clone() {
-            Some(snapshot) => snapshot,
-            None => {
-                let paths = rpi_policy::PolicyPaths {
-                    managed: None,
-                    user_global: None,
-                    project_shared: Some(options.workspace.cwd.join(".rpi").join("policy.toml")),
-                    project_local: Some(
-                        options.workspace.cwd.join(".rpi").join("policy.local.toml"),
-                    ),
-                };
-                let loader = rpi_policy::FsPolicyConfigLoader::with_paths(paths, None);
-                rpi_policy::PolicyConfigLoader::load(
-                    &loader,
-                    &options.workspace.cwd,
-                    &rpi_policy::CliPolicyArgs::default(),
-                    options.workspace.workspace_trust,
-                )
-                .unwrap_or_else(|_| {
-                    rpi_policy::PolicySnapshot::empty(
-                        options.workspace.cwd.clone(),
-                        options.workspace.workspace_trust,
-                    )
-                })
-            }
-        };
-        if let Some(scope) = &options.workspace.subagent_scope {
-            let tightened = scope
-                .effective_mode
-                .stricter(options.workspace.permissions.mode.to_policy_mode());
-            options.workspace.permissions.mode = crate::ApprovalMode::from_policy_mode(tightened);
-            policy_snapshot.default_sandbox = policy_snapshot
-                .default_sandbox
-                .clone()
-                .stricter(scope.effective_sandbox.clone());
-            policy_snapshot.rules.extend(scope.extra_denies.clone());
-        }
+        let policy_snapshot = load_policy_snapshot(&options.workspace);
         let approvals = super::approval::Approvals::new(
             options.approval,
             registry,
@@ -828,7 +792,7 @@ impl Session {
             })
     }
 
-    fn busy_error(&self) -> SessionError {
+    pub(super) fn busy_error(&self) -> SessionError {
         SessionError::Busy {
             active_run_id: self.active.as_ref().map(|active| active.id.clone()),
         }
@@ -993,6 +957,14 @@ impl Session {
             }
             Command::SetPermissionMode { mode, reply } => {
                 let result = self.set_permission_mode(mode);
+                let _ = reply.send(result);
+            }
+            Command::SetWorkspaceTrust {
+                trust,
+                known,
+                reply,
+            } => {
+                let result = self.set_workspace_trust(trust, known);
                 let _ = reply.send(result);
             }
             Command::PermissionsView { reply } => {
@@ -1920,6 +1892,27 @@ impl Session {
             let _ = reply.send(response);
         }
     }
+}
+
+pub(super) fn load_policy_snapshot(workspace: &WorkspaceOptions) -> rpi_policy::PolicySnapshot {
+    if let Some(snapshot) = workspace.policy_snapshot.clone() {
+        return snapshot;
+    }
+    let paths = rpi_policy::PolicyPaths {
+        user_global: None,
+        project_shared: Some(workspace.cwd.join(".rpi").join("policy.toml")),
+        project_local: Some(workspace.cwd.join(".rpi").join("policy.local.toml")),
+    };
+    let loader = rpi_policy::FsPolicyConfigLoader::with_paths(paths, None);
+    rpi_policy::PolicyConfigLoader::load(
+        &loader,
+        &workspace.cwd,
+        &rpi_policy::CliPolicyArgs::default(),
+        workspace.workspace_trust,
+    )
+    .unwrap_or_else(|_| {
+        rpi_policy::PolicySnapshot::empty(workspace.cwd.clone(), workspace.workspace_trust)
+    })
 }
 
 fn task_error(error: tokio::task::JoinError) -> SessionError {

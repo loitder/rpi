@@ -1597,7 +1597,7 @@ async fn display_order_preserves_tool_preparation_and_last_delta_before_settleme
 
 fn unrestricted_workspace(cwd: impl Into<std::path::PathBuf>) -> crate::WorkspaceOptions {
     let mut options = crate::WorkspaceOptions::new(cwd);
-    options.permissions.mode = crate::ApprovalMode::AutoApprove;
+    options.permissions.mode = crate::ApprovalMode::FullAccess;
     options
 }
 

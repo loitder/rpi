@@ -13,15 +13,6 @@ use rpi_protocol::{
 use rpi_server::{BootstrapOverrides, ServerHost, discover_config_path};
 use std::path::{Path, PathBuf};
 
-/// Controls whether local embedded mode permits client-requested `auto_approve`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AutoApprovePolicy {
-    /// Follow `rpi.json` `server.allowAutoApprove` setting.
-    FromConfig,
-    /// Permit `auto_approve` because the user explicitly opted in on the CLI.
-    AllowFromCli,
-}
-
 /// Connected control-plane client alongside optional in-process embedded [`ServerHost`].
 pub(crate) struct ConnectedClient {
     pub client: Client,
@@ -58,10 +49,11 @@ pub(crate) fn resolve_cwd(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
 
 /// Connects to either a remote `rpi-server` (`--server` / `RPI_SERVER`) or starts a local
 /// embedded [`ServerHost`] backed by `rpi.json`.
-pub(crate) async fn connect(
-    args: &ConnectArgs,
-    auto_approve: AutoApprovePolicy,
-) -> anyhow::Result<ConnectedClient> {
+///
+/// Local embedded sessions default `allow_full_access = true` so the local user can opt into
+/// `Full Access` from `/permissions` or `--approval full-access`; remote `rpi serve` daemons keep
+/// `allow_full_access = false` unless explicitly opted in.
+pub(crate) async fn connect(args: &ConnectArgs) -> anyhow::Result<ConnectedClient> {
     let cwd = resolve_cwd(args.cwd.as_deref())?;
     if let Some(server) = args.server.as_deref() {
         return connect_remote(server, args.token.clone(), Some(&cwd));
@@ -77,10 +69,7 @@ pub(crate) async fn connect(
     let overrides = BootstrapOverrides {
         cwd: Some(cwd.clone()),
         session_dir: args.session_dir.clone(),
-        allow_auto_approve: match auto_approve {
-            AutoApprovePolicy::FromConfig => None,
-            AutoApprovePolicy::AllowFromCli => Some(true),
-        },
+        allow_full_access: Some(true),
         ..BootstrapOverrides::default()
     };
 

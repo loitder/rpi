@@ -149,18 +149,14 @@ impl AuthConfig {
 /// Server-wide permission ceiling merged with every client session permission policy.
 ///
 /// Client policies may narrow permissions further, but can never override server `deny`
-/// or mandatory `ask` rules, nor request `auto_approve`/`bypass_permissions` unless
-/// [`Self::allow_auto_approve`] is explicitly enabled and not locked by governance.
+/// or mandatory `ask` rules, nor request `full_access` unless [`Self::allow_full_access`]
+/// is explicitly enabled.
 #[derive(Debug, Clone, Default)]
 pub struct PolicyCeiling {
     /// Base permission policy enforced by the server.
     pub permissions: PermissionOptions,
-    /// Whether clients are permitted to request `auto_approve` / `bypass_permissions` mode.
-    pub allow_auto_approve: bool,
-    /// Managed governance lock disabling `bypass_permissions` / `auto_approve` globally.
-    pub disable_bypass_mode: bool,
-    /// Managed governance lock disabling `auto` mode globally.
-    pub disable_auto_mode: bool,
+    /// Whether clients are permitted to request `full_access` mode.
+    pub allow_full_access: bool,
 }
 
 impl PolicyCeiling {
@@ -175,11 +171,8 @@ impl PolicyCeiling {
         requested: Option<&PermissionsConfigDto>,
     ) -> Result<PermissionOptions, ServerError> {
         let mut ceiling_mode = self.permissions.mode;
-        if ceiling_mode.is_bypass() && (!self.allow_auto_approve || self.disable_bypass_mode) {
-            ceiling_mode = ApprovalMode::Ask;
-        }
-        if ceiling_mode == ApprovalMode::Auto && self.disable_auto_mode {
-            ceiling_mode = ApprovalMode::Ask;
+        if ceiling_mode.is_full_access() && !self.allow_full_access {
+            ceiling_mode = ApprovalMode::Auto;
         }
 
         let Some(client) = requested else {
@@ -189,58 +182,24 @@ impl PolicyCeiling {
             });
         };
 
-        let requested_mode = ApprovalMode::from_dto(client.mode);
         let effective_mode = match client.mode {
-            PermissionModeDto::AutoApprove | PermissionModeDto::BypassPermissions => {
-                if self.disable_bypass_mode
-                    || !self.allow_auto_approve
-                    || ceiling_mode.is_fail_closed()
-                    || ceiling_mode == ApprovalMode::Plan
-                {
+            PermissionModeDto::FullAccess => {
+                if !self.allow_full_access || ceiling_mode == ApprovalMode::ReadOnly {
                     return Err(ServerError::PolicyCeilingExceeded(
-                        "auto_approve/bypass_permissions mode is disallowed by server policy ceiling"
-                            .into(),
+                        "full_access mode is disallowed by server policy ceiling".into(),
                     ));
                 }
-                requested_mode
+                ApprovalMode::FullAccess
             }
             PermissionModeDto::Auto => {
-                if self.disable_auto_mode
-                    || ceiling_mode.is_fail_closed()
-                    || ceiling_mode == ApprovalMode::Plan
-                {
+                if ceiling_mode == ApprovalMode::ReadOnly {
                     return Err(ServerError::PolicyCeilingExceeded(
-                        "auto mode is disallowed by server policy ceiling or governance lock"
-                            .into(),
+                        "auto mode exceeds server read_only policy ceiling".into(),
                     ));
                 }
                 ApprovalMode::Auto
             }
-            PermissionModeDto::AcceptEdits => {
-                if ceiling_mode.is_fail_closed() || ceiling_mode == ApprovalMode::Plan {
-                    return Err(ServerError::PolicyCeilingExceeded(
-                        "accept_edits mode exceeds server strict policy ceiling".into(),
-                    ));
-                }
-                ApprovalMode::AcceptEdits
-            }
-            PermissionModeDto::Ask | PermissionModeDto::Default => {
-                if ceiling_mode.is_fail_closed() || ceiling_mode == ApprovalMode::Plan {
-                    return Err(ServerError::PolicyCeilingExceeded(
-                        "ask/default mode exceeds server strict policy ceiling".into(),
-                    ));
-                }
-                requested_mode
-            }
-            PermissionModeDto::Never | PermissionModeDto::DontAsk => {
-                if ceiling_mode == ApprovalMode::Plan {
-                    return Err(ServerError::PolicyCeilingExceeded(
-                        "never/dont_ask mode exceeds server plan-only ceiling".into(),
-                    ));
-                }
-                requested_mode
-            }
-            PermissionModeDto::Plan => ApprovalMode::Plan,
+            PermissionModeDto::ReadOnly => ApprovalMode::ReadOnly,
         };
 
         let mut rules = self.permissions.rules.clone();
@@ -272,9 +231,9 @@ impl PolicyCeiling {
                 )));
             }
             let rule = PermissionRule::from_dto(rule_dto);
-            if ceiling_mode.is_fail_closed() && rule.effect == PermissionEffect::Allow {
+            if ceiling_mode == ApprovalMode::ReadOnly && rule.effect == PermissionEffect::Allow {
                 return Err(ServerError::PolicyCeilingExceeded(format!(
-                    "client allow rule `{}` is disallowed under server never-approve ceiling",
+                    "client allow rule `{}` is disallowed under server read_only ceiling",
                     rule.id
                 )));
             }
@@ -344,6 +303,9 @@ pub struct ServerConfig {
     pub default_context_budget: Option<usize>,
     /// Default auto-compaction flag (requires `default_context_budget`).
     pub default_auto_compact: bool,
+    /// Optional explicit path for the persistent workspace trust store
+    /// (defaults to `~/.rpi/trusted-workspaces.toml` when `$HOME` is set).
+    pub trust_store_path: Option<PathBuf>,
     /// Additional skill directories inherited by sessions.
     pub skill_directories: Vec<PathBuf>,
     /// Compiled extensions (such as MCP tool extensions) attached to created/opened sessions.
@@ -374,6 +336,7 @@ impl ServerConfig {
             default_approval_timeout: None,
             default_context_budget: None,
             default_auto_compact: false,
+            trust_store_path: None,
             skill_directories: Vec::new(),
             extensions: Vec::new(),
             idle_unload: IdleUnloadConfig::default(),

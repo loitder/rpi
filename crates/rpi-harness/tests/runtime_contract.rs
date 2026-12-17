@@ -638,6 +638,6 @@ async fn concurrent_close_and_shutdown_join_before_releasing_the_writer() {
 
 fn unrestricted_workspace(cwd: impl Into<std::path::PathBuf>) -> rpi_harness::WorkspaceOptions {
     let mut options = rpi_harness::WorkspaceOptions::new(cwd);
-    options.permissions.mode = rpi_harness::ApprovalMode::AutoApprove;
+    options.permissions.mode = rpi_harness::ApprovalMode::FullAccess;
     options
 }

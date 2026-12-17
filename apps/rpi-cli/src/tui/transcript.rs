@@ -585,6 +585,13 @@ impl Transcript {
         self.viewport = area;
     }
 
+    pub fn contains(&self, column: u16, row: u16) -> bool {
+        column >= self.viewport.x
+            && column < self.viewport.x.saturating_add(self.viewport.width)
+            && row >= self.viewport.y
+            && row < self.viewport.y.saturating_add(self.viewport.height)
+    }
+
     pub fn browsing(&self) -> bool {
         self.browsing
     }

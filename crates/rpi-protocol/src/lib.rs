@@ -32,10 +32,10 @@ pub use api::{
     ExpandSkillRequest, ExpandSkillResponse, ForkSessionRequest, HealthResponse,
     ModelCapabilitiesDto, ModelInfo, ModelOptionsPatch, OpenSessionRequest, OpenSessionResponse,
     PermissionEffectDto, PermissionModeDto, PermissionRuleDto, PermissionsConfigDto,
-    PersistenceMode, PublicConfig, ReadyResponse, ReasoningEffort, RecentDecisionDto,
-    RecoverySummary, ResourceMatcherDto, RevokeGrantResponse, ServerInfo, SessionGrantDto,
+    PersistenceMode, PublicConfig, ReadyResponse, ReasoningEffort, RecoverySummary,
+    RepoPolicySummaryDto, ResourceMatcherDto, RevokeGrantResponse, ServerInfo, SessionGrantDto,
     SessionPermissionsView, SessionScopeFilter, StartRunRequest, ToolSelectorDto,
-    UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    UpdateSessionPermissionsRequest, UpdateSessionRequest, WorkspaceTrustActionDto,
 };
 pub use approval::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalReply, ApprovalRequest, ApprovalScope,
