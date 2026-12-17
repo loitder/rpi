@@ -307,7 +307,14 @@ async fn live_grant_revocation_and_permissions_api_over_local_and_http_clients()
 
     // 1. LocalClient (embedded)
     let mut local_cfg = ServerConfig::new(&ws, dir.path().join("local-sessions"));
-    local_cfg.trust_store_path = Some(dir.path().join("local-trust.toml"));
+    local_cfg.workspace_config = Some(rpi_config::WorkspaceConfig::new(
+        Vec::new(),
+        Some(rpi_config::WorkspaceTrustStore::with_path(
+            dir.path().join("local-trust.toml"),
+        )),
+        None,
+        None,
+    ));
     let local_core = Arc::new(
         ServerCore::new(
             local_cfg,
@@ -321,7 +328,14 @@ async fn live_grant_revocation_and_permissions_api_over_local_and_http_clients()
 
     // 2. HttpClient (live TCP server)
     let mut http_cfg = ServerConfig::new(&ws, dir.path().join("http-sessions"));
-    http_cfg.trust_store_path = Some(dir.path().join("http-trust.toml"));
+    http_cfg.workspace_config = Some(rpi_config::WorkspaceConfig::new(
+        Vec::new(),
+        Some(rpi_config::WorkspaceTrustStore::with_path(
+            dir.path().join("http-trust.toml"),
+        )),
+        None,
+        None,
+    ));
     http_cfg.listen = ListenAddr::Tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
     http_cfg.auth = AuthConfig {
         token: Some(AuthToken::new(PERM_TEST_TOKEN)),

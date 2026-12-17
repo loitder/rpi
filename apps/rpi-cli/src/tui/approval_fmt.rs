@@ -91,7 +91,7 @@ pub(crate) fn kind_banner(request: &ApprovalRequest) -> Option<&'static str> {
             Some("Sandbox escalation · re-runs once outside the OS sandbox")
         }
         ApprovalKind::WorkspaceTrust => {
-            Some("Workspace trust · enables repository .rpi/policy.toml and hooks")
+            Some("Workspace trust · enables repository .rpi/config.toml")
         }
         _ => None,
     }
@@ -255,9 +255,9 @@ pub(crate) fn choices(request: &ApprovalRequest) -> Vec<ApprovalChoice> {
         .contains(&ApprovalDecision::AllowAlways)
     {
         let label = if let Some(scope) = scope_summary(request) {
-            format!("Yes, always allow {scope} (.rpi/policy.local.toml)")
+            format!("Yes, always allow {scope} (.rpi/config.local.toml)")
         } else {
-            "Yes, always allow (save to .rpi/policy.local.toml)".into()
+            "Yes, always allow (save to .rpi/config.local.toml)".into()
         };
         choices.push(ApprovalChoice {
             decision: ApprovalDecision::AllowAlways,
@@ -493,7 +493,7 @@ mod tests {
         assert_eq!(list.len(), 4);
         assert!(list[1].label.contains("`cargo test *`"));
         assert!(list[2].label.contains("`cargo test *`"));
-        assert!(list[2].label.contains(".rpi/policy.local.toml"));
+        assert!(list[2].label.contains(".rpi/config.local.toml"));
         assert!(list[3].inline_feedback);
         assert!(has_deny_always(&request));
     }

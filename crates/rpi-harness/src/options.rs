@@ -139,7 +139,11 @@ pub struct WorkspaceOptions {
     pub builtin_tools: Vec<crate::tools::BuiltinTool>,
     /// Additional compiled tools and policy hooks, applied in registration order.
     pub extensions: Vec<crate::Extension>,
-    /// Additional directories containing skill subdirectories with SKILL.md files.
+    /// Global baseline instruction files prepended before workspace ancestor `AGENTS.md` files.
+    pub global_instruction_files: Vec<PathBuf>,
+    /// Global baseline skill directories prepended before workspace ancestor skill directories.
+    pub global_skill_directories: Vec<PathBuf>,
+    /// Additional directories containing skill subdirectories with SKILL.md files (highest precedence).
     pub skill_directories: Vec<PathBuf>,
     /// Optional conservative context byte budget checked before model requests.
     pub context_budget: Option<usize>,
@@ -147,8 +151,15 @@ pub struct WorkspaceOptions {
     /// Requires `context_budget`; disabled by default.
     pub auto_compact: bool,
     /// Optional pre-loaded multi-tier policy snapshot (`rpi-policy`).
+    /// When `None`, defaults to [`rpi_policy::PolicySnapshot::empty`] without reading disk.
     pub policy_snapshot: Option<rpi_policy::PolicySnapshot>,
-    /// Workspace trust state gating `.rpi/policy.toml` allow rules.
+    /// Optional summary of trust-gated entries in `<cwd>/.rpi/config.toml` injected by the host.
+    pub repo_policy_summary: Option<rpi_protocol::RepoPolicySummaryDto>,
+    /// Optional injected callback for persisting approved rules (`None` disables rule persistence).
+    pub rule_persister: Option<Arc<dyn crate::RulePersister>>,
+    /// Optional user home directory injected for `~/` expansion in compiled rules.
+    pub home_dir: Option<PathBuf>,
+    /// Workspace trust state gating `.rpi/config.toml`.
     pub workspace_trust: rpi_policy::WorkspaceTrust,
     /// Whether an explicit trust decision (trusted or untrusted) is already known for this workspace.
     pub workspace_trust_known: bool,
@@ -169,10 +180,15 @@ impl fmt::Debug for WorkspaceOptions {
             .field("max_output_bytes", &self.max_output_bytes)
             .field("builtin_tools", &self.builtin_tools)
             .field("extensions", &self.extensions)
+            .field("global_instruction_files", &self.global_instruction_files)
+            .field("global_skill_directories", &self.global_skill_directories)
             .field("skill_directories", &self.skill_directories)
             .field("context_budget", &self.context_budget)
             .field("auto_compact", &self.auto_compact)
             .field("policy_snapshot", &self.policy_snapshot)
+            .field("repo_policy_summary", &self.repo_policy_summary)
+            .field("has_rule_persister", &self.rule_persister.is_some())
+            .field("home_dir", &self.home_dir)
             .field("workspace_trust", &self.workspace_trust)
             .field("workspace_trust_known", &self.workspace_trust_known)
             .field("allow_full_access", &self.allow_full_access)
@@ -193,10 +209,15 @@ impl WorkspaceOptions {
             max_output_bytes: 32 * 1024,
             builtin_tools: crate::tools::BuiltinTool::coding(),
             extensions: Vec::new(),
+            global_instruction_files: Vec::new(),
+            global_skill_directories: Vec::new(),
             skill_directories: Vec::new(),
             context_budget: None,
             auto_compact: false,
             policy_snapshot: None,
+            repo_policy_summary: None,
+            rule_persister: None,
+            home_dir: None,
             workspace_trust: rpi_policy::WorkspaceTrust::Untrusted,
             workspace_trust_known: false,
             allow_full_access: true,

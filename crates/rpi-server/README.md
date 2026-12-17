@@ -7,8 +7,8 @@
 - **传输无关核心（`rpi_server::core::ServerCore`）**：
   - 零 `axum` / `http` / `hyper` / `tower-http` 依赖，以 Rust `async fn` 暴露全部业务用例，统一返回 `rpi-protocol` DTO 与 `ServerError`。
   - 内部托管 `ModelRegistry`（凭证严格隔离）、`EventHub`（有界环形回放缓冲与零竞态订阅锚点）、`ApprovalIndex`（全局 `/v1/approvals/*` 索引）、`IdempotencyStore`（SHA-256 请求体冲突检测）与后台空闲卸载任务。
-- **统一配置与宿主生命周期（`rpi_server::bootstrap`）**：
-  - `ConfigFile` 是全仓唯一 `camelCase` `rpi.json` 加载器（`deny_unknown_fields`、`${ENV_VAR}` 展开与启动校验、日志/API 自动脱敏）。
+- **纯注入宿主装配与生命周期（`rpi_server::bootstrap`）**：
+  - `assemble_from_loaded` / `ServerHost::from_loaded` 接收由 `rpi-config` 加载好的 `LoadedConfig`（本 crate 不直接读取或解析 TOML 文件），完成 `${ENV_VAR}` 凭证展开、模型注册表构建与 `WorkspaceConfig` 注入。
   - `ServerHost` 集中持有 `Arc<ServerCore>`、已连接的 stdio `McpConnection` 列表与后台空闲卸载任务，由本地嵌入式 `rpi` 与常驻 `rpi serve` 共用。
 - **HTTP / SSE 传输适配（`rpi_server::http`）**：
   - `HttpServer` / `build_router` 提供 HTTP REST + SSE（15s keepalive + `Last-Event-ID` 回放）+ 实时 `GET /openapi.json`（`openapi_doc()`），支持本地 TCP、强制 Bearer 鉴权的非 loopback TCP 与 `0600` 权限 Unix Domain Socket。
@@ -16,11 +16,11 @@
 ## 启动与离线导出
 
 ```sh
-# 本地 TCP（默认 127.0.0.1:4096，自动发现 rpi.json）
+# 本地 TCP（默认 127.0.0.1:4096，自动合并 ~/.rpi/config.toml 与工作区配置）
 rpi serve
 
 # 指定配置与本机 Unix Domain Socket（自动 chmod 0600）
-rpi serve --config rpi.json --listen unix:///tmp/rpi.sock
+rpi serve --config config.toml --listen unix:///tmp/rpi.sock
 
 # 非 loopback TCP（强制要求有效 Bearer Token）
 rpi serve --listen 0.0.0.0:4096 --token "$RPI_SERVER_TOKEN" --allowed-roots "$(pwd)"
@@ -32,10 +32,20 @@ rpi serve openapi --out openapi.json
 ## Rust 嵌入（`ServerHost`）
 
 ```rust,no_run
+use rpi_config::LoadedConfig;
+use rpi_policy::{CliPolicyArgs, WorkspaceTrust};
 use rpi_server::{BootstrapOverrides, HttpServer, ServerHost};
+use std::path::Path;
 
 async fn run_embedded_server() -> Result<(), Box<dyn std::error::Error>> {
-    let host = ServerHost::from_config_file("rpi.json", BootstrapOverrides::default()).await?;
+    let cwd = std::env::current_dir()?;
+    let loaded = LoadedConfig::discover_and_load(
+        Some(Path::new("config.toml")),
+        &cwd,
+        WorkspaceTrust::Trusted,
+        &CliPolicyArgs::default(),
+    )?;
+    let host = ServerHost::from_loaded(loaded, BootstrapOverrides::default()).await?;
     let http = HttpServer::bind(host.core().clone()).await?;
     http.serve_with_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;
@@ -56,7 +66,7 @@ async fn run_embedded_server() -> Result<(), Box<dyn std::error::Error>> {
 | 任务与控制 | `GET/POST .../runs`（`Idempotency-Key`）、`GET .../runs/{runId}`、`GET .../wait`、`GET .../steps`、`POST/DELETE .../inputs`（`steer` / `follow_up`）、`POST .../cancel` |
 | 审批与 SSE | `GET /v1/approvals`、`GET /v1/approvals/{approvalId}`、`POST /v1/approvals/{approvalId}/reply`、`GET /v1/sessions/{sessionId}/events`、`GET /v1/events` |
 
-完整线协议、`rpi.json` 配置项、错误码映射与 SSE 事件定义见 [控制面 API 与线协议规范](../../docs/api.md)，整体分层见 [整体架构](../../docs/architecture.md)。
+完整线协议、`config.toml` 配置项、错误码映射与 SSE 事件定义见 [控制面 API 与线协议规范](../../docs/api.md)，整体分层见 [整体架构](../../docs/architecture.md)。
 
 ## 离线 SDK 示例
 

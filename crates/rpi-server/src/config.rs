@@ -1,10 +1,11 @@
 //! Server listener, authentication, workspace root, policy ceiling, and lifecycle configuration.
 
 use crate::error::{ParseListenAddrError, ServerError, StartupError};
+use rpi_config::WorkspaceConfig;
 use rpi_harness::{
-    ApprovalMode, Extension, PermissionEffect, PermissionOptions, PermissionRule,
-    tools::BuiltinTool,
+    ApprovalMode, Extension, PermissionOptions, rule_config_from_dto, tools::BuiltinTool,
 };
+use rpi_policy::PolicyDecision;
 use rpi_protocol::{PermissionModeDto, PermissionsConfigDto};
 use std::{
     collections::BTreeSet,
@@ -170,15 +171,39 @@ impl PolicyCeiling {
         &self,
         requested: Option<&PermissionsConfigDto>,
     ) -> Result<PermissionOptions, ServerError> {
+        self.resolve_inner(requested, true)
+    }
+
+    /// Validates an optional client-supplied permission policy against this ceiling when host
+    /// ceiling rules are already compiled into the session's [`rpi_policy::PolicySnapshot`],
+    /// returning only the validated client overlay rules.
+    pub(crate) fn resolve_client_overlay(
+        &self,
+        requested: Option<&PermissionsConfigDto>,
+    ) -> Result<PermissionOptions, ServerError> {
+        self.resolve_inner(requested, false)
+    }
+
+    fn resolve_inner(
+        &self,
+        requested: Option<&PermissionsConfigDto>,
+        include_server_rules: bool,
+    ) -> Result<PermissionOptions, ServerError> {
         let mut ceiling_mode = self.permissions.mode;
         if ceiling_mode.is_full_access() && !self.allow_full_access {
             ceiling_mode = ApprovalMode::Auto;
         }
 
+        let base_rules = if include_server_rules {
+            self.permissions.rules.clone()
+        } else {
+            Vec::new()
+        };
+
         let Some(client) = requested else {
             return Ok(PermissionOptions {
                 mode: ceiling_mode,
-                rules: self.permissions.rules.clone(),
+                rules: base_rules,
             });
         };
 
@@ -202,7 +227,7 @@ impl PolicyCeiling {
             PermissionModeDto::ReadOnly => ApprovalMode::ReadOnly,
         };
 
-        let mut rules = self.permissions.rules.clone();
+        let mut rules = base_rules;
         let server_ids: BTreeSet<&str> = self
             .permissions
             .rules
@@ -230,8 +255,8 @@ impl PolicyCeiling {
                     rule_dto.id
                 )));
             }
-            let rule = PermissionRule::from_dto(rule_dto);
-            if ceiling_mode == ApprovalMode::ReadOnly && rule.effect == PermissionEffect::Allow {
+            let rule = rule_config_from_dto(rule_dto);
+            if ceiling_mode == ApprovalMode::ReadOnly && rule.effect == PolicyDecision::Allow {
                 return Err(ServerError::PolicyCeilingExceeded(format!(
                     "client allow rule `{}` is disallowed under server read_only ceiling",
                     rule.id
@@ -240,9 +265,9 @@ impl PolicyCeiling {
             rules.push(rule);
         }
 
-        // Because `rpi-harness` evaluates rules with precedence `Deny > Ask > Allow`,
-        // keeping all server `Deny` and mandatory `Ask` rules in `rules` guarantees
-        // client `Allow` rules can never override them.
+        // Because `rpi-policy` evaluates rules with precedence `Deny > (tier, priority, Ask > Allow)`,
+        // keeping all server `Deny` and mandatory `Ask` rules active guarantees client `Allow`
+        // rules can never override them.
         Ok(PermissionOptions {
             mode: effective_mode,
             rules,
@@ -303,10 +328,21 @@ pub struct ServerConfig {
     pub default_context_budget: Option<usize>,
     /// Default auto-compaction flag (requires `default_context_budget`).
     pub default_auto_compact: bool,
-    /// Optional explicit path for the persistent workspace trust store
-    /// (defaults to `~/.rpi/trusted-workspaces.toml` when `$HOME` is set).
-    pub trust_store_path: Option<PathBuf>,
-    /// Additional skill directories inherited by sessions.
+    /// Optional injected workspace configuration context (`rpi-config`) for per-session
+    /// `.rpi/config.toml` resolution, Workspace Trust persistence, and approval rule persistence.
+    ///
+    /// When `None`, [`crate::ServerCore`] operates strictly in memory without reading or writing
+    /// configuration files on disk.
+    pub workspace_config: Option<WorkspaceConfig>,
+    /// Optional user `$HOME` directory injected for `~/` expansion in compiled session rules.
+    pub home_dir: Option<PathBuf>,
+    /// Loaded configuration file paths surfaced by `GET /v1/config`.
+    pub config_files: Vec<String>,
+    /// Global baseline instruction files (`$RPI_HOME/AGENTS.md`) injected into sessions.
+    pub global_instruction_files: Vec<PathBuf>,
+    /// Global baseline skill directories (`~/.agents/skills`, `$RPI_HOME/skills`) injected before workspace ancestors.
+    pub global_skill_directories: Vec<PathBuf>,
+    /// Additional skill directories inherited by sessions (highest precedence).
     pub skill_directories: Vec<PathBuf>,
     /// Compiled extensions (such as MCP tool extensions) attached to created/opened sessions.
     pub extensions: Vec<Extension>,
@@ -336,7 +372,11 @@ impl ServerConfig {
             default_approval_timeout: None,
             default_context_budget: None,
             default_auto_compact: false,
-            trust_store_path: None,
+            workspace_config: None,
+            home_dir: None,
+            config_files: Vec::new(),
+            global_instruction_files: Vec::new(),
+            global_skill_directories: Vec::new(),
             skill_directories: Vec::new(),
             extensions: Vec::new(),
             idle_unload: IdleUnloadConfig::default(),

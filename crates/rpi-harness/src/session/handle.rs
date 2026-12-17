@@ -535,7 +535,8 @@ impl SessionHandle {
         receive.await.map_err(|_| SessionError::Closed)?
     }
 
-    /// Updates the session's workspace trust state and reloads repository-shared policy rules and hooks.
+    /// Updates the session's workspace trust state with a freshly resolved [`rpi_policy::PolicySnapshot`]
+    /// and optional repository policy summary injected by the host.
     ///
     /// # Errors
     /// Returns [`SessionError::Closed`] or [`SessionError::Faulted`] if the session is unavailable.
@@ -543,11 +544,15 @@ impl SessionHandle {
         &self,
         trust: rpi_policy::WorkspaceTrust,
         known: bool,
+        policy_snapshot: rpi_policy::PolicySnapshot,
+        repo_policy_summary: Option<rpi_protocol::RepoPolicySummaryDto>,
     ) -> Result<(), SessionError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::SetWorkspaceTrust {
             trust,
             known,
+            policy_snapshot,
+            repo_policy_summary,
             reply,
         })
         .await?;

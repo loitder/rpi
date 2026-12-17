@@ -2,7 +2,7 @@
 
 use crate::{
     args::{Args, SubCommand},
-    connect,
+    config_cmd, connect,
     error::CliError,
     policy_cmd, run, serve, session_cmd, tui,
 };
@@ -16,6 +16,7 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<ExitCode> {
         Some(SubCommand::Serve(serve_args)) => serve::run(serve_args).await,
         Some(SubCommand::Run(run_args)) => run::run(run_args).await,
         Some(SubCommand::Session(session_args)) => session_cmd::run(session_args).await,
+        Some(SubCommand::Config(config_args)) => config_cmd::run(config_args),
         Some(SubCommand::Policy(policy_args)) => policy_cmd::run(policy_args),
         Some(SubCommand::Attach(attach_args)) => {
             ensure_terminal()?;

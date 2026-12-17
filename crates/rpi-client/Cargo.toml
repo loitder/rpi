@@ -29,6 +29,7 @@ url = "2"
 
 [dev-dependencies]
 rpi-ai = { path = "../rpi-ai", features = ["test-util"] }
+rpi-config = { path = "../rpi-config" }
 rpi-server = { path = "../rpi-server" }
 tempfile.workspace = true
 

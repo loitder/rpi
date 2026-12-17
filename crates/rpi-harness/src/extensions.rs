@@ -50,8 +50,11 @@ impl Extension {
     }
 }
 
-pub(crate) fn tools(settings: &WorkspaceOptions) -> Vec<RegisteredTool> {
-    let mut result = tools::builtins(settings);
+pub(crate) fn tools(
+    settings: &WorkspaceOptions,
+    sandbox_mode: &rpi_policy::SandboxMode,
+) -> Vec<RegisteredTool> {
+    let mut result = tools::builtins(settings, sandbox_mode);
     result.extend(
         settings
             .extensions

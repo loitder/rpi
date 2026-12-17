@@ -10,13 +10,13 @@ use rpi_protocol::{
     IncompleteDetails, IncompleteReason, Input, InputDelivery, Item, ItemDelta, ItemId, ItemStatus,
     ListMeta, ListPage, MessagePhase, ModelCapabilitiesDto, ModelInfo, ModelOptionsPatch,
     OpenSessionRequest, OpenSessionResponse, ParseIdError, ParseSequenceError, ParseTimestampError,
-    PermissionEffectDto, PermissionModeDto, PermissionRuleDto, PermissionsConfigDto,
-    PersistenceMode, PublicConfig, ReadyResponse, ReasoningEffort, RecoverySummary, RequiredAction,
-    ResourceEntry, ResourceMatcherDto, ResyncReason, RiskLevelDto, Run, RunId, RunStatus, Sequence,
-    ServerEvent, ServerEventPayload, ServerInfo, Session, SessionCloseReason, SessionId,
-    SessionModelRef, SessionResources, SessionScopeFilter, SessionStatus, SessionTreeNode,
-    SessionTreeView, SortOrder, StartRunRequest, StepFinishReason, StepStatus, StepSummary,
-    Timestamp, ToolDeclaration, ToolOrigin, ToolSelectorDto, UpdateSessionRequest, Usage,
+    PermissionEffectDto, PermissionModeDto, PermissionsConfigDto, PersistenceMode, PolicyRuleDto,
+    PublicConfig, ReadyResponse, ReasoningEffort, RecoverySummary, RequiredAction, ResourceEntry,
+    ResyncReason, RiskLevelDto, Run, RunId, RunStatus, Sequence, ServerEvent, ServerEventPayload,
+    ServerInfo, Session, SessionCloseReason, SessionId, SessionModelRef, SessionResources,
+    SessionScopeFilter, SessionStatus, SessionTreeNode, SessionTreeView, SortOrder,
+    StartRunRequest, StepFinishReason, StepStatus, StepSummary, Timestamp, ToolDeclaration,
+    ToolOrigin, UpdateSessionRequest, Usage,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -1127,13 +1127,10 @@ fn api_dtos_tree_and_resources_round_trip_in_camel_case() {
         }),
         permissions: Some(PermissionsConfigDto {
             mode: PermissionModeDto::Auto,
-            rules: vec![PermissionRuleDto {
-                id: "allow-read".into(),
-                tool: ToolSelectorDto::Builtin {
-                    name: "read".into(),
-                },
-                resource: Some(ResourceMatcherDto::Workspace),
-                effect: PermissionEffectDto::Allow,
+            rules: vec![PolicyRuleDto {
+                tool: vec!["file_read".into()],
+                external_directory: Some(false),
+                ..PolicyRuleDto::new("allow-read", PermissionEffectDto::Allow)
             }],
         }),
         approval_timeout_ms: Some(30_000),
@@ -1206,6 +1203,7 @@ fn api_dtos_tree_and_resources_round_trip_in_camel_case() {
         default_max_steps: 32,
         default_approval_timeout_ms: Some(60_000),
         idle_unload_seconds: Some(600),
+        config_files: vec!["~/.rpi/config.toml".into()],
     };
     let model = ModelInfo {
         id: "claude-sonnet-4".into(),
@@ -1513,9 +1511,7 @@ fn openapi_feature_generates_valid_openapi_3_1_document_for_all_types() {
         ModelOptionsPatch,
         PermissionModeDto,
         PermissionEffectDto,
-        ToolSelectorDto,
-        ResourceMatcherDto,
-        PermissionRuleDto,
+        PolicyRuleDto,
         PermissionsConfigDto,
         CreateSessionRequest,
         UpdateSessionRequest,

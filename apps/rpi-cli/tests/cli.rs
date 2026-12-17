@@ -13,37 +13,33 @@ use std::{
 
 fn binary() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rpi"));
-    // Isolate tests from ambient developer environment variables.
+    // Isolate tests from ambient developer environment variables and `~/.rpi/config.toml`.
     cmd.env_remove("RPI_SERVER")
         .env_remove("RPI_SERVER_TOKEN")
-        .env_remove("RPI_CONFIG");
+        .env_remove("RPI_CONFIG")
+        .env("RPI_HOME", "/nonexistent-rpi-test-home");
     cmd
 }
 
-fn write_rpi_json(root: &Path, base_url: &str) {
+fn write_config_toml(root: &Path, base_url: &str) {
+    let dir = root.join(".rpi");
+    std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
-        root.join("rpi.json"),
-        json!({
-            "defaultModel": "fixture",
-            "models": [
-                {
-                    "id": "fixture",
-                    "provider": "local",
-                    "api": "openai-chat",
-                    "baseUrl": base_url,
-                    "model": "fixture",
-                    "apiKey": null,
-                    "maxTokens": 128
-                }
-            ],
-            "defaults": {
-                "permissions": {
-                    "mode": "auto",
-                    "rules": []
-                }
-            }
-        })
-        .to_string(),
+        dir.join("config.local.toml"),
+        format!(
+            r#"
+model = "local/fixture"
+
+[providers.local]
+api = "openai-chat"
+base_url = "{base_url}"
+models = ["fixture"]
+max_tokens = 128
+
+[permissions]
+mode = "auto"
+"#
+        ),
     )
     .unwrap();
 }
@@ -211,7 +207,7 @@ fn embedded_run_supports_arg_piped_stdin_dash_json_and_approval_policies() {
         json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"w2","type":"function","function":{"name":"write","arguments":"{\"path\":\"allowed.txt\",\"content\":\"yes\"}"}}]},"finish_reason":"tool_calls"}]}),
         json!({"choices":[{"index":0,"delta":{"content":"WRITE_ALLOWED"},"finish_reason":"stop"}]}),
     ]);
-    write_rpi_json(root.path(), &base_url);
+    write_config_toml(root.path(), &base_url);
 
     // 1. Positional arg
     let out1 = binary()
@@ -344,7 +340,7 @@ fn exercise_remote_server_and_session_commands(root: &Path, listen: &str) {
         json!({"choices":[{"index":0,"delta":{"content":"FIRST_TURN"},"finish_reason":"stop"}]}),
         json!({"choices":[{"index":0,"delta":{"content":"CONTINUED_TURN"},"finish_reason":"stop"}]}),
     ]);
-    write_rpi_json(root, &base_url);
+    write_config_toml(root, &base_url);
 
     let (_server, endpoint) = spawn_rpi_serve(root, listen, token);
 
@@ -519,7 +515,7 @@ fn serve_and_remote_cli_work_over_unix_domain_socket_with_bearer_auth() {
 fn default_tui_pty_restores_terminal_mode_after_commands_and_exit() {
     let root = tempfile::tempdir().unwrap();
     let fake_home = tempfile::tempdir().unwrap();
-    write_rpi_json(root.path(), "http://127.0.0.1:1/v1");
+    write_config_toml(root.path(), "http://127.0.0.1:1/v1");
     let script = r#"
 import errno, fcntl, os, pty, select, struct, subprocess, sys, termios, time
 master, slave = pty.openpty()
@@ -527,6 +523,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 100, 0, 0))
 before = termios.tcgetattr(slave)
 env = dict(os.environ)
 env['HOME'] = sys.argv[3]
+env.pop('RPI_HOME', None)
 env.pop('RPI_SERVER', None)
 env.pop('RPI_SERVER_TOKEN', None)
 env.pop('RPI_CONFIG', None)
@@ -560,7 +557,7 @@ def until(predicate, label):
     assert predicate(), label + ': ' + repr(output[-1500:])
 try:
     until(lambda: b'\x1b[?1049h' in output and b'Welcome to rpi' in output, 'initial welcome frame missing (ordinary workspace must skip trust gate)')
-    assert b'Trust this workspace?' not in output, 'ordinary workspace without .rpi/policy.toml must not open trust gate'
+    assert b'Trust this workspace?' not in output, 'ordinary workspace without .rpi/config.toml must not open trust gate'
     assert b'[Default]' not in output and b'[untrusted]' not in output and b'[workspace-write]' not in output, 'legacy bracket badges leaked'
     os.write(master, b'/help\r')
     until(lambda: b'checkout' in output and b'models' in output, 'command help missing')
@@ -611,11 +608,9 @@ fn policy_check_offline_diagnostics_json_and_human_output() {
     let rules_file = root.path().join("custom.toml");
     std::fs::create_dir_all(root.path().join(".rpi")).unwrap();
     std::fs::write(
-        root.path().join(".rpi/policy.toml"),
+        root.path().join(".rpi/config.toml"),
         r#"
-version = 1
-
-[[rules]]
+[[permissions.rules]]
 id = "shared-allow-all"
 effect = "allow"
 tool = "*"
@@ -625,16 +620,14 @@ tool = "*"
     std::fs::write(
         &rules_file,
         r#"
-version = 1
-
-[[rules]]
+[[permissions.rules]]
 id = "allow-git-status"
 effect = "allow"
 priority = 100
 tool = "shell_exec"
 command_prefix = [["git", "status"]]
 
-[[rules]]
+[[permissions.rules]]
 id = "deny-env-read"
 effect = "deny"
 priority = 1000
@@ -652,7 +645,7 @@ reason = "Secrets forbidden"
             "check",
             "-C",
             root.path().to_str().unwrap(),
-            "--rules",
+            "--config",
             rules_file.to_str().unwrap(),
             "--mode",
             "auto",
@@ -672,13 +665,13 @@ reason = "Secrets forbidden"
     assert_eq!(eval["sub_results"].as_array().unwrap().len(), 2);
     assert_eq!(eval["sub_results"][0]["decision"], "allow");
     assert_eq!(eval["sub_results"][1]["decision"], "ask");
-    // Untrusted by default -> `shared-allow-all` from `.rpi/policy.toml` must be in ignored_rules!
+    // Untrusted by default -> entire `.rpi/config.toml` is skipped and recorded in ignored_rules.
     assert!(
         eval["trace"]["ignored_rules"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|item| item["rule_id"] == "shared-allow-all")
+            .any(|item| item["rule_id"] == "project_config")
     );
 
     // 2. Explicit `--tool read --path .env` hits deny rule in human output.
@@ -688,7 +681,7 @@ reason = "Secrets forbidden"
             "check",
             "-C",
             root.path().to_str().unwrap(),
-            "--rules",
+            "--config",
             rules_file.to_str().unwrap(),
             "--tool",
             "read",
@@ -706,7 +699,7 @@ reason = "Secrets forbidden"
     assert!(human.contains("Decision:       deny"), "{human}");
     assert!(human.contains("deny-env-read"), "{human}");
 
-    // 3. `--trust` enables `.rpi/policy.toml` allows.
+    // 3. `--trust` enables `.rpi/config.toml`.
     let out_trusted = binary()
         .args([
             "policy",
@@ -742,13 +735,11 @@ fn policy_inspect_cli_detects_shadowed_rules_and_supports_json_output() {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.path().join(".rpi")).unwrap();
 
-    // Shared policy defines an `allow` rule for `rm -f tmp.txt`.
+    // Shared config defines an `allow` rule for `rm -f tmp.txt`.
     std::fs::write(
-        root.path().join(".rpi/policy.toml"),
+        root.path().join(".rpi/config.toml"),
         r#"
-version = 1
-
-[[rules]]
+[[permissions.rules]]
 id = "shared-allow-rm-tmp"
 effect = "allow"
 priority = 10
@@ -763,9 +754,7 @@ command_prefix = [["rm", "-f", "tmp.txt"]]
     std::fs::write(
         &rules_file,
         r#"
-version = 1
-
-[[rules]]
+[[permissions.rules]]
 id = "cli-deny-rm"
 effect = "deny"
 priority = 100
@@ -783,7 +772,7 @@ command_prefix = [["rm"]]
             "-C",
             root.path().to_str().unwrap(),
             "--trust",
-            "--rules",
+            "--config",
             rules_file.to_str().unwrap(),
             "--json",
         ])
@@ -813,7 +802,7 @@ command_prefix = [["rm"]]
             "-C",
             root.path().to_str().unwrap(),
             "--trust",
-            "--rules",
+            "--config",
             rules_file.to_str().unwrap(),
         ])
         .output()
@@ -827,4 +816,74 @@ command_prefix = [["rm"]]
     assert!(human.contains("Shadowed Rule Warnings"), "{human}");
     assert!(human.contains("shared-allow-rm-tmp"), "{human}");
     assert!(human.contains("cli-deny-rm"), "{human}");
+}
+
+#[test]
+fn config_cli_shows_loaded_layers_redacts_secrets_and_respects_trust() {
+    let root = tempfile::tempdir().unwrap();
+    let rpi_home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        rpi_home.path().join("config.toml"),
+        r#"
+model = "anthropic/claude-sonnet-4-5"
+
+[providers.anthropic]
+api = "anthropic-messages"
+base_url = "https://api.anthropic.com"
+api_key = "sk-literal-must-never-leak"
+models = ["claude-sonnet-4-5", "claude-opus-4-1"]
+"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.path().join(".rpi")).unwrap();
+    std::fs::write(
+        root.path().join(".rpi/config.toml"),
+        "model = \"anthropic/claude-opus-4-1\"\n",
+    )
+    .unwrap();
+
+    // Untrusted: skips `.rpi/config.toml`, keeps global default model, redacts api_key.
+    let out_untrusted = binary()
+        .env("RPI_HOME", rpi_home.path())
+        .args(["config", "-C", root.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out_untrusted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_untrusted.stderr)
+    );
+    let raw = String::from_utf8_lossy(&out_untrusted.stdout);
+    assert!(!raw.contains("sk-literal-must-never-leak"));
+    let view: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(view["defaultModel"], "anthropic/claude-sonnet-4-5");
+    assert_eq!(view["loadedFiles"].as_array().unwrap().len(), 1);
+    assert_eq!(view["skippedUntrusted"].as_array().unwrap().len(), 1);
+
+    // Trusted: merges `.rpi/config.toml` and overrides default model.
+    let out_trusted = binary()
+        .env("RPI_HOME", rpi_home.path())
+        .args([
+            "config",
+            "-C",
+            root.path().to_str().unwrap(),
+            "--trust",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_trusted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_trusted.stderr)
+    );
+    let trusted_view: Value = serde_json::from_slice(&out_trusted.stdout).unwrap();
+    assert_eq!(trusted_view["defaultModel"], "anthropic/claude-opus-4-1");
+    assert_eq!(trusted_view["loadedFiles"].as_array().unwrap().len(), 2);
+    assert!(
+        trusted_view["skippedUntrusted"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 }

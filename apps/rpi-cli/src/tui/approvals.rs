@@ -664,7 +664,7 @@ impl Approvals {
             )
         } else if self.confirm_deny_always {
             Line::styled(
-                "Always deny this action? (.rpi/policy.local.toml)",
+                "Always deny this action? (.rpi/config.local.toml)",
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             )
         } else if let Some(fb) = &self.feedback {
@@ -690,7 +690,7 @@ impl Approvals {
             frame.render_widget(
                 Paragraph::new(vec![
                     Line::styled(
-                        "❯ Enter  Confirm always deny (persists to .rpi/policy.local.toml)",
+                        "❯ Enter  Confirm always deny (persists to .rpi/config.local.toml)",
                         Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
                     ),
                     Line::styled(

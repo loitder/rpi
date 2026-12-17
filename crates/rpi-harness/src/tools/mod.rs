@@ -93,7 +93,10 @@ impl BuiltinTool {
     }
 }
 
-pub(crate) fn builtins(settings: &WorkspaceOptions) -> Vec<RegisteredTool> {
+pub(crate) fn builtins(
+    settings: &WorkspaceOptions,
+    sandbox_mode: &rpi_policy::SandboxMode,
+) -> Vec<RegisteredTool> {
     settings
         .builtin_tools
         .iter()
@@ -105,19 +108,19 @@ pub(crate) fn builtins(settings: &WorkspaceOptions) -> Vec<RegisteredTool> {
                 BuiltinTool::Edit => RegisteredTool::new(EditTool::new(cwd, limit)),
                 BuiltinTool::Write => RegisteredTool::new(WriteTool::new(cwd, limit)),
                 BuiltinTool::Bash => {
-                    let sandbox_mode = settings.permissions.mode.sandbox_mode();
                     let runtime = settings
                         .sandbox_runtime
                         .clone()
                         .unwrap_or_else(rpi_policy::default_sandbox_runtime);
-                    if sandbox_mode != rpi_policy::SandboxMode::Unrestricted
+                    if *sandbox_mode != rpi_policy::SandboxMode::Unrestricted
                         && runtime
                             .probe_capabilities()
                             .is_enforced_with_network_isolation()
                     {
-                        let profile = rpi_policy::SandboxProfileBuilder::new(sandbox_mode, &cwd)
-                            .with_default_secret_env_scrub()
-                            .build();
+                        let profile =
+                            rpi_policy::SandboxProfileBuilder::new(sandbox_mode.clone(), &cwd)
+                                .with_default_secret_env_scrub()
+                                .build();
                         RegisteredTool::new(BashTool::with_sandbox(
                             cwd,
                             limit,

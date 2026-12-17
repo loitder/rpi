@@ -119,8 +119,11 @@ impl Session {
         if !settings.cwd.is_dir() {
             return Err(SessionError::Invalid("cwd must be a directory".into()));
         }
+        let policy_snapshot = load_policy_snapshot(settings)?;
+        let sandbox_mode =
+            crate::permissions::effective_sandbox_mode(settings.permissions.mode, &policy_snapshot);
         let resources = crate::prompt::load(settings).await?;
-        let tools = crate::extensions::tools(settings);
+        let tools = crate::extensions::tools(settings, &sandbox_mode);
         let registry = crate::permissions::Registry::new(settings, &tools);
         let context = AgentContext::new()
             .with_system_prompt(&resources.system_prompt)
@@ -161,7 +164,6 @@ impl Session {
         let (events, _) = broadcast::channel(256);
         let (request_tx, requests) = mpsc::channel(execution::REQUEST_CAPACITY);
         let (display_tx, display) = broadcast::channel(256);
-        let policy_snapshot = load_policy_snapshot(&options.workspace);
         let approvals = super::approval::Approvals::new(
             options.approval,
             registry,
@@ -962,9 +964,12 @@ impl Session {
             Command::SetWorkspaceTrust {
                 trust,
                 known,
+                policy_snapshot,
+                repo_policy_summary,
                 reply,
             } => {
-                let result = self.set_workspace_trust(trust, known);
+                let result =
+                    self.set_workspace_trust(trust, known, policy_snapshot, repo_policy_summary);
                 let _ = reply.send(result);
             }
             Command::PermissionsView { reply } => {
@@ -1894,25 +1899,40 @@ impl Session {
     }
 }
 
-pub(super) fn load_policy_snapshot(workspace: &WorkspaceOptions) -> rpi_policy::PolicySnapshot {
-    if let Some(snapshot) = workspace.policy_snapshot.clone() {
-        return snapshot;
-    }
-    let paths = rpi_policy::PolicyPaths {
-        user_global: None,
-        project_shared: Some(workspace.cwd.join(".rpi").join("policy.toml")),
-        project_local: Some(workspace.cwd.join(".rpi").join("policy.local.toml")),
-    };
-    let loader = rpi_policy::FsPolicyConfigLoader::with_paths(paths, None);
-    rpi_policy::PolicyConfigLoader::load(
-        &loader,
-        &workspace.cwd,
-        &rpi_policy::CliPolicyArgs::default(),
-        workspace.workspace_trust,
-    )
-    .unwrap_or_else(|_| {
+pub(super) fn load_policy_snapshot(
+    workspace: &WorkspaceOptions,
+) -> Result<rpi_policy::PolicySnapshot, SessionError> {
+    let mut snapshot = workspace.policy_snapshot.clone().unwrap_or_else(|| {
         rpi_policy::PolicySnapshot::empty(workspace.cwd.clone(), workspace.workspace_trust)
-    })
+    });
+
+    if !workspace.permissions.rules.is_empty() {
+        let source = PathBuf::from("<session>");
+        let mut seen_ids: std::collections::HashSet<String> = snapshot
+            .rules
+            .iter()
+            .filter(|r| r.tier == rpi_policy::ConfigTier::RuntimeCli)
+            .map(|r| r.id.clone())
+            .collect();
+        for rule in &workspace.permissions.rules {
+            let compiled = rpi_policy::CompiledRule::from_config(
+                rpi_policy::ConfigTier::RuntimeCli,
+                rule,
+                workspace.home_dir.as_deref(),
+                &source,
+            )
+            .map_err(|err| SessionError::Invalid(format!("invalid permission rule: {err}")))?;
+            if !seen_ids.insert(compiled.id.clone()) {
+                return Err(SessionError::Invalid(format!(
+                    "duplicate permission rule id `{}`",
+                    compiled.id
+                )));
+            }
+            snapshot.rules.push(compiled);
+        }
+    }
+
+    Ok(snapshot)
 }
 
 fn task_error(error: tokio::task::JoinError) -> SessionError {

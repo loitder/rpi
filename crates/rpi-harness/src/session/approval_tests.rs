@@ -21,13 +21,20 @@ async fn pending(handle: &crate::SessionHandle) -> rpi_protocol::ApprovalRequest
 fn approval_options(cwd: &Path) -> SessionOptions {
     let (client, model, _) = setup();
     let mut workspace = WorkspaceOptions::new(cwd);
-    workspace.permissions.rules.push(crate::PermissionRule {
+    workspace.permissions.rules.push(rpi_policy::RuleConfig {
         id: "ask_write".into(),
-        tool: crate::ToolSelector::Builtin {
-            name: "write".into(),
-        },
-        resource: None,
-        effect: crate::PermissionEffect::Ask,
+        effect: rpi_policy::PolicyDecision::Ask,
+        priority: 0,
+        tool: Some(rpi_policy::StringOrVec::Single("write".into())),
+        path_glob: None,
+        command_prefix: Vec::new(),
+        command_regex: None,
+        external_directory: None,
+        host_glob: None,
+        mcp_server: None,
+        mcp_tool: None,
+        modes: Vec::new(),
+        reason: None,
     });
     SessionOptions {
         workspace,

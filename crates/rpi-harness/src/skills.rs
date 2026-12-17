@@ -1,6 +1,6 @@
 use crate::{SessionError, WorkspaceOptions, error};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
 };
 use tokio::io::AsyncReadExt;
@@ -65,15 +65,15 @@ pub struct ResourceCatalog {
 }
 
 impl ResourceCatalog {
-    /// Loads `.agents/skills` and `.rpi/skills` in cwd ancestors,
-    /// followed by explicit directories in settings. Later sources override names.
+    /// Loads injected global skill directories, project (`.agents/skills`, `.rpi/skills` in `cwd`
+    /// ancestors) skills, and explicit directories in settings. Later sources override names.
     ///
     /// # Errors
     /// Missing directories are ignored; malformed or inaccessible resources fail.
     pub async fn discover(settings: &WorkspaceOptions) -> Result<Self, SessionError> {
+        let mut skill_dirs = settings.global_skill_directories.clone();
         let mut ancestors: Vec<_> = settings.cwd.ancestors().collect();
         ancestors.reverse();
-        let mut skill_dirs = Vec::new();
         for ancestor in ancestors {
             skill_dirs.push(ancestor.join(".agents/skills"));
             skill_dirs.push(ancestor.join(".rpi/skills"));
@@ -84,8 +84,15 @@ impl ResourceCatalog {
                 .iter()
                 .map(|path| absolute(&settings.cwd, path)),
         );
+        let mut seen_dirs = HashSet::new();
         let mut skills = BTreeMap::new();
         for directory in skill_dirs {
+            let canonical = tokio::fs::canonicalize(&directory)
+                .await
+                .unwrap_or_else(|_| directory.clone());
+            if !seen_dirs.insert(canonical) {
+                continue;
+            }
             for path in children(&directory).await? {
                 let metadata = tokio::fs::metadata(&path)
                     .await

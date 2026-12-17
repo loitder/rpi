@@ -105,6 +105,8 @@ pub(crate) enum Command {
     SetWorkspaceTrust {
         trust: rpi_policy::WorkspaceTrust,
         known: bool,
+        policy_snapshot: rpi_policy::PolicySnapshot,
+        repo_policy_summary: Option<rpi_protocol::RepoPolicySummaryDto>,
         reply: Reply<()>,
     },
     PermissionsView {

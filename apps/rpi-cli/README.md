@@ -2,83 +2,70 @@
 
 `rpi` 是基于统一控制面（`rpi-client` + `rpi-protocol`）的极简命令行前端与服务入口，支持 **本地 Embedded（零端口单进程）**、**常驻控制面（`rpi serve`）** 与 **瘦客户端挂载（`rpi attach` / `--server`）** 三种正交部署形态。
 
-## 五大正交命令入口
+## 六大正交命令入口
 
 ```sh
 # 1. 默认全屏交互 TUI（未指定 --server 时自动启动本地嵌入式 ServerHost）
-rpi                                                       # 新建会话并进入 TUI
-rpi -c                                                    # 续接当前目录最近会话
-rpi -r ses_... -m claude-sonnet --reasoning medium        # 恢复指定会话并覆盖模型/思考等级
-rpi --server http://127.0.0.1:4096                        # 以远程客户端模式进入 TUI
+rpi                                                              # 新建会话并进入 TUI
+rpi -c                                                           # 续接当前目录最近会话
+rpi -r ses_... -m anthropic/claude-sonnet-4-5 --reasoning medium # 恢复指定会话并覆盖模型/思考等级
+rpi --server http://127.0.0.1:4096                               # 以远程客户端模式进入 TUI
 
-# 2. 无头单次执行（CI / 脚本 / 管道；默认 permissions.mode = "never"，fail-closed）
+# 2. 无头单次执行（CI / 脚本 / 管道；默认 permissions.mode = "read_only"，fail-closed）
 rpi run '总结当前仓库结构'
-git diff | rpi run '审查这次变更'                         # 从 stdin 读取上下文或传 `-`
-rpi run --json '运行测试并汇报'                           # 每行输出原生 rpi_protocol::ServerEvent
-rpi run --approval auto-approve -v '检查并修复单测'       # -v 在 stderr 输出思考、工具与步用量
+git diff | rpi run '审查这次变更'                                 # 从 stdin 读取上下文或传 `-`
+rpi run --json '运行测试并汇报'                                   # 每行输出原生 rpi_protocol::ServerEvent
+rpi run --approval full-access -v '检查并修复单测'                # -v 在 stderr 输出思考、工具与步用量
 
 # 3. 快捷以 TUI 挂载到已有 rpi-server（支持 http:// / https:// / unix://）
 rpi attach http://127.0.0.1:4096
 rpi attach unix:///tmp/rpi.sock -r ses_...
 
 # 4. 启动统一控制面服务（HTTP REST + SSE + OpenAPI 3.1）与离线导出规范
-rpi serve                                                 # 默认 127.0.0.1:4096
-rpi serve --listen unix:///tmp/rpi.sock                   # 本机 Unix Socket（自动 0600 权限）
+rpi serve                                                        # 默认 127.0.0.1:4096
+rpi serve --listen unix:///tmp/rpi.sock                          # 本机 Unix Socket（自动 0600 权限）
 rpi serve --listen 0.0.0.0:4096 --token "$RPI_SERVER_TOKEN" --allowed-roots "$(pwd)"
-rpi serve openapi --out openapi.json                      # 离线导出 OpenAPI 3.1 JSON
+rpi serve openapi --out openapi.json                             # 离线导出 OpenAPI 3.1 JSON
 
 # 5. 会话控制面管理（本地嵌入式或 --server 远程通用）
-rpi session ls [--all] [--json]                           # 列出会话（默认排除已归档）
-rpi session show <SESSION_ID> [--json]                    # 查看会话权威快照
+rpi session ls [--all] [--json]                                  # 列出会话（默认排除已归档）
+rpi session show <SESSION_ID> [--json]                           # 查看会话权威快照
 rpi session fork <SESSION_ID> [--from ITEM_ID] [--title TEXT] [--json]
-rpi session close <SESSION_ID> [--force] [--json]         # 关闭并卸载活跃会话
+rpi session close <SESSION_ID> [--force] [--json]                # 关闭并卸载活跃会话
+
+# 6. 配置与策略离线诊断
+rpi config [--trust|--untrusted] [--json]                        # 查看已加载的 config.toml 与脱敏生效配置
+rpi policy inspect [--trust|--untrusted] [--json]                # 检查合并策略与遮蔽冲突
+rpi policy check --cmd "git status && rm -rf /" [--json]         # 模拟单次工具/Shell 权限求值
 ```
 
-## 统一配置文件（`rpi.json`）
+## 统一配置文件（`config.toml`）
 
-所有本地与服务端模式共用唯一 `camelCase` Schema，按以下优先级自动发现：
+所有本地、服务端与离线诊断共用唯一 3 层 TOML（`snake_case`、`deny_unknown_fields`）加载链，按优先级从低到高合并：
 
-1. `--config <FILE>`
-2. 环境变量 `RPI_CONFIG`
-3. 项目级 `<cwd>/rpi.json`
-4. 用户全局级 `$XDG_CONFIG_HOME/rpi/config.json`（未设置时回退 `$HOME/.config/rpi/config.json`）
+1. 用户全局：`$RPI_HOME/config.toml`（默认 `~/.rpi/config.toml`）
+2. 显式覆盖：`--config <FILE>` 或环境变量 `RPI_CONFIG`
+3. 项目共享：`<cwd>/.rpi/config.toml`（入 Git；**未信任仓库整份跳过**）
+4. 项目本地：`<cwd>/.rpi/config.local.toml`（不入 Git；个人覆盖与审批持久化）
 
-```json
-{
-  "defaultModel": "claude-sonnet",
-  "models": [
-    {
-      "id": "claude-sonnet",
-      "provider": "anthropic",
-      "api": "anthropic-messages",
-      "baseUrl": "https://api.anthropic.com",
-      "model": "claude-sonnet-4-5",
-      "apiKey": "${ANTHROPIC_API_KEY}",
-      "maxTokens": 8192,
-      "reasoning": "medium"
-    }
-  ],
-  "defaults": {
-    "maxSteps": 32,
-    "modelRetries": 0,
-    "bashTimeoutSeconds": 120,
-    "builtinTools": ["read", "edit", "write", "bash", "grep", "find", "ls"],
-    "permissions": { "mode": "ask", "rules": [] },
-    "skillDirectories": []
-  },
-  "mcpServers": [],
-  "server": {
-    "listen": "127.0.0.1:4096",
-    "token": "${RPI_SERVER_TOKEN}",
-    "allowedRoots": [],
-    "allowedOrigins": [],
-    "allowFullAccess": false,
-    "idleUnloadSeconds": null
-  }
-}
+```toml
+model = "anthropic/claude-sonnet-4-5"
+reasoning = "medium"
+
+[providers.anthropic]
+api = "anthropic-messages"
+base_url = "https://api.anthropic.com"
+api_key = "${ANTHROPIC_API_KEY}"
+models = ["claude-sonnet-4-5", "claude-opus-4-1"]
+
+[permissions]
+mode = "auto"
+
+[defaults]
+max_steps = 32
 ```
 
-- `models[].apiKey` 与 `server.token` 支持 `${ENV_VAR}` 占位符展开（未设置或为空时启动阶段报错），并在日志与接口中严格脱敏。
+- `providers.*.api_key`、`providers.*.headers.*`、`mcp_servers.*.env.*` 与 `server.token` 支持 `${ENV_VAR}` 占位符展开（未设置或为空时启动阶段报错），并在日志与接口中严格脱敏。
 - 会话日志默认保存在 `<cwd>/.rpi/sessions/<SessionId>.jsonl`（仅读写 Schema v3），可通过 `--session-dir <DIR>` 指定。
 
 ## 参数组、环境变量与退出码
@@ -86,13 +73,13 @@ rpi session close <SESSION_ID> [--force] [--json]         # 关闭并卸载活�
 | 参数组 | 适用入口 | 参数清单 |
 | --- | --- | --- |
 | **连接与本地宿主** | `rpi`、`run`、`session` | `--server <URL>`（`RPI_SERVER`）、`--token <TOKEN>`（`RPI_SERVER_TOKEN`）、`-C, --cwd <DIR>`、`--config <FILE>`（`RPI_CONFIG`，仅本地）、`--session-dir <DIR>`（仅本地） |
-| **会话选择与覆盖** | `rpi`、`run`、`attach` | `-r, --resume <SESSION_ID>`、`-c, --continue`（续接当前目录最近会话，与 `-r` 互斥）、`-m, --model <MODEL_ID>`、`--reasoning <low\|medium\|high>`、`--max-steps <N>`、`--approval <ask\|never\|auto-approve>` |
+| **会话选择与覆盖** | `rpi`、`run`、`attach` | `-r, --resume <SESSION_ID>`、`-c, --continue`（续接当前目录最近会话，与 `-r` 互斥）、`-m, --model <PROVIDER/MODEL>`、`--reasoning <low\|medium\|high>`、`--max-steps <N>`、`--approval <read-only\|auto\|full-access>` |
 | **无头执行** | `run` | `[PROMPT]`（省略且 stdin 非 TTY 或传 `-` 时从 stdin 读取）、`--json`（每行输出原生 `ServerEvent`）、`-v, --verbose`（stderr 输出思考/工具/步用量） |
-| **服务端启动** | `serve` | `--listen <HOST:PORT\|unix:///PATH>`、`--config <FILE>`、`-C, --cwd <DIR>`、`--session-dir <DIR>`、`--token <TOKEN>`、`--allowed-roots <DIR,...>`、`--allowed-origins <ORIGIN,...>`、`--idle-unload-seconds <N>`、`--allow-auto-approve` |
+| **服务端启动** | `serve` | `--listen <HOST:PORT\|unix:///PATH>`、`--config <FILE>`、`-C, --cwd <DIR>`、`--session-dir <DIR>`、`--token <TOKEN>`、`--allowed-roots <DIR,...>`、`--allowed-origins <ORIGIN,...>`、`--idle-unload-seconds <N>`、`--allow-full-access` |
 
-- **环境变量**：`RPI_CONFIG`、`RPI_SERVER`、`RPI_SERVER_TOKEN`。
+- **环境变量**：`RPI_HOME`（默认 `~/.rpi`）、`RPI_CONFIG`、`RPI_SERVER`、`RPI_SERVER_TOKEN`。
 - **退出码**：`0` 正常完成，`1` 配置/运行/服务端错误，`2` 参数错误，`130` 用户取消（Ctrl+C / SIGINT）。
-- **审批默认行为**：TUI（`rpi` / `rpi attach`）未传 `--approval` 时遵循配置/服务端默认（通常 `ask`）；无头 `rpi run` 未传 `--approval` 时强制传入 `permissions.mode = "never"`（fail-closed）。本地工具以宿主权限运行，`cwd` 不构成 OS 沙箱。
+- **审批默认行为**：TUI（`rpi` / `rpi attach`）未传 `--approval` 时遵循配置/服务端默认（通常 `auto`）；无头 `rpi run` 未传 `--approval` 时默认传入 `permissions.mode = "read_only"`（fail-closed）。
 
 ## TUI Slash 命令
 
@@ -132,4 +119,4 @@ TUI 完全由控制面 `ServerEvent` 驱动（支持 `stream.resync_required` �
 
 - **退出语义**：本地 Embedded 模式退出时调用 `ServerHost::shutdown()` 优雅收尾本进程全部会话与 MCP 连接；远程 / `rpi attach` 模式退出时仅断开客户端事件流，**不中断服务端上正在运行的 Run**（如需中止请先 `/cancel`）。
 
-整体架构与权限审批契约见 [整体架构](../../docs/architecture.md)，完整 HTTP / SSE 与 `rpi.json` 规范见 [控制面 API 与线协议规范](../../docs/api.md)。
+整体架构与权限审批契约见 [整体架构](../../docs/architecture.md)，完整 HTTP / SSE 与 `config.toml` 规范见 [控制面 API 与线协议规范](../../docs/api.md)。

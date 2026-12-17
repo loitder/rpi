@@ -13,6 +13,7 @@ futures.workspace = true
 http = "1"
 http-body-util = "0.1"
 rpi-ai = { path = "../rpi-ai" }
+rpi-config = { path = "../rpi-config" }
 rpi-harness = { path = "../rpi-harness" }
 rpi-policy = { path = "../rpi-policy" }
 rpi-protocol = { path = "../rpi-protocol", features = ["openapi"] }

@@ -5,9 +5,8 @@ use rpi_ai::{
     stream::AdapterEvent,
 };
 use rpi_harness::{
-    ApprovalChannel, ApprovalMode, ApprovalOptions, PermissionEffect, PermissionRule, Runtime,
-    SessionError, SessionHandle, SessionOptions, SessionPersistence, SessionStatus, ToolSelector,
-    WorkspaceOptions,
+    ApprovalChannel, ApprovalMode, ApprovalOptions, Runtime, SessionError, SessionHandle,
+    SessionOptions, SessionPersistence, SessionStatus, WorkspaceOptions,
 };
 use rpi_protocol::{
     ApprovalDecision, ApprovalReply, ApprovalRequest, Input, Item, ItemStatus, RunStatus,
@@ -356,7 +355,10 @@ async fn file_session_grant_reuses_target_without_covering_sibling_or_new_proces
 
 #[tokio::test]
 async fn explicit_rules_outrank_defaults_grants_and_auto_approval() {
-    for effect in [PermissionEffect::Ask, PermissionEffect::Deny] {
+    for effect in [
+        rpi_policy::PolicyDecision::Ask,
+        rpi_policy::PolicyDecision::Deny,
+    ] {
         let root = tempfile::tempdir().unwrap();
         let runtime = Runtime::new();
         let mut config = options(
@@ -368,24 +370,40 @@ async fn explicit_rules_outrank_defaults_grants_and_auto_approval() {
         );
         config.workspace.permissions.mode = ApprovalMode::FullAccess;
         config.workspace.permissions.rules = vec![
-            PermissionRule {
+            rpi_policy::RuleConfig {
                 id: "allow".into(),
-                tool: ToolSelector::Any,
-                resource: None,
-                effect: PermissionEffect::Allow,
+                effect: rpi_policy::PolicyDecision::Allow,
+                priority: 0,
+                tool: Some(rpi_policy::StringOrVec::Single("*".into())),
+                path_glob: None,
+                command_prefix: Vec::new(),
+                command_regex: None,
+                external_directory: None,
+                host_glob: None,
+                mcp_server: None,
+                mcp_tool: None,
+                modes: Vec::new(),
+                reason: None,
             },
-            PermissionRule {
+            rpi_policy::RuleConfig {
                 id: "restrict".into(),
-                tool: ToolSelector::Builtin {
-                    name: "write".into(),
-                },
-                resource: None,
                 effect,
+                priority: 0,
+                tool: Some(rpi_policy::StringOrVec::Single("write".into())),
+                path_glob: None,
+                command_prefix: Vec::new(),
+                command_regex: None,
+                external_directory: None,
+                host_glob: None,
+                mcp_server: None,
+                mcp_tool: None,
+                modes: Vec::new(),
+                reason: None,
             },
         ];
         let session = runtime.create_session(config).await.unwrap();
         let run = session.submit(input()).await.unwrap();
-        if effect == PermissionEffect::Ask {
+        if effect == rpi_policy::PolicyDecision::Ask {
             let request = pending(&session).await;
             assert!(request.session_scope.is_none());
             assert!(
@@ -701,14 +719,32 @@ async fn external_symlinks_require_approval_and_exact_path_rules_override_reads(
             vec![call("read", json!({"path":"link/secret"})), done()],
         );
         if deny_exact {
-            config.workspace.permissions.rules.push(PermissionRule {
-                id: "deny-secret".into(),
-                tool: ToolSelector::Any,
-                resource: Some(rpi_harness::ResourceMatcher::Path {
-                    path: external.path().join("secret"),
-                }),
-                effect: PermissionEffect::Deny,
-            });
+            let secret_canon = external
+                .path()
+                .join("secret")
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            config
+                .workspace
+                .permissions
+                .rules
+                .push(rpi_policy::RuleConfig {
+                    id: "deny-secret".into(),
+                    effect: rpi_policy::PolicyDecision::Deny,
+                    priority: 0,
+                    tool: Some(rpi_policy::StringOrVec::Single("*".into())),
+                    path_glob: Some(rpi_policy::StringOrVec::Single(secret_canon)),
+                    command_prefix: Vec::new(),
+                    command_regex: None,
+                    external_directory: None,
+                    host_glob: None,
+                    mcp_server: None,
+                    mcp_tool: None,
+                    modes: Vec::new(),
+                    reason: None,
+                });
         }
         let session = runtime.create_session(config).await.unwrap();
         let run = session.submit(input()).await.unwrap();
@@ -746,7 +782,7 @@ async fn allow_always_persists_feedback_propagates_and_full_access_ceiling_guard
     let root = tempfile::tempdir().unwrap();
     let runtime = Runtime::new();
 
-    // 1. Blacklisted command omits AllowAlways; safe command offers AllowAlways & persists to .rpi/policy.local.toml;
+    // 1. Blacklisted command omits AllowAlways; safe command offers AllowAlways & persists to .rpi/config.local.toml;
     //    Deny feedback is surfaced cleanly in tool result.
     let mut config = options(
         root.path(),
@@ -756,7 +792,28 @@ async fn allow_always_persists_feedback_propagates_and_full_access_ceiling_guard
             done(),
         ],
     );
+    struct RecordingPersister(
+        std::sync::Mutex<Vec<(std::path::PathBuf, rpi_policy::PersistScope, String)>>,
+    );
+    impl rpi_harness::RulePersister for RecordingPersister {
+        fn persist_rule(
+            &self,
+            cwd: &Path,
+            scope: rpi_policy::PersistScope,
+            draft: &rpi_policy::RuleDraft,
+        ) -> Result<std::path::PathBuf, String> {
+            self.0.lock().expect("recording persister lock").push((
+                cwd.to_path_buf(),
+                scope,
+                draft.id.clone(),
+            ));
+            Ok(cwd.join(".rpi").join("config.local.toml"))
+        }
+    }
+    let persister = std::sync::Arc::new(RecordingPersister(std::sync::Mutex::new(Vec::new())));
+
     config.workspace.allow_full_access = false;
+    config.workspace.rule_persister = Some(persister.clone());
     config.workspace.sandbox_runtime = Some(std::sync::Arc::new(
         rpi_policy::UnavailableSandboxRuntime::default(),
     ));
@@ -811,7 +868,7 @@ async fn allow_always_persists_feedback_propagates_and_full_access_ceiling_guard
         .await
         .unwrap();
 
-    // Second call (`git init`) offers AllowAlways and persists to `.rpi/policy.local.toml`.
+    // Second call (`git init`) offers AllowAlways and persists to `.rpi/config.local.toml`.
     let git_req = tokio::time::timeout(Duration::from_secs(5), async {
         let mut watch = session.watch();
         loop {
@@ -837,10 +894,15 @@ async fn allow_always_persists_feedback_propagates_and_full_access_ceiling_guard
         session.wait(&run.id).await.unwrap().status,
         RunStatus::Completed
     );
-    assert!(
-        root.path().join(".rpi").join("policy.local.toml").is_file(),
-        "AllowAlways must atomically write .rpi/policy.local.toml"
-    );
+    {
+        let persisted = persister.0.lock().expect("recording persister lock");
+        assert_eq!(
+            persisted.len(),
+            1,
+            "AllowAlways must delegate persistence to the injected RulePersister"
+        );
+        assert_eq!(persisted[0].1, rpi_policy::PersistScope::ProjectLocal);
+    }
 
     // Verify user feedback reached the denied tool call output.
     let tools = tool_items(&session);
@@ -1013,6 +1075,7 @@ for line in sys.stdin:
     snap.mcp_servers.insert(
         "trusted".to_owned(),
         rpi_policy::McpServerConfig {
+            enabled: None,
             trust: rpi_policy::ServerTrust::Trusted,
             allowed_tools: Vec::new(),
             denied_tools: Vec::new(),

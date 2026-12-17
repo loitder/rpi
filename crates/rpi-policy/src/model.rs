@@ -293,11 +293,11 @@ pub enum ConfigTier {
     RuntimeCli,
     /// In-memory rules granted during the current session.
     SessionMemory,
-    /// Per-developer local workspace overrides (`.rpi/policy.local.toml`, gitignored).
+    /// Per-developer local workspace overrides (`.rpi/config.local.toml`, gitignored).
     ProjectLocal,
-    /// Repository-shared policy (`.rpi/policy.toml`, gated by [`WorkspaceTrust`]).
+    /// Repository-shared config (`.rpi/config.toml`, gated by [`WorkspaceTrust`]).
     ProjectShared,
-    /// Per-user global policy (`~/.rpi/policy.toml`).
+    /// Per-user global config (`$RPI_HOME/config.toml`, default `~/.rpi/config.toml`).
     UserGlobal,
 }
 
@@ -525,9 +525,9 @@ pub struct RuleRef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PersistScope {
-    /// Persist into `.rpi/policy.local.toml`.
+    /// Persist into `.rpi/config.local.toml`.
     ProjectLocal,
-    /// Persist into `~/.rpi/policy.toml`.
+    /// Persist into `$RPI_HOME/config.toml` (default `~/.rpi/config.toml`).
     UserGlobal,
 }
 

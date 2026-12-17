@@ -3,6 +3,7 @@
 mod app;
 mod args;
 mod command;
+mod config_cmd;
 mod connect;
 mod error;
 mod output;

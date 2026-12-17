@@ -383,36 +383,6 @@ fn request_preflight_is_synchronous_and_rejects_unsupported_choices() {
             .is_err()
     );
 }
-const CONFIG: &str = "[providers.local]\nbase_url = 'http://localhost/v1'\nauth = { type = 'none' }\n[[models]]\nid = 'model'\nprovider = 'local'\napi = 'open-ai-chat'\ntool_calling = true\nreasoning = false\nimage_input = false\n";
-#[test]
-fn strict_toml_accepts_documented_format_and_rejects_unknown_fields_and_missing_env() {
-    let config = CONFIG.replace("open-ai-chat", "openai-chat");
-    let builder = ClientBuilder::from_toml(&config).unwrap();
-    let client = builder.build().unwrap();
-    assert!(client.model("local", "model").is_ok());
-    assert!(
-        ClientBuilder::from_toml(&config.replace("image_input = false", "typo = false")).is_err()
-    );
-    assert!(
-        ClientBuilder::from_toml(&config.replace(
-            "type = 'none'",
-            "type = 'bearer-env', variable = 'RPI_TEST_NONEXISTENT_CREDENTIAL_471529'"
-        ))
-        .is_err()
-    );
-    assert!(
-        ClientBuilder::from_toml(
-            &config.replace("type = 'none'", "type = 'bearer', value = 'secret-value'")
-        )
-        .is_err()
-    );
-    assert!(
-        ClientBuilder::from_toml(&config.replace("provider = 'local'", "provider = 'unknown'"))
-            .unwrap()
-            .build()
-            .is_err()
-    );
-}
 #[test]
 fn serializable_domain_roundtrip_and_unknown_usage_total() {
     let message = assistant(vec![

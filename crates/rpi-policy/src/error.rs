@@ -3,44 +3,13 @@
 use std::path::PathBuf;
 use thiserror::Error;
 
-/// Errors raised while discovering, parsing, validating, or compiling policy configurations.
+/// Errors raised while validating or compiling in-memory policy layers and rules.
 #[derive(Debug, Error)]
 pub enum PolicyConfigError {
-    /// Failed to read a policy configuration file from disk.
-    #[error("failed to read policy file `{path}`: {source}")]
-    Io {
-        /// Path of the policy file that could not be read.
-        path: PathBuf,
-        /// Underlying I/O error.
-        #[source]
-        source: std::io::Error,
-    },
-
-    /// Failed to parse TOML syntax in a policy configuration file.
-    #[error("failed to parse TOML in policy file `{path}`: {source}")]
-    TomlParse {
-        /// Path of the policy file containing invalid TOML.
-        path: PathBuf,
-        /// Underlying TOML deserialization error.
-        #[source]
-        source: toml::de::Error,
-    },
-
-    /// Unsupported schema version in a policy configuration file.
-    #[error("unsupported policy schema version {found} in `{path}` (expected version {expected})")]
-    UnsupportedVersion {
-        /// Path of the policy file.
-        path: PathBuf,
-        /// Schema version found in the file.
-        found: u32,
-        /// Schema version expected by this engine.
-        expected: u32,
-    },
-
-    /// A rule in a policy file failed structural validation.
+    /// A rule failed structural validation.
     #[error("invalid rule `{rule_id}` in `{path}`: {message}")]
     InvalidRule {
-        /// Path of the policy file.
+        /// Source label or path of the policy layer.
         path: PathBuf,
         /// Rule identifier (or `<empty>` if missing).
         rule_id: String,
@@ -51,7 +20,7 @@ pub enum PolicyConfigError {
     /// Two rules in the same configuration tier declared the same rule identifier.
     #[error("duplicate rule id `{rule_id}` in `{path}`")]
     DuplicateRuleId {
-        /// Path of the policy file.
+        /// Source label or path of the policy layer.
         path: PathBuf,
         /// Duplicated rule identifier.
         rule_id: String,
@@ -60,7 +29,7 @@ pub enum PolicyConfigError {
     /// A `command_regex` expression failed to compile or exceeded regex complexity limits.
     #[error("invalid regex `{pattern}` in rule `{rule_id}` (`{path}`): {source}")]
     InvalidRegex {
-        /// Path of the policy file.
+        /// Source label or path of the policy layer.
         path: PathBuf,
         /// Rule identifier owning the regex.
         rule_id: String,
@@ -74,7 +43,7 @@ pub enum PolicyConfigError {
     /// A glob pattern failed to compile into a matcher.
     #[error("invalid glob `{pattern}` in rule `{rule_id}` (`{path}`): {message}")]
     InvalidGlob {
-        /// Path of the policy file.
+        /// Source label or path of the policy layer.
         path: PathBuf,
         /// Rule identifier owning the glob.
         rule_id: String,
@@ -87,13 +56,6 @@ pub enum PolicyConfigError {
     /// Invalid permission mode string encountered during parsing.
     #[error("invalid permission mode `{input}`")]
     InvalidPermissionMode {
-        /// Raw input string.
-        input: String,
-    },
-
-    /// Invalid sandbox mode string encountered during parsing.
-    #[error("invalid sandbox mode `{input}`")]
-    InvalidSandboxMode {
         /// Raw input string.
         input: String,
     },
@@ -127,64 +89,6 @@ pub enum NormalizeError {
         /// Name of the tool being normalized.
         tool: String,
         /// Description of the argument mismatch.
-        message: String,
-    },
-}
-
-/// Errors raised while atomically persisting policy rules or Workspace Trust records to disk.
-#[derive(Debug, Error)]
-pub enum PersistError {
-    /// Failed to perform filesystem I/O while reading, creating, syncing, or renaming a file.
-    #[error("persistence I/O failed for `{path}`: {source}")]
-    Io {
-        /// Target file or directory path.
-        path: PathBuf,
-        /// Underlying I/O error.
-        #[source]
-        source: std::io::Error,
-    },
-
-    /// Failed to parse existing TOML contents before appending or updating entries.
-    #[error("failed to parse existing TOML in `{path}`: {source}")]
-    TomlParse {
-        /// Path of the TOML file.
-        path: PathBuf,
-        /// Underlying TOML deserialization error.
-        #[source]
-        source: toml::de::Error,
-    },
-
-    /// Failed to serialize updated TOML contents.
-    #[error("failed to serialize TOML for `{path}`: {source}")]
-    TomlSerialize {
-        /// Path of the TOML file.
-        path: PathBuf,
-        /// Underlying TOML serialization error.
-        #[source]
-        source: toml::ser::Error,
-    },
-
-    /// Existing policy file uses an unsupported schema version.
-    #[error("unsupported policy schema version {found} in `{path}` (expected version {expected})")]
-    UnsupportedVersion {
-        /// Path of the policy file.
-        path: PathBuf,
-        /// Schema version found in the file.
-        found: u32,
-        /// Schema version expected by this crate.
-        expected: u32,
-    },
-
-    /// User-global persistence was requested, but no home directory was supplied or discovered.
-    #[error("cannot resolve user-global policy path: home directory is unavailable")]
-    MissingHomeDir,
-
-    /// Supplied rule draft failed validation prior to persistence.
-    #[error("invalid rule draft `{rule_id}`: {message}")]
-    InvalidRule {
-        /// Rule identifier (or `<empty>`).
-        rule_id: String,
-        /// Human-readable validation reason.
         message: String,
     },
 }

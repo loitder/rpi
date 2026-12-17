@@ -72,6 +72,9 @@ pub struct PublicConfig {
     /// Idle session auto-unload timeout in seconds, if enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_unload_seconds: Option<u64>,
+    /// Loaded configuration file paths ordered from lowest to highest precedence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_files: Vec<String>,
 }
 
 /// Declarative capability flags exposed for a configured model profile.
@@ -208,82 +211,70 @@ pub enum PermissionEffectDto {
     Deny,
 }
 
-/// Exact tool selector used inside a [`PermissionRuleDto`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(tag = "kind", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum ToolSelectorDto {
-    /// Match any registered tool.
-    Any,
-    /// Match one built-in tool by exact name.
-    #[serde(rename_all = "camelCase")]
-    Builtin {
-        /// Exact built-in tool name.
-        name: String,
-    },
-    /// Match one compiled extension tool.
-    #[serde(rename_all = "camelCase")]
-    Extension {
-        /// Exact extension name.
-        extension: String,
-        /// Exact tool name.
-        name: String,
-    },
-    /// Match one remote MCP tool.
-    #[serde(rename_all = "camelCase")]
-    Mcp {
-        /// Configured MCP server name.
-        server: String,
-        /// Original remote tool name.
-        tool: String,
-    },
-    /// Match one dynamically registered tool.
-    #[serde(rename_all = "camelCase")]
-    Dynamic {
-        /// Exact dynamic tool name.
-        name: String,
-    },
-}
-
-/// Optional resource scope condition attached to a [`PermissionRuleDto`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(tag = "kind", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum ResourceMatcherDto {
-    /// Match resolved paths inside the session working directory.
-    Workspace,
-    /// Match resolved paths outside the session working directory.
-    External,
-    /// Match one exact filesystem path.
-    #[serde(rename_all = "camelCase")]
-    Path {
-        /// Target path string.
-        path: String,
-    },
-    /// Match one exact shell command string.
-    #[serde(rename_all = "camelCase")]
-    Command {
-        /// Exact shell command source.
-        command: String,
-    },
-}
-
-/// One explicit permission rule evaluated as part of [`PermissionsConfigDto`].
+/// One explicit policy rule aligned with `rpi-policy`'s unified `[[permissions.rules]]` model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct PermissionRuleDto {
-    /// Unique non-empty rule identifier.
+pub struct PolicyRuleDto {
+    /// Unique non-empty rule identifier within its declaring tier.
     pub id: String,
-    /// Tool selector matched against trusted tool provenance.
-    pub tool: ToolSelectorDto,
-    /// Optional resource scope matcher.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resource: Option<ResourceMatcherDto>,
-    /// Policy decision applied when matched.
+    /// Policy decision applied when matched (`allow`, `ask`, or `deny`).
     pub effect: PermissionEffectDto,
+    /// Priority within its declaring tier (higher wins; defaults to `0`).
+    #[serde(default)]
+    pub priority: i32,
+    /// Optional tool selector(s) (for example `["file_read"]`, `["shell_exec"]`, or `["*"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool: Vec<String>,
+    /// Optional path glob matcher(s) for file actions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_glob: Vec<String>,
+    /// Optional token-level `argv` command prefixes for shell subcommands.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command_prefix: Vec<Vec<String>>,
+    /// Optional linear-time regex matched against shell subcommands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_regex: Option<String>,
+    /// Optional external-directory predicate (`true` = outside workspace, `false` = inside workspace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_directory: Option<bool>,
+    /// Optional host glob matcher(s) for network fetch actions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_glob: Vec<String>,
+    /// Optional MCP server name or glob matcher.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_server: Option<String>,
+    /// Optional MCP tool name or glob matcher(s).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_tool: Vec<String>,
+    /// Optional permission modes where this rule applies (empty means all modes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<PermissionModeDto>,
+    /// Optional human-readable rationale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl PolicyRuleDto {
+    /// Creates a minimal rule with the given `id` and `effect` and empty matchers.
+    #[must_use]
+    pub fn new(id: impl Into<String>, effect: PermissionEffectDto) -> Self {
+        Self {
+            id: id.into(),
+            effect,
+            priority: 0,
+            tool: Vec::new(),
+            path_glob: Vec::new(),
+            command_prefix: Vec::new(),
+            command_regex: None,
+            external_directory: None,
+            host_glob: Vec::new(),
+            mcp_server: None,
+            mcp_tool: Vec::new(),
+            modes: Vec::new(),
+            reason: None,
+        }
+    }
 }
 
 /// Session-level or server-ceiling permission policy DTO.
@@ -296,7 +287,7 @@ pub struct PermissionsConfigDto {
     pub mode: PermissionModeDto,
     /// Explicit rules (deny outranks ask, which outranks allow).
     #[serde(default)]
-    pub rules: Vec<PermissionRuleDto>,
+    pub rules: Vec<PolicyRuleDto>,
 }
 
 /// Request body for `POST /v1/sessions`.
@@ -369,9 +360,18 @@ pub struct UpdateSessionRequest {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct OpenSessionRequest {
+    /// Optional model profile identifier override when resuming the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
     /// Optional model option overrides for the loaded owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<ModelOptionsPatch>,
+    /// Optional permission policy override (intersected with server ceiling).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<PermissionsConfigDto>,
+    /// Optional default `maxSteps` override for runs in this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<usize>,
     /// Optional approval timeout override in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_timeout_ms: Option<u64>,

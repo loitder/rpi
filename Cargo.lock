@@ -1832,7 +1832,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "toml",
  "tracing",
 ]
 
@@ -1848,6 +1847,7 @@ dependencies = [
  "ratatui",
  "ratatui-textarea",
  "rpi-client",
+ "rpi-config",
  "rpi-policy",
  "rpi-protocol",
  "rpi-server",
@@ -1872,6 +1872,7 @@ dependencies = [
  "percent-encoding",
  "reqwest",
  "rpi-ai",
+ "rpi-config",
  "rpi-protocol",
  "rpi-server",
  "serde",
@@ -1880,6 +1881,18 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "rpi-config"
+version = "0.1.0"
+dependencies = [
+ "rpi-policy",
+ "rpi-protocol",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml",
 ]
 
 [[package]]
@@ -1911,7 +1924,6 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
- "toml",
  "url",
  "uuid",
 ]
@@ -1940,6 +1952,7 @@ dependencies = [
  "reqwest",
  "rpi-ai",
  "rpi-client",
+ "rpi-config",
  "rpi-harness",
  "rpi-policy",
  "rpi-protocol",

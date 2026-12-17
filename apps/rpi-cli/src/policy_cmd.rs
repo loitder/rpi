@@ -2,13 +2,14 @@
 
 use crate::{
     args::{PolicyAction, PolicyCheckArgs, PolicyInspectArgs, PolicySubcommand},
+    config_cmd,
     error::CliError,
 };
+use rpi_config::LoadedConfig;
 use rpi_policy::{
     ActionNormalizer, CliPolicyArgs, DefaultActionNormalizer, DefaultPolicyEngine,
-    EvaluationResult, FsPolicyConfigLoader, NormalizeContext, PermissionsDiagnosticView,
-    PolicyConfigLoader, PolicyEngine, PolicyEvalInput, ToolAction, WorkspaceTrust,
-    inspect_policy_snapshot,
+    EvaluationResult, NormalizeContext, PermissionMode, PermissionsDiagnosticView, PolicyEngine,
+    PolicyEvalInput, SandboxMode, ToolAction, inspect_policy_snapshot,
 };
 use serde_json::{Map, Value, json};
 use std::{env, io::Write, process::ExitCode};
@@ -20,32 +21,44 @@ pub(crate) fn run(subcommand: PolicySubcommand) -> anyhow::Result<ExitCode> {
     }
 }
 
+fn effective_sandbox(
+    mode: PermissionMode,
+    explicit_sandbox: Option<SandboxMode>,
+    snapshot_sandbox: &SandboxMode,
+) -> SandboxMode {
+    if let Some(sandbox) = explicit_sandbox {
+        return sandbox;
+    }
+    match mode {
+        PermissionMode::ReadOnly => SandboxMode::ReadOnly,
+        PermissionMode::FullAccess => SandboxMode::Unrestricted,
+        PermissionMode::Auto => snapshot_sandbox.clone(),
+    }
+}
+
 fn run_inspect(args: PolicyInspectArgs) -> anyhow::Result<ExitCode> {
     let cwd = match args.cwd {
         Some(dir) => dir,
         None => env::current_dir()?,
     };
-    let trust_state = if args.trust {
-        WorkspaceTrust::Trusted
-    } else {
-        WorkspaceTrust::Untrusted
-    };
+    let trust_state = config_cmd::resolve_trust(&cwd, args.trust, args.untrusted);
 
     let cli_overrides = CliPolicyArgs {
         permission_mode: args.mode.map(Into::into),
         sandbox_mode: args.sandbox.map(Into::into),
-        extra_rules_file: args.rules,
         inline_rules: Vec::new(),
     };
 
-    let loader = FsPolicyConfigLoader::new();
-    let snapshot = loader.load(&cwd, &cli_overrides, trust_state)?;
+    let loaded =
+        LoadedConfig::discover_and_load(args.config.as_deref(), &cwd, trust_state, &cli_overrides)?;
+    let snapshot = loaded.policy_snapshot;
 
     let effective_mode = args.mode.map(Into::into).unwrap_or(snapshot.default_mode);
-    let effective_sandbox = args
-        .sandbox
-        .map(Into::into)
-        .unwrap_or_else(|| effective_mode.sandbox_mode());
+    let effective_sandbox = effective_sandbox(
+        effective_mode,
+        args.sandbox.map(Into::into),
+        &snapshot.default_sandbox,
+    );
 
     let view = inspect_policy_snapshot(&snapshot, effective_mode, effective_sandbox, &[]);
 
@@ -133,27 +146,24 @@ fn run_check(args: PolicyCheckArgs) -> anyhow::Result<ExitCode> {
         Some(dir) => dir,
         None => env::current_dir()?,
     };
-    let trust_state = if args.trust {
-        WorkspaceTrust::Trusted
-    } else {
-        WorkspaceTrust::Untrusted
-    };
+    let trust_state = config_cmd::resolve_trust(&cwd, args.trust, args.untrusted);
 
     let cli_overrides = CliPolicyArgs {
         permission_mode: args.mode.map(Into::into),
         sandbox_mode: args.sandbox.map(Into::into),
-        extra_rules_file: args.rules,
         inline_rules: Vec::new(),
     };
 
-    let loader = FsPolicyConfigLoader::new();
-    let snapshot = loader.load(&cwd, &cli_overrides, trust_state)?;
+    let loaded =
+        LoadedConfig::discover_and_load(args.config.as_deref(), &cwd, trust_state, &cli_overrides)?;
+    let snapshot = loaded.policy_snapshot;
 
     let effective_mode = args.mode.map(Into::into).unwrap_or(snapshot.default_mode);
-    let effective_sandbox = args
-        .sandbox
-        .map(Into::into)
-        .unwrap_or_else(|| effective_mode.sandbox_mode());
+    let effective_sandbox = effective_sandbox(
+        effective_mode,
+        args.sandbox.map(Into::into),
+        &snapshot.default_sandbox,
+    );
 
     let mut norm_ctx = NormalizeContext::for_workspace(cwd);
     norm_ctx.mcp_trust = snapshot.mcp_trust_map();

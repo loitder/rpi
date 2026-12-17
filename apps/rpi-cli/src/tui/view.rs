@@ -507,7 +507,7 @@ fn draw_footer(
             ));
         }
 
-        // 4. Ignored untrusted `.rpi/policy.toml` rules (ordinary untrusted directories stay silent).
+        // 4. Ignored untrusted `.rpi/config.toml` entries (ordinary untrusted directories stay silent).
         if perms.ignored_untrusted_count > 0 {
             if !spans.is_empty() {
                 spans.push(Span::styled("  ·  ", Style::default().fg(MUTED)));

@@ -9,15 +9,15 @@ use rpi_ai::{
     api::scripted::{ScriptStep, ScriptedAdapter},
     stream::AdapterEvent,
 };
-use rpi_harness::{PermissionEffect, PermissionRule, ToolSelector};
+use rpi_policy::{PolicyDecision, RuleConfig, StringOrVec};
 use rpi_protocol::{
     ApiErrorEnvelope, ApprovalDecision, ApprovalReply, ApprovalRequest, ApprovalStatus,
     CloseSessionRequest, CloseSessionResponse, CreateSessionRequest, EnqueueInputRequest,
     ForkSessionRequest, HealthResponse, Input, InputDelivery, Item, ItemDelta, ItemStatus,
     ListPage, ModelInfo, OpenSessionRequest, OpenSessionResponse, PermissionEffectDto,
-    PermissionModeDto, PermissionRuleDto, PermissionsConfigDto, PublicConfig, ResyncReason, Run,
+    PermissionModeDto, PermissionsConfigDto, PolicyRuleDto, PublicConfig, ResyncReason, Run,
     RunStatus, ServerEvent, ServerEventPayload, ServerInfo, Session, SessionStatus,
-    SessionTreeView, StartRunRequest, StepSummary, ToolSelectorDto,
+    SessionTreeView, StartRunRequest, StepSummary,
 };
 use rpi_server::{
     AuthConfig, AuthToken, BoundAddr, HttpServer, IdleUnloadConfig, ListenAddr, ModelProfile,
@@ -292,13 +292,9 @@ async fn scenario_1_multistep_reasoning_and_approval_loop_over_http_and_sse() {
             title: Some("Multi-step test".into()),
             permissions: Some(PermissionsConfigDto {
                 mode: PermissionModeDto::Auto,
-                rules: vec![PermissionRuleDto {
-                    id: "ask-write".into(),
-                    tool: ToolSelectorDto::Builtin {
-                        name: "write".into(),
-                    },
-                    resource: None,
-                    effect: PermissionEffectDto::Ask,
+                rules: vec![PolicyRuleDto {
+                    tool: vec!["write".into()],
+                    ..PolicyRuleDto::new("ask-write", PermissionEffectDto::Ask)
                 }],
             }),
             ..Default::default()
@@ -714,13 +710,20 @@ async fn scenario_3_races_busy_stale_run_approval_conflict_and_mandatory_ask() {
     cfg.policy_ceiling = PolicyCeiling {
         permissions: rpi_harness::PermissionOptions {
             mode: rpi_harness::ApprovalMode::Auto,
-            rules: vec![PermissionRule {
+            rules: vec![RuleConfig {
                 id: "server-mandatory-write-ask".into(),
-                tool: ToolSelector::Builtin {
-                    name: "write".into(),
-                },
-                resource: None,
-                effect: PermissionEffect::Ask,
+                effect: PolicyDecision::Ask,
+                priority: 0,
+                tool: Some(StringOrVec::Single("write".into())),
+                path_glob: None,
+                command_prefix: Vec::new(),
+                command_regex: None,
+                external_directory: None,
+                host_glob: None,
+                mcp_server: None,
+                mcp_tool: None,
+                modes: Vec::new(),
+                reason: None,
             }],
         },
         allow_full_access: true,
@@ -735,13 +738,9 @@ async fn scenario_3_races_busy_stale_run_approval_conflict_and_mandatory_ask() {
         .json(&CreateSessionRequest {
             permissions: Some(PermissionsConfigDto {
                 mode: PermissionModeDto::FullAccess,
-                rules: vec![PermissionRuleDto {
-                    id: "client-try-allow-write".into(),
-                    tool: ToolSelectorDto::Builtin {
-                        name: "write".into(),
-                    },
-                    resource: None,
-                    effect: PermissionEffectDto::Allow,
+                rules: vec![PolicyRuleDto {
+                    tool: vec!["write".into()],
+                    ..PolicyRuleDto::new("client-try-allow-write", PermissionEffectDto::Allow)
                 }],
             }),
             ..Default::default()

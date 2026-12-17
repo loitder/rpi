@@ -31,11 +31,11 @@ pub use api::{
     CreateSessionRequest, EffectiveRuleDto, EnqueueInputRequest, EnqueueInputResponse,
     ExpandSkillRequest, ExpandSkillResponse, ForkSessionRequest, HealthResponse,
     ModelCapabilitiesDto, ModelInfo, ModelOptionsPatch, OpenSessionRequest, OpenSessionResponse,
-    PermissionEffectDto, PermissionModeDto, PermissionRuleDto, PermissionsConfigDto,
-    PersistenceMode, PublicConfig, ReadyResponse, ReasoningEffort, RecoverySummary,
-    RepoPolicySummaryDto, ResourceMatcherDto, RevokeGrantResponse, ServerInfo, SessionGrantDto,
-    SessionPermissionsView, SessionScopeFilter, StartRunRequest, ToolSelectorDto,
-    UpdateSessionPermissionsRequest, UpdateSessionRequest, WorkspaceTrustActionDto,
+    PermissionEffectDto, PermissionModeDto, PermissionsConfigDto, PersistenceMode, PolicyRuleDto,
+    PublicConfig, ReadyResponse, ReasoningEffort, RecoverySummary, RepoPolicySummaryDto,
+    RevokeGrantResponse, ServerInfo, SessionGrantDto, SessionPermissionsView, SessionScopeFilter,
+    StartRunRequest, UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    WorkspaceTrustActionDto,
 };
 pub use approval::{
     ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalReply, ApprovalRequest, ApprovalScope,

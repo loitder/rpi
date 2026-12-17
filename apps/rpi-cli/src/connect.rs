@@ -2,6 +2,7 @@
 
 use crate::{
     args::{ConnectArgs, SessionArgs},
+    config_cmd,
     error::CliError,
 };
 use anyhow::{Context, bail};
@@ -10,7 +11,7 @@ use rpi_protocol::{
     ArchivedFilter, CreateSessionRequest, ModelOptionsPatch, OpenSessionRequest, PermissionModeDto,
     PermissionsConfigDto, Session, SessionId,
 };
-use rpi_server::{BootstrapOverrides, ServerHost, discover_config_path};
+use rpi_server::{BootstrapOverrides, ServerHost};
 use std::path::{Path, PathBuf};
 
 /// Connected control-plane client alongside optional in-process embedded [`ServerHost`].
@@ -48,7 +49,7 @@ pub(crate) fn resolve_cwd(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
 }
 
 /// Connects to either a remote `rpi-server` (`--server` / `RPI_SERVER`) or starts a local
-/// embedded [`ServerHost`] backed by `rpi.json`.
+/// embedded [`ServerHost`] backed by unified `config.toml` layers.
 ///
 /// Local embedded sessions default `allow_full_access = true` so the local user can opt into
 /// `Full Access` from `/permissions` or `--approval full-access`; remote `rpi serve` daemons keep
@@ -59,13 +60,6 @@ pub(crate) async fn connect(args: &ConnectArgs) -> anyhow::Result<ConnectedClien
         return connect_remote(server, args.token.clone(), Some(&cwd));
     }
 
-    let config_path = discover_config_path(args.config.as_deref(), &cwd).ok_or_else(|| {
-        anyhow::anyhow!(
-            "no rpi.json configuration found (checked --config, RPI_CONFIG, {}/rpi.json, and ~/.config/rpi/config.json)",
-            cwd.display()
-        )
-    })?;
-
     let overrides = BootstrapOverrides {
         cwd: Some(cwd.clone()),
         session_dir: args.session_dir.clone(),
@@ -73,9 +67,11 @@ pub(crate) async fn connect(args: &ConnectArgs) -> anyhow::Result<ConnectedClien
         ..BootstrapOverrides::default()
     };
 
-    let host = ServerHost::from_config_file(&config_path, overrides)
+    let loaded = config_cmd::load_host_config(args.config.as_deref(), &cwd)
+        .with_context(|| format!("loading configuration in {}", cwd.display()))?;
+    let host = ServerHost::from_loaded(loaded, overrides)
         .await
-        .with_context(|| format!("starting embedded host from {}", config_path.display()))?;
+        .with_context(|| format!("starting embedded host in {}", cwd.display()))?;
     let client = Client::local(std::sync::Arc::clone(host.core()));
     Ok(ConnectedClient {
         client,
@@ -85,7 +81,7 @@ pub(crate) async fn connect(args: &ConnectArgs) -> anyhow::Result<ConnectedClien
     })
 }
 
-/// Connects directly to a remote `rpi-server` endpoint without loading local `rpi.json`.
+/// Connects directly to a remote `rpi-server` endpoint without loading local `config.toml`.
 pub(crate) fn connect_remote(
     target: &str,
     token: Option<String>,
@@ -114,6 +110,15 @@ pub(crate) async fn resolve_session(
         ..ModelOptionsPatch::default()
     });
 
+    let permissions = session_args
+        .approval
+        .map(PermissionModeDto::from)
+        .or(default_approval)
+        .map(|mode| PermissionsConfigDto {
+            mode,
+            rules: Vec::new(),
+        });
+
     if let Some(raw_id) = session_args.resume.as_deref() {
         let session_id: SessionId = raw_id.parse().map_err(|err| {
             CliError::invalid_arg(format!("invalid session id `{raw_id}`: {err}"))
@@ -122,7 +127,10 @@ pub(crate) async fn resolve_session(
             .open_session(
                 &session_id,
                 OpenSessionRequest {
+                    model_id: session_args.model.clone(),
                     options: model_options,
+                    permissions,
+                    max_steps: session_args.max_steps,
                     approval_timeout_ms: None,
                 },
             )
@@ -149,22 +157,16 @@ pub(crate) async fn resolve_session(
             .open_session(
                 &latest.id,
                 OpenSessionRequest {
+                    model_id: session_args.model.clone(),
                     options: model_options,
+                    permissions,
+                    max_steps: session_args.max_steps,
                     approval_timeout_ms: None,
                 },
             )
             .await?;
         return Ok(opened.session);
     }
-
-    let permissions = session_args
-        .approval
-        .map(PermissionModeDto::from)
-        .or(default_approval)
-        .map(|mode| PermissionsConfigDto {
-            mode,
-            rules: Vec::new(),
-        });
 
     let session = client
         .create_session(CreateSessionRequest {

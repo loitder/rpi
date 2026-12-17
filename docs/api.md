@@ -1,6 +1,6 @@
 # rpi 控制面 API、线协议与配置规范
 
-本文定义 `rpi` 控制面的线协议契约（`rpi-protocol`）、统一配置文件（`rpi.json`）、安全与鉴权边界、HTTP REST 端点、错误码映射及 SSE 实时事件流。整体架构、四层领域模型（`Session → Run → Step → Item`）与权限审批语义见 [整体架构](architecture.md)。
+本文定义 `rpi` 控制面的线协议契约（`rpi-protocol`）、统一配置文件（`config.toml`）、安全与鉴权边界、HTTP REST 端点、错误码映射及 SSE 实时事件流。整体架构、四层领域模型（`Session → Run → Step → Item`）与权限审批语义见 [整体架构](architecture.md)。
 
 ## 1. 线格式契约（`rpi-protocol`）
 
@@ -22,72 +22,84 @@
 
 完整 Schema 以 [`crates/rpi-protocol/src/lib.rs`](../crates/rpi-protocol/src/lib.rs) 与 `rpi serve openapi` 导出的 OpenAPI 3.1 规范为准。
 
-## 2. 统一配置（`rpi.json`）
+## 2. 统一配置（`config.toml`）
 
-`rpi_server::ConfigFile` 是全仓唯一配置加载器（严格 `camelCase`、`deny_unknown_fields`），由本地嵌入式 `rpi` 与常驻 `rpi serve` 共用，按以下优先级自动发现：
+`rpi_server::bootstrap::LoadedConfig` 是全仓唯一配置加载器（TOML `snake_case`、`deny_unknown_fields`），由本地嵌入式 `rpi`、常驻 `rpi serve` 与离线 `rpi config` / `rpi policy` 共用，按以下优先级逐层合并（低 → 高）：
 
-1. `--config <PATH>`
-2. 环境变量 `RPI_CONFIG`
-3. `<cwd>/rpi.json`
-4. `$XDG_CONFIG_HOME/rpi/config.json`（未设置时回退 `$HOME/.config/rpi/config.json`）
+1. 用户全局：`$RPI_HOME/config.toml`（默认 `~/.rpi/config.toml`）
+2. 显式覆盖：`--config <PATH>` 或环境变量 `RPI_CONFIG`
+3. 项目共享：`<cwd>/.rpi/config.toml`（可入 Git；**未信任仓库整份忽略**，通过 `~/.rpi/trusted-workspaces.toml` 控制）
+4. 项目本地：`<cwd>/.rpi/config.local.toml`（应 `.gitignore`；个人覆盖与审批持久化落盘点）
+5. CLI 参数与会话请求覆盖
 
-```json
-{
-  "defaultModel": "claude-sonnet",
-  "models": [
-    {
-      "id": "claude-sonnet",
-      "provider": "anthropic",
-      "api": "anthropic-messages",
-      "baseUrl": "https://api.anthropic.com",
-      "model": "claude-sonnet-4-5",
-      "apiKey": "${ANTHROPIC_API_KEY}",
-      "maxTokens": 8192,
-      "reasoning": "medium"
-    }
-  ],
-  "defaults": {
-    "maxSteps": 32,
-    "modelRetries": 0,
-    "bashTimeoutSeconds": 120,
-    "builtinTools": ["read", "edit", "write", "bash", "grep", "find", "ls"],
-    "permissions": {
-      "mode": "ask",
-      "rules": [
-        {
-          "id": "deny-env",
-          "tool": { "kind": "any" },
-          "resource": { "kind": "path", "path": ".env" },
-          "effect": "deny"
-        }
-      ]
-    },
-    "skillDirectories": []
-  },
-  "mcpServers": [],
-  "server": {
-    "listen": "127.0.0.1:4096",
-    "token": "${RPI_SERVER_TOKEN}",
-    "allowedRoots": [],
-    "allowedOrigins": [],
-    "allowAutoApprove": false,
-    "idleUnloadSeconds": null
-  }
-}
+```toml
+model = "anthropic/claude-sonnet-4-5"
+reasoning = "medium"
+
+[providers.anthropic]
+api = "anthropic-messages"
+base_url = "https://api.anthropic.com"
+api_key = "${ANTHROPIC_API_KEY}"
+models = ["claude-sonnet-4-5", "claude-opus-4-1"]
+max_tokens = 8192
+
+[permissions]
+mode = "auto"
+
+[[permissions.rules]]
+id = "deny-env"
+effect = "deny"
+tool = ["file_read", "file_write", "file_edit"]
+path_glob = ["**/.env", "**/.env.*"]
+
+[sandbox]
+mode = "workspace-write"
+
+[sandbox.workspace_write]
+network_access = false
+extra_writable_roots = ["/tmp"]
+protected_readonly = [".git/hooks", ".git/config", ".git/HEAD", ".rpi"]
+
+[mcp_servers.github]
+enabled = true
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+trust = "trusted"
+allowed_tools = ["get_*", "list_*"]
+denied_tools = ["delete_*"]
+
+[mcp_servers.github.env]
+GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}"
+
+[defaults]
+max_steps = 32
+model_retries = 0
+bash_timeout_seconds = 120
+builtin_tools = ["read", "edit", "write", "bash", "grep", "find", "ls"]
+skill_directories = []
+
+# 仅允许在全局配置或显式 --config 中声明；项目层出现即拒绝加载
+[server]
+listen = "127.0.0.1:4096"
+token = "${RPI_SERVER_TOKEN}"
+allowed_roots = []
+allowed_origins = []
+allow_full_access = false
+idle_unload_seconds = 3600
 ```
 
-- `api` 支持 `openai-chat` 与 `anthropic-messages`；无需认证时设 `"apiKey": null`。
-- `models[].apiKey` 与 `server.token` 支持 `${ENV_VAR}` 占位符展开（未设置或为空时启动阶段报错），并在所有 API、`Debug` 与日志中严格脱敏。
+- `providers.<name>.api` 支持 `openai-chat` 与 `anthropic-messages`；无需认证时省略 `api_key`；所有模型统一以 `<provider>/<model>` 注册。
+- `providers.*.api_key`、`providers.*.headers.*`、`mcp_servers.*.env.*` 与 `server.token` 均支持 `${ENV_VAR}` 占位符展开（未设置或为空时启动阶段报错），并在所有 API、`Debug` 与日志中严格脱敏。
 - 会话日志默认保存在 `<cwd>/.rpi/sessions/<SessionId>.jsonl`（仅读写 Schema v3），可通过 `--session-dir <DIR>` 覆盖。
 
 ## 3. 监听、鉴权与安全边界
 
 - **监听地址**：`--listen 127.0.0.1:4096`（默认）、`--listen unix:///tmp/rpi.sock`（检测活跃监听避免误删，清理失效残余文件，绑定后立即 `chmod 0600`，退出时删除）、`--listen 0.0.0.0:4096`。
-- **认证**：配置 `--token`（或 `RPI_SERVER_TOKEN` / `rpi.json` `server.token`）时，`/v1/*` 与 `/openapi.json` 要求 `Authorization: Bearer <token>`（常量时间比对），`/healthz` 与 `/readyz` 保持开放供探针检查。**非 loopback TCP 监听强制要求有效 Token**，缺失时拒绝启动。
+- **认证**：配置 `--token`（或 `RPI_SERVER_TOKEN` / `config.toml` `server.token`）时，`/v1/*` 与 `/openapi.json` 要求 `Authorization: Bearer <token>`（常量时间比对），`/healthz` 与 `/readyz` 保持开放供探针检查。**非 loopback TCP 监听强制要求有效 Token**，缺失时拒绝启动。
 - **浏览器 Origin 校验**：存在 `Origin` 请求头时严格校验同源或 `--allowed-origins` 白名单，非法来源返回 `403 forbidden`。
 - **目录与策略上限**：
   - `--allowed-roots` 对 `cwd` 做 `canonicalize` 白名单 containment 校验，越界返回 `403 workspace_not_allowed`。
-  - 服务端 `PolicyCeiling` 与客户端 `permissions` 合并求交：服务端未启用 `allowAutoApprove` 时客户端请求 `auto_approve` 返回 `403 policy_ceiling_exceeded`；服务端 `deny` 与强制 `ask` 规则永不可被客户端放宽。
+  - 服务端 `PolicyCeiling` 与客户端 `permissions` 合并求交：服务端未启用 `allow_full_access` 时客户端请求 `full_access` 返回 `403 policy_ceiling_exceeded`；服务端 `deny` 与强制 `ask` 规则永不可被客户端放宽。
 - **追踪与幂等**：所有响应返回 `X-Request-Id`（并写入错误体 `error.requestId`）；`POST /v1/sessions/{id}/runs` 支持 `Idempotency-Key`（同 key 同体返回原 `Run`，同 key 异体返回 `409 idempotency_conflict`）。
 
 ## 4. HTTP REST 端点总表
@@ -109,7 +121,7 @@
 | `POST /v1/sessions` | 创建并加载新会话 | `title?`, `cwd?`, `modelId?`, `persistence?`, `options?`, `permissions?`, `approvalTimeoutMs?`, `builtinTools?`, `maxSteps?`, `contextBudget?`, `autoCompact?`, `metadata?` | `201`: `Session` |
 | `GET /v1/sessions/{sessionId}` | 只读获取会话详情（不强制加载） | — | `200`: `Session` |
 | `PATCH /v1/sessions/{sessionId}` | 更新 `title` / `metadata` / `archived`，或空闲时原子切换 `modelId` / `options` | `{ title?, metadata?, archived?, modelId?, options? }` | `200`: `Session` |
-| `POST /v1/sessions/{sessionId}/open` | 加载/恢复已有会话（已加载幂等） | `{ options?, approvalTimeoutMs? }` | `200`: `OpenSessionResponse` |
+| `POST /v1/sessions/{sessionId}/open` | 加载/恢复已有会话（已加载幂等） | `{ modelId?, options?, permissions?, maxSteps?, approvalTimeoutMs? }` | `200`: `OpenSessionResponse` |
 | `POST /v1/sessions/{sessionId}/close` | 关闭并卸载会话，释放文件写锁 | `{ force?: boolean }`（默认 `false`） | `200`: `CloseSessionResponse` |
 | `POST /v1/sessions/{sessionId}/fork` | 从指定 `fromItemId`（默认末尾）分叉新会话 | `{ fromItemId?, title?, metadata? }` | `201`: `Session` |
 | `GET /v1/sessions/{sessionId}/resources` | 查询会话可见的 `AGENTS.md`、Skills 与 Tools | — | `200`: `SessionResources` |

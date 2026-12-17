@@ -32,9 +32,9 @@ impl TrustPrompt {
     /// Synchronizes onboarding visibility from the latest session permissions snapshot.
     ///
     /// Opens ONLY when the workspace has no recorded trust decision yet (`!workspace_trust_known`)
-    /// AND the repository actually defines `.rpi/policy.toml` trust-gated entries (allow rules or
-    /// mode relaxations). Ordinary directories with no `.rpi/policy.toml` open straight into chat
-    /// with zero trust noise.
+    /// AND the repository actually defines `.rpi/config.toml` trust-gated entries (allow rules,
+    /// mode/sandbox overrides, MCP servers, or providers). Ordinary directories with no
+    /// `.rpi/config.toml` open straight into chat with zero trust noise.
     pub fn sync(&mut self, view: &SessionPermissionsView) {
         let needs_prompt = !view.workspace_trust_known
             && view
@@ -121,7 +121,7 @@ impl TrustPrompt {
             )),
             Line::default(),
             Line::from(Span::styled(
-                "Trusting a folder enables repository .rpi/policy.toml allow rules.",
+                "Trusting a folder enables repository .rpi/config.toml settings.",
                 Style::default().fg(MUTED),
             )),
         ];
@@ -144,7 +144,7 @@ impl TrustPrompt {
             if !parts.is_empty() {
                 lines.push(Line::from(vec![
                     Span::styled(
-                        "Detected .rpi/policy.toml: ",
+                        "Detected .rpi/config.toml: ",
                         Style::default().fg(Color::Yellow),
                     ),
                     Span::styled(parts.join(", "), Style::default().fg(Color::Yellow).bold()),

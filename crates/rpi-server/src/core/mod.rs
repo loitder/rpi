@@ -252,6 +252,7 @@ impl ServerCore {
                 .default_approval_timeout
                 .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64),
             idle_unload_seconds: self.config.idle_unload.idle_timeout.map(|d| d.as_secs()),
+            config_files: self.config.config_files.clone(),
         }
     }
 
@@ -453,7 +454,7 @@ impl ServerCore {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.config.default_cwd.clone());
         let cwd = self.config.validate_workspace_cwd(&requested_cwd)?;
-        let permissions = self
+        let _ = self
             .config
             .policy_ceiling
             .resolve(req.permissions.as_ref())?;
@@ -520,20 +521,14 @@ impl ServerCore {
             }
         };
 
-        let (workspace_trust, workspace_trust_known) = self.resolve_workspace_trust(&cwd);
-        let mut workspace = WorkspaceOptions::new(cwd);
-        workspace.permissions = permissions;
-        workspace.workspace_trust = workspace_trust;
-        workspace.workspace_trust_known = workspace_trust_known;
-        workspace.allow_full_access = self.config.policy_ceiling.allow_full_access;
-        workspace.max_steps = max_steps;
-        workspace.model_retries = self.config.default_model_retries;
-        workspace.bash_timeout = self.config.default_bash_timeout;
-        workspace.builtin_tools = builtin_tools;
-        workspace.context_budget = context_budget;
-        workspace.auto_compact = auto_compact;
-        workspace.skill_directories = self.config.skill_directories.clone();
-        workspace.extensions = self.config.extensions.clone();
+        let workspace = self.build_workspace_options(
+            cwd,
+            req.permissions.as_ref(),
+            max_steps,
+            builtin_tools,
+            context_budget,
+            auto_compact,
+        )?;
 
         let request_options = match req.options.as_ref() {
             Some(patch) => apply_model_options_patch(&profile.default_options, patch),
@@ -651,35 +646,31 @@ impl ServerCore {
         }
         if let Some(action) = req.workspace_trust {
             let cwd = PathBuf::from(handle.snapshot().session.cwd);
-            let trust = match action {
-                WorkspaceTrustActionDto::Trust => {
-                    if let Some(store) = self.trust_store() {
-                        store
-                            .set_trusted(&cwd, rpi_policy::WorkspaceTrust::Trusted)
-                            .map_err(|err| ServerError::Internal(err.to_string()))?;
-                    }
-                    rpi_policy::WorkspaceTrust::Trusted
-                }
-                WorkspaceTrustActionDto::TrustParent => {
-                    if let Some(store) = self.trust_store() {
-                        store
-                            .trust_parent(&cwd)
-                            .map_err(|err| ServerError::Internal(err.to_string()))?;
-                    }
-                    rpi_policy::WorkspaceTrust::Trusted
-                }
-                WorkspaceTrustActionDto::Untrust => {
-                    if let Some(store) = self.trust_store() {
-                        store
-                            .set_trusted(&cwd, rpi_policy::WorkspaceTrust::Untrusted)
-                            .map_err(|err| ServerError::Internal(err.to_string()))?;
-                    }
-                    rpi_policy::WorkspaceTrust::Untrusted
-                }
-                WorkspaceTrustActionDto::SessionUntrusted => rpi_policy::WorkspaceTrust::Untrusted,
-            };
+            let (trust, policy_snapshot, repo_policy_summary) =
+                if let Some(ws_cfg) = &self.config.workspace_config {
+                    let trust = ws_cfg
+                        .update_trust(&cwd, action)
+                        .map_err(|err| ServerError::Internal(err.to_string()))?;
+                    let resolved = ws_cfg.resolve_workspace_policy(&cwd, trust);
+                    (
+                        trust,
+                        resolved.snapshot,
+                        resolved.repo_summary.map(|s| s.to_dto()),
+                    )
+                } else {
+                    let trust = match action {
+                        WorkspaceTrustActionDto::Trust | WorkspaceTrustActionDto::TrustParent => {
+                            rpi_policy::WorkspaceTrust::Trusted
+                        }
+                        WorkspaceTrustActionDto::Untrust
+                        | WorkspaceTrustActionDto::SessionUntrusted => {
+                            rpi_policy::WorkspaceTrust::Untrusted
+                        }
+                    };
+                    (trust, rpi_policy::PolicySnapshot::empty(cwd, trust), None)
+                };
             handle
-                .set_workspace_trust(trust, true)
+                .set_workspace_trust(trust, true, policy_snapshot, repo_policy_summary)
                 .await
                 .map_err(ServerError::from)?;
         }
@@ -761,10 +752,22 @@ impl ServerCore {
         let cwd = self
             .config
             .validate_workspace_cwd(&PathBuf::from(&persisted.cwd))?;
-        let profile = match self.models.resolve(Some(&persisted.model.id)) {
-            Ok(profile) => profile,
-            Err(_) => self.models.resolve(None)?,
+        let profile = if let Some(requested_model) = req.model_id.as_deref() {
+            self.models.resolve(Some(requested_model))?
+        } else {
+            match self.models.resolve(Some(&persisted.model.id)) {
+                Ok(profile) => profile,
+                Err(_) => self.models.resolve(None)?,
+            }
         };
+
+        let max_steps = req.max_steps.unwrap_or(self.config.default_max_steps);
+        if max_steps == 0 {
+            return Err(ServerError::invalid_param(
+                Some("maxSteps"),
+                "maxSteps must be positive",
+            ));
+        }
 
         let approval_timeout = match req.approval_timeout_ms {
             Some(0) => {
@@ -777,21 +780,14 @@ impl ServerCore {
             None => self.config.default_approval_timeout,
         };
 
-        let permissions = self.config.policy_ceiling.resolve(None)?;
-        let (workspace_trust, workspace_trust_known) = self.resolve_workspace_trust(&cwd);
-        let mut workspace = WorkspaceOptions::new(cwd);
-        workspace.permissions = permissions;
-        workspace.workspace_trust = workspace_trust;
-        workspace.workspace_trust_known = workspace_trust_known;
-        workspace.allow_full_access = self.config.policy_ceiling.allow_full_access;
-        workspace.max_steps = self.config.default_max_steps;
-        workspace.model_retries = self.config.default_model_retries;
-        workspace.bash_timeout = self.config.default_bash_timeout;
-        workspace.builtin_tools = self.config.default_builtin_tools.clone();
-        workspace.context_budget = self.config.default_context_budget;
-        workspace.auto_compact = self.config.default_auto_compact;
-        workspace.skill_directories = self.config.skill_directories.clone();
-        workspace.extensions = self.config.extensions.clone();
+        let workspace = self.build_workspace_options(
+            cwd,
+            req.permissions.as_ref(),
+            max_steps,
+            self.config.default_builtin_tools.clone(),
+            self.config.default_context_budget,
+            self.config.default_auto_compact,
+        )?;
 
         let request_options = match req.options.as_ref() {
             Some(patch) => apply_model_options_patch(&profile.default_options, patch),
@@ -1505,20 +1501,122 @@ impl ServerCore {
             ),
         ))
     }
-    fn trust_store(&self) -> Option<rpi_policy::WorkspaceTrustStore> {
-        if let Some(path) = &self.config.trust_store_path {
-            Some(rpi_policy::WorkspaceTrustStore::with_path(path.clone()))
+    fn build_workspace_options(
+        &self,
+        cwd: PathBuf,
+        requested_permissions: Option<&PermissionsConfigDto>,
+        max_steps: usize,
+        builtin_tools: Vec<BuiltinTool>,
+        context_budget: Option<usize>,
+        auto_compact: bool,
+    ) -> Result<WorkspaceOptions, ServerError> {
+        let (
+            workspace_trust,
+            workspace_trust_known,
+            policy_snapshot,
+            repo_policy_summary,
+            rule_persister,
+            home_dir,
+        ) = if let Some(ws_cfg) = &self.config.workspace_config {
+            let (trust, known) = ws_cfg.resolve_trust(&cwd);
+            let resolved = ws_cfg.resolve_workspace_policy(&cwd, trust);
+            let persister: Arc<dyn rpi_harness::RulePersister> =
+                Arc::new(WorkspaceRulePersister(ws_cfg.clone()));
+            let home = ws_cfg
+                .home_dir()
+                .map(Path::to_path_buf)
+                .or_else(|| self.config.home_dir.clone());
+            (
+                trust,
+                known,
+                resolved.snapshot,
+                resolved.repo_summary.map(|s| s.to_dto()),
+                Some(persister),
+                home,
+            )
         } else {
-            rpi_policy::WorkspaceTrustStore::new().ok()
-        }
+            let trust = rpi_policy::WorkspaceTrust::Untrusted;
+            (
+                trust,
+                false,
+                rpi_policy::PolicySnapshot::empty(cwd.clone(), trust),
+                None,
+                None,
+                self.config.home_dir.clone(),
+            )
+        };
+
+        let host_rules_in_snapshot = self.config.workspace_config.is_some();
+        let permissions = self.resolve_session_permissions(
+            requested_permissions,
+            &policy_snapshot,
+            host_rules_in_snapshot,
+        )?;
+
+        let mut workspace = WorkspaceOptions::new(cwd);
+        workspace.permissions = permissions;
+        workspace.policy_snapshot = Some(policy_snapshot);
+        workspace.repo_policy_summary = repo_policy_summary;
+        workspace.rule_persister = rule_persister;
+        workspace.home_dir = home_dir;
+        workspace.workspace_trust = workspace_trust;
+        workspace.workspace_trust_known = workspace_trust_known;
+        workspace.allow_full_access = self.config.policy_ceiling.allow_full_access;
+        workspace.max_steps = max_steps;
+        workspace.model_retries = self.config.default_model_retries;
+        workspace.bash_timeout = self.config.default_bash_timeout;
+        workspace.builtin_tools = builtin_tools;
+        workspace.context_budget = context_budget;
+        workspace.auto_compact = auto_compact;
+        workspace.global_instruction_files = self.config.global_instruction_files.clone();
+        workspace.global_skill_directories = self.config.global_skill_directories.clone();
+        workspace.skill_directories = self.config.skill_directories.clone();
+        workspace.extensions = self.config.extensions.clone();
+        Ok(workspace)
     }
 
-    fn resolve_workspace_trust(&self, cwd: &Path) -> (rpi_policy::WorkspaceTrust, bool) {
-        let Some(store) = self.trust_store() else {
-            return (rpi_policy::WorkspaceTrust::Untrusted, false);
+    fn resolve_session_permissions(
+        &self,
+        requested: Option<&PermissionsConfigDto>,
+        policy_snapshot: &rpi_policy::PolicySnapshot,
+        host_rules_in_snapshot: bool,
+    ) -> Result<rpi_harness::PermissionOptions, ServerError> {
+        let mut permissions = if host_rules_in_snapshot {
+            self.config
+                .policy_ceiling
+                .resolve_client_overlay(requested)?
+        } else {
+            self.config.policy_ceiling.resolve(requested)?
         };
-        let decision = store.decision_for(cwd);
-        (decision.to_workspace_trust(), decision.is_known())
+        if requested.is_none() {
+            let configured =
+                rpi_harness::ApprovalMode::from_policy_mode(policy_snapshot.default_mode);
+            let within_ceiling =
+                !configured.is_full_access() || self.config.policy_ceiling.allow_full_access;
+            if within_ceiling
+                && (configured.strictness_rank() >= permissions.mode.strictness_rank()
+                    || self.config.policy_ceiling.permissions.mode
+                        != rpi_harness::ApprovalMode::ReadOnly)
+            {
+                permissions.mode = configured;
+            }
+        }
+        Ok(permissions)
+    }
+}
+
+struct WorkspaceRulePersister(rpi_config::WorkspaceConfig);
+
+impl rpi_harness::RulePersister for WorkspaceRulePersister {
+    fn persist_rule(
+        &self,
+        cwd: &Path,
+        scope: rpi_policy::PersistScope,
+        draft: &rpi_policy::RuleDraft,
+    ) -> Result<PathBuf, String> {
+        self.0
+            .persist_rule(cwd, scope, draft)
+            .map_err(|err| err.to_string())
     }
 }
 

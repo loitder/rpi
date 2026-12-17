@@ -5,12 +5,34 @@ mod resource;
 pub(crate) use policy::evaluate;
 pub(crate) use registry::Registry;
 pub(crate) use resource::Resource;
-use rpi_protocol::{
-    PermissionEffectDto, PermissionModeDto, PermissionRuleDto, PermissionsConfigDto,
-    ResourceMatcherDto, ToolOrigin, ToolSelectorDto,
+use rpi_policy::{
+    PermissionMode, PersistScope, PolicyDecision, PolicySnapshot, RuleConfig, RuleDraft,
+    SandboxMode, StringOrVec,
 };
+use rpi_protocol::{PermissionEffectDto, PermissionModeDto, PermissionsConfigDto, PolicyRuleDto};
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// Host-injected callback persisting approved [`RuleDraft`] entries to configuration storage.
+///
+/// `rpi-harness` never writes configuration files directly; callers that support persistent
+/// approval rules (such as `rpi-server` backed by `rpi-config`) inject an implementation via
+/// [`crate::WorkspaceOptions::rule_persister`].
+pub trait RulePersister: Send + Sync {
+    /// Atomically persists `draft` for `cwd` under `scope`, returning the written config path.
+    ///
+    /// # Errors
+    /// Returns a human-readable diagnostic string when validation or persistence fails.
+    fn persist_rule(
+        &self,
+        cwd: &Path,
+        scope: PersistScope,
+        draft: &RuleDraft,
+    ) -> Result<PathBuf, String>;
+}
 
 /// Permission operating mode governing default fallback policy and linked OS sandbox boundary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,27 +71,27 @@ impl ApprovalMode {
 
     /// Converts this mode into the canonical [`rpi_policy::PermissionMode`].
     #[must_use]
-    pub const fn to_policy_mode(self) -> rpi_policy::PermissionMode {
+    pub const fn to_policy_mode(self) -> PermissionMode {
         match self {
-            Self::ReadOnly => rpi_policy::PermissionMode::ReadOnly,
-            Self::Auto => rpi_policy::PermissionMode::Auto,
-            Self::FullAccess => rpi_policy::PermissionMode::FullAccess,
+            Self::ReadOnly => PermissionMode::ReadOnly,
+            Self::Auto => PermissionMode::Auto,
+            Self::FullAccess => PermissionMode::FullAccess,
         }
     }
 
     /// Converts a canonical [`rpi_policy::PermissionMode`] into an [`ApprovalMode`].
     #[must_use]
-    pub const fn from_policy_mode(mode: rpi_policy::PermissionMode) -> Self {
+    pub const fn from_policy_mode(mode: PermissionMode) -> Self {
         match mode {
-            rpi_policy::PermissionMode::ReadOnly => Self::ReadOnly,
-            rpi_policy::PermissionMode::Auto => Self::Auto,
-            rpi_policy::PermissionMode::FullAccess => Self::FullAccess,
+            PermissionMode::ReadOnly => Self::ReadOnly,
+            PermissionMode::Auto => Self::Auto,
+            PermissionMode::FullAccess => Self::FullAccess,
         }
     }
 
-    /// Returns the linked OS [`rpi_policy::SandboxMode`] for this mode.
+    /// Returns the default OS [`SandboxMode`] paired with this operating mode.
     #[must_use]
-    pub fn sandbox_mode(self) -> rpi_policy::SandboxMode {
+    pub fn sandbox_mode(self) -> SandboxMode {
         self.to_policy_mode().sandbox_mode()
     }
 
@@ -83,6 +105,22 @@ impl ApprovalMode {
     #[must_use]
     pub const fn is_full_access(self) -> bool {
         matches!(self, Self::FullAccess)
+    }
+}
+
+/// Computes the effective OS [`SandboxMode`] for a live session by combining the active
+/// [`ApprovalMode`] with any `[sandbox]` settings compiled into `snapshot`.
+///
+/// - `ReadOnly` always enforces [`SandboxMode::ReadOnly`].
+/// - `FullAccess` always disables the OS sandbox ([`SandboxMode::Unrestricted`]).
+/// - `Auto` honors `snapshot.default_sandbox` (preserving custom `[sandbox.workspace_write]`
+///   parameters or explicit `[sandbox].mode` overrides from `config.toml`).
+#[must_use]
+pub(crate) fn effective_sandbox_mode(mode: ApprovalMode, snapshot: &PolicySnapshot) -> SandboxMode {
+    match mode {
+        ApprovalMode::ReadOnly => SandboxMode::ReadOnly,
+        ApprovalMode::FullAccess => SandboxMode::Unrestricted,
+        ApprovalMode::Auto => snapshot.default_sandbox.clone(),
     }
 }
 
@@ -105,232 +143,94 @@ pub struct ApprovalOptions {
     pub timeout: Option<Duration>,
 }
 
-/// Result of a matching permission rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionEffect {
-    /// Authorize the call.
-    Allow,
-    /// Require confirmation on every call, without reusable grants.
-    Ask,
-    /// Reject the call.
-    Deny,
-}
-
-impl PermissionEffect {
-    /// Converts a wire [`PermissionEffectDto`] to a [`PermissionEffect`].
-    #[must_use]
-    pub const fn from_dto(dto: PermissionEffectDto) -> Self {
-        match dto {
-            PermissionEffectDto::Allow => Self::Allow,
-            PermissionEffectDto::Ask => Self::Ask,
-            PermissionEffectDto::Deny => Self::Deny,
-        }
-    }
-
-    /// Converts this effect to a wire [`PermissionEffectDto`].
-    #[must_use]
-    pub const fn to_dto(self) -> PermissionEffectDto {
-        match self {
-            Self::Allow => PermissionEffectDto::Allow,
-            Self::Ask => PermissionEffectDto::Ask,
-            Self::Deny => PermissionEffectDto::Deny,
-        }
+fn decision_from_dto(dto: PermissionEffectDto) -> PolicyDecision {
+    match dto {
+        PermissionEffectDto::Allow => PolicyDecision::Allow,
+        PermissionEffectDto::Ask => PolicyDecision::Ask,
+        PermissionEffectDto::Deny => PolicyDecision::Deny,
     }
 }
 
-/// Exact tool selector. No wildcards or model-declared capability inference.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ToolSelector {
-    /// All registrations, including unknown tools.
-    Any,
-    /// One builtin.
-    Builtin {
-        /// Exact tool name.
-        name: String,
-    },
-    /// One compiled extension tool.
-    Extension {
-        /// Exact extension name.
-        extension: String,
-        /// Exact registered name.
-        name: String,
-    },
-    /// One server's remote tool, matched against trusted metadata.
-    Mcp {
-        /// Configured server name.
-        server: String,
-        /// Original remote tool name.
-        tool: String,
-    },
-    /// One otherwise unknown registration name.
-    Dynamic {
-        /// Exact registered name.
-        name: String,
-    },
-}
-
-impl ToolSelector {
-    /// Converts a wire [`ToolSelectorDto`] to a [`ToolSelector`].
-    #[must_use]
-    pub fn from_dto(dto: &ToolSelectorDto) -> Self {
-        match dto {
-            ToolSelectorDto::Any => Self::Any,
-            ToolSelectorDto::Builtin { name } => Self::Builtin { name: name.clone() },
-            ToolSelectorDto::Extension { extension, name } => Self::Extension {
-                extension: extension.clone(),
-                name: name.clone(),
-            },
-            ToolSelectorDto::Mcp { server, tool } => Self::Mcp {
-                server: server.clone(),
-                tool: tool.clone(),
-            },
-            ToolSelectorDto::Dynamic { name } => Self::Dynamic { name: name.clone() },
-            _ => Self::Any,
-        }
-    }
-
-    /// Converts this selector to a wire [`ToolSelectorDto`].
-    #[must_use]
-    pub fn to_dto(&self) -> ToolSelectorDto {
-        match self {
-            Self::Any => ToolSelectorDto::Any,
-            Self::Builtin { name } => ToolSelectorDto::Builtin { name: name.clone() },
-            Self::Extension { extension, name } => ToolSelectorDto::Extension {
-                extension: extension.clone(),
-                name: name.clone(),
-            },
-            Self::Mcp { server, tool } => ToolSelectorDto::Mcp {
-                server: server.clone(),
-                tool: tool.clone(),
-            },
-            Self::Dynamic { name } => ToolSelectorDto::Dynamic { name: name.clone() },
-        }
-    }
-
-    pub(crate) fn matches(&self, name: &str, origin: &ToolOrigin) -> bool {
-        match (self, origin) {
-            (Self::Any, _) => true,
-            (Self::Builtin { name: expected }, ToolOrigin::Builtin) => expected == name,
-            (
-                Self::Extension {
-                    extension,
-                    name: expected,
-                },
-                ToolOrigin::Extension { name: source },
-            ) => extension == source && expected == name,
-            (
-                Self::Mcp { server, tool },
-                ToolOrigin::Mcp {
-                    server: source,
-                    tool: remote,
-                    ..
-                },
-            ) => server == source && tool == remote,
-            (Self::Dynamic { name: expected }, ToolOrigin::Dynamic) => expected == name,
-            _ => false,
-        }
+fn decision_to_dto(decision: PolicyDecision) -> PermissionEffectDto {
+    match decision {
+        PolicyDecision::Allow => PermissionEffectDto::Allow,
+        PolicyDecision::Ask => PermissionEffectDto::Ask,
+        PolicyDecision::Deny => PermissionEffectDto::Deny,
     }
 }
 
-/// Resource condition supported by a known builtin.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ResourceMatcher {
-    /// A resolved file/search target inside the session cwd.
-    Workspace,
-    /// A resolved target outside the session cwd.
-    External,
-    /// One exact path; relative configuration paths are resolved against cwd.
-    Path {
-        /// File or search root, without prefix/glob matching.
-        path: PathBuf,
-    },
-    /// One complete builtin shell command.
-    Command {
-        /// Exact source string.
-        command: String,
-    },
-}
-
-impl ResourceMatcher {
-    /// Converts a wire [`ResourceMatcherDto`] to a [`ResourceMatcher`].
-    #[must_use]
-    pub fn from_dto(dto: &ResourceMatcherDto) -> Self {
-        match dto {
-            ResourceMatcherDto::Workspace => Self::Workspace,
-            ResourceMatcherDto::External => Self::External,
-            ResourceMatcherDto::Path { path } => Self::Path { path: path.into() },
-            ResourceMatcherDto::Command { command } => Self::Command {
-                command: command.clone(),
-            },
-            _ => Self::External,
-        }
-    }
-
-    /// Converts this matcher to a wire [`ResourceMatcherDto`].
-    #[must_use]
-    pub fn to_dto(&self) -> ResourceMatcherDto {
-        match self {
-            Self::Workspace => ResourceMatcherDto::Workspace,
-            Self::External => ResourceMatcherDto::External,
-            Self::Path { path } => ResourceMatcherDto::Path {
-                path: path.display().to_string(),
-            },
-            Self::Command { command } => ResourceMatcherDto::Command {
-                command: command.clone(),
-            },
-        }
+fn vec_to_string_or_vec(values: &[String]) -> Option<StringOrVec> {
+    match values {
+        [] => None,
+        [single] => Some(StringOrVec::Single(single.clone())),
+        many => Some(StringOrVec::Many(many.to_vec())),
     }
 }
 
-/// One explicit rule; matching denies outrank asks, which outrank allows.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PermissionRule {
-    /// Unique nonempty diagnostic identity.
-    pub id: String,
-    /// Registration selector.
-    pub tool: ToolSelector,
-    /// Optional additional known-resource condition.
-    pub resource: Option<ResourceMatcher>,
-    /// Permission outcome.
-    pub effect: PermissionEffect,
+fn string_or_vec_to_vec(value: Option<&StringOrVec>) -> Vec<String> {
+    value
+        .map(|item| item.iter().map(str::to_owned).collect())
+        .unwrap_or_default()
 }
 
-impl PermissionRule {
-    /// Converts a wire [`PermissionRuleDto`] to a [`PermissionRule`].
-    #[must_use]
-    pub fn from_dto(dto: &PermissionRuleDto) -> Self {
-        Self {
-            id: dto.id.clone(),
-            tool: ToolSelector::from_dto(&dto.tool),
-            resource: dto.resource.as_ref().map(ResourceMatcher::from_dto),
-            effect: PermissionEffect::from_dto(dto.effect),
-        }
-    }
-
-    /// Converts this rule to a wire [`PermissionRuleDto`].
-    #[must_use]
-    pub fn to_dto(&self) -> PermissionRuleDto {
-        PermissionRuleDto {
-            id: self.id.clone(),
-            tool: self.tool.to_dto(),
-            resource: self.resource.as_ref().map(ResourceMatcher::to_dto),
-            effect: self.effect.to_dto(),
-        }
+/// Converts a wire [`PolicyRuleDto`] into a canonical [`RuleConfig`].
+#[must_use]
+pub fn rule_config_from_dto(dto: &PolicyRuleDto) -> RuleConfig {
+    RuleConfig {
+        id: dto.id.clone(),
+        effect: decision_from_dto(dto.effect),
+        priority: dto.priority,
+        tool: vec_to_string_or_vec(&dto.tool),
+        path_glob: vec_to_string_or_vec(&dto.path_glob),
+        command_prefix: dto.command_prefix.clone(),
+        command_regex: dto.command_regex.clone(),
+        external_directory: dto.external_directory,
+        host_glob: vec_to_string_or_vec(&dto.host_glob),
+        mcp_server: dto.mcp_server.clone(),
+        mcp_tool: vec_to_string_or_vec(&dto.mcp_tool),
+        modes: dto
+            .modes
+            .iter()
+            .copied()
+            .map(|m| ApprovalMode::from_dto(m).to_policy_mode())
+            .collect(),
+        reason: dto.reason.clone(),
     }
 }
 
-/// Immutable policy for a live session.
+/// Converts a canonical [`RuleConfig`] into a wire [`PolicyRuleDto`].
+#[must_use]
+pub fn rule_config_to_dto(rule: &RuleConfig) -> PolicyRuleDto {
+    PolicyRuleDto {
+        id: rule.id.clone(),
+        effect: decision_to_dto(rule.effect),
+        priority: rule.priority,
+        tool: string_or_vec_to_vec(rule.tool.as_ref()),
+        path_glob: string_or_vec_to_vec(rule.path_glob.as_ref()),
+        command_prefix: rule.command_prefix.clone(),
+        command_regex: rule.command_regex.clone(),
+        external_directory: rule.external_directory,
+        host_glob: string_or_vec_to_vec(rule.host_glob.as_ref()),
+        mcp_server: rule.mcp_server.clone(),
+        mcp_tool: string_or_vec_to_vec(rule.mcp_tool.as_ref()),
+        modes: rule
+            .modes
+            .iter()
+            .copied()
+            .map(|m| ApprovalMode::from_policy_mode(m).to_dto())
+            .collect(),
+        reason: rule.reason.clone(),
+    }
+}
+
+/// Immutable permission policy configuration for a live session.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PermissionOptions {
-    /// Default handling of unresolved calls.
+    /// Default operating mode governing fallback handling and linked OS sandbox boundary.
     pub mode: ApprovalMode,
-    /// Explicit rules, evaluated independent of order.
-    pub rules: Vec<PermissionRule>,
+    /// Explicit rules compiled into the session's unified [`PolicySnapshot`].
+    pub rules: Vec<RuleConfig>,
 }
 
 impl PermissionOptions {
@@ -339,7 +239,7 @@ impl PermissionOptions {
     pub fn from_dto(dto: &PermissionsConfigDto) -> Self {
         Self {
             mode: ApprovalMode::from_dto(dto.mode),
-            rules: dto.rules.iter().map(PermissionRule::from_dto).collect(),
+            rules: dto.rules.iter().map(rule_config_from_dto).collect(),
         }
     }
 
@@ -348,7 +248,7 @@ impl PermissionOptions {
     pub fn to_dto(&self) -> PermissionsConfigDto {
         PermissionsConfigDto {
             mode: self.mode.to_dto(),
-            rules: self.rules.iter().map(PermissionRule::to_dto).collect(),
+            rules: self.rules.iter().map(rule_config_to_dto).collect(),
         }
     }
 }

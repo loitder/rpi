@@ -1,4 +1,3 @@
-use super::ResourceMatcher;
 use rpi_ai::ToolCall;
 use rpi_protocol::{ApprovalScope, ToolOrigin};
 use std::{
@@ -70,20 +69,6 @@ impl Resource {
             inside: false,
             readable: false,
             resolved: true,
-        }
-    }
-    pub async fn matches(&self, matcher: &ResourceMatcher, cwd: &Path) -> bool {
-        match matcher {
-            ResourceMatcher::Workspace => self.resolved && self.target.is_some() && self.inside,
-            ResourceMatcher::External => self.resolved && self.target.is_some() && !self.inside,
-            ResourceMatcher::Path { path } => resolve_path(&cwd.join(path))
-                .await
-                .ok()
-                .as_ref()
-                .is_some_and(|p| self.target.as_ref() == Some(p)),
-            ResourceMatcher::Command { command } => {
-                matches!(&self.scope, ApprovalScope::Command { command: actual } if command == actual)
-            }
         }
     }
 }

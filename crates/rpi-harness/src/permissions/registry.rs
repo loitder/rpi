@@ -90,19 +90,5 @@ mod tests {
         let registry = Registry::new(&settings, std::slice::from_ref(&actual));
         assert_eq!(registry.origin(&actual.clone()), provenance);
         assert_eq!(registry.origin(&replacement), ToolOrigin::Dynamic);
-        assert!(
-            crate::ToolSelector::Mcp {
-                server: "server".into(),
-                tool: "read".into()
-            }
-            .matches("unrelated_display_name", &provenance)
-        );
-        assert!(
-            !crate::ToolSelector::Mcp {
-                server: "another-server".into(),
-                tool: "read".into()
-            }
-            .matches("server_read", &provenance)
-        );
     }
 }

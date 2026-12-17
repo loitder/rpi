@@ -2,12 +2,11 @@
 
 use crate::{
     args::{ServeArgs, ServeCommand},
+    config_cmd,
     connect::resolve_cwd,
 };
 use anyhow::Context;
-use rpi_server::{
-    AuthToken, BootstrapOverrides, HttpServer, ServerHost, discover_config_path, openapi_doc,
-};
+use rpi_server::{AuthToken, BootstrapOverrides, HttpServer, ServerHost, openapi_doc};
 use std::{fs, path::Path, process::ExitCode, sync::Arc};
 
 pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<ExitCode> {
@@ -17,15 +16,8 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<ExitCode> {
     }
 
     let cwd = resolve_cwd(args.cwd.as_deref())?;
-    let config_path = discover_config_path(args.config.as_deref(), &cwd).ok_or_else(|| {
-        anyhow::anyhow!(
-            "no rpi.json configuration found (checked --config, RPI_CONFIG, {}/rpi.json, and ~/.config/rpi/config.json)",
-            cwd.display()
-        )
-    })?;
-
     let overrides = BootstrapOverrides {
-        cwd: Some(cwd),
+        cwd: Some(cwd.clone()),
         session_dir: args.session_dir,
         listen: args.listen,
         token: args
@@ -36,16 +28,14 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<ExitCode> {
         allowed_origins: (!args.allowed_origins.is_empty()).then_some(args.allowed_origins),
         idle_unload_seconds: args.idle_unload_seconds,
         allow_full_access: args.allow_full_access.then_some(true),
+        trust_store_path: None,
     };
 
-    let host = ServerHost::from_config_file(&config_path, overrides)
+    let loaded = config_cmd::load_host_config(args.config.as_deref(), &cwd)
+        .with_context(|| format!("loading server configuration in {}", cwd.display()))?;
+    let host = ServerHost::from_loaded(loaded, overrides)
         .await
-        .with_context(|| {
-            format!(
-                "loading server configuration from {}",
-                config_path.display()
-            )
-        })?;
+        .with_context(|| format!("starting server host in {}", cwd.display()))?;
     let server = HttpServer::bind(Arc::clone(host.core())).await?;
     eprintln!("rpi-server listening on {}", server.local_addr());
 

@@ -5,7 +5,7 @@ use super::{
     record::Fact,
 };
 use crate::{
-    ApprovalChannel, ApprovalMode, ApprovalOptions, PermissionEffect, SessionError,
+    ApprovalChannel, ApprovalMode, ApprovalOptions, SessionError,
     permissions::{self, Registry, Resource},
 };
 use rpi_agent::{RegisteredTool, ToolCallDecision};
@@ -13,8 +13,7 @@ use rpi_ai::ToolCall;
 use rpi_policy::{
     ApprovalOption, CompiledRule, ConfigTier, PersistScope, PolicyDecision, PolicySnapshot,
     RiskLevel, RuleDraft, SessionRuleStore, SuggestedApproval, WorkspaceTrust,
-    inspect_policy_snapshot, persist_rule_for_scope, redact_secrets, rule_config_from_draft,
-    summarize_project_policy,
+    inspect_policy_snapshot, redact_secrets, rule_config_from_draft,
 };
 use rpi_protocol::{
     ApprovalDecision, ApprovalId, ApprovalKind, ApprovalOutcome, ApprovalReply, ApprovalRequest,
@@ -131,27 +130,6 @@ fn to_effect_dto(decision: PolicyDecision) -> PermissionEffectDto {
     }
 }
 
-fn describe_session_rule(rule: &crate::PermissionRule) -> String {
-    let tool = match &rule.tool {
-        crate::ToolSelector::Any => "*".to_owned(),
-        crate::ToolSelector::Builtin { name } => format!("builtin:{name}"),
-        crate::ToolSelector::Extension { extension, name } => format!("ext:{extension}/{name}"),
-        crate::ToolSelector::Mcp { server, tool } => format!("mcp:{server}/{tool}"),
-        crate::ToolSelector::Dynamic { name } => format!("dynamic:{name}"),
-    };
-    match &rule.resource {
-        None => format!("tool=[{tool}]"),
-        Some(crate::ResourceMatcher::Workspace) => format!("tool=[{tool}] resource=workspace"),
-        Some(crate::ResourceMatcher::External) => format!("tool=[{tool}] resource=external"),
-        Some(crate::ResourceMatcher::Path { path }) => {
-            format!("tool=[{tool}] path={}", path.display())
-        }
-        Some(crate::ResourceMatcher::Command { command }) => {
-            format!("tool=[{tool}] command=\"{}\"", redact_secrets(command))
-        }
-    }
-}
-
 fn blocked(reason: String) -> ToolCallDecision {
     ToolCallDecision::Block {
         reason,
@@ -184,7 +162,10 @@ fn approval_kind(tool_name: &str, origin: &ToolOrigin) -> ApprovalKind {
 
 impl Session {
     fn effective_sandbox_status(&self) -> (rpi_policy::SandboxMode, bool, Option<String>) {
-        let sandbox_mode = self.settings.permissions.mode.sandbox_mode();
+        let sandbox_mode = crate::permissions::effective_sandbox_mode(
+            self.settings.permissions.mode,
+            &self.approvals.policy_snapshot,
+        );
         if sandbox_mode == rpi_policy::SandboxMode::Unrestricted {
             return (rpi_policy::SandboxMode::Unrestricted, false, None);
         }
@@ -203,16 +184,45 @@ impl Session {
         (sandbox_mode, active, unavailable_reason)
     }
 
+    fn rebuild_tools_for_sandbox(
+        &mut self,
+        sandbox_mode: &rpi_policy::SandboxMode,
+    ) -> Result<(), SessionError> {
+        let tools = crate::extensions::tools(&self.settings, sandbox_mode);
+        let registry = Registry::new(&self.settings, &tools);
+        let context = rpi_agent::AgentContext::new()
+            .with_system_prompt(&self.resources.system_prompt)
+            .with_tools(tools)
+            .map_err(|err| SessionError::Invalid(err.to_string()))?;
+        self.approvals.registry = registry;
+        self.environment.context = context;
+        Ok(())
+    }
+
     pub(super) fn set_workspace_trust(
         &mut self,
         trust: WorkspaceTrust,
         known: bool,
+        policy_snapshot: PolicySnapshot,
+        repo_policy_summary: Option<RepoPolicySummaryDto>,
     ) -> Result<(), SessionError> {
         self.check()?;
+        let previous_sandbox = crate::permissions::effective_sandbox_mode(
+            self.settings.permissions.mode,
+            &self.approvals.policy_snapshot,
+        );
         self.settings.workspace_trust = trust;
         self.settings.workspace_trust_known = known;
-        self.settings.policy_snapshot = None;
-        self.approvals.policy_snapshot = super::owner::load_policy_snapshot(&self.settings);
+        self.settings.policy_snapshot = Some(policy_snapshot);
+        self.settings.repo_policy_summary = repo_policy_summary;
+        self.approvals.policy_snapshot = super::owner::load_policy_snapshot(&self.settings)?;
+        let next_sandbox = crate::permissions::effective_sandbox_mode(
+            self.settings.permissions.mode,
+            &self.approvals.policy_snapshot,
+        );
+        if next_sandbox != previous_sandbox && self.active.is_none() {
+            self.rebuild_tools_for_sandbox(&next_sandbox)?;
+        }
         Ok(())
     }
 
@@ -230,26 +240,19 @@ impl Session {
         if previous == mode {
             return Ok(mode);
         }
-        if self.active.is_some() && previous.sandbox_mode() != mode.sandbox_mode() {
+        let previous_sandbox =
+            crate::permissions::effective_sandbox_mode(previous, &self.approvals.policy_snapshot);
+        let next_sandbox =
+            crate::permissions::effective_sandbox_mode(mode, &self.approvals.policy_snapshot);
+        if self.active.is_some() && previous_sandbox != next_sandbox {
             return Err(self.busy_error());
         }
         self.settings.permissions.mode = mode;
-        if previous.sandbox_mode() != mode.sandbox_mode() {
-            let tools = crate::extensions::tools(&self.settings);
-            let registry = Registry::new(&self.settings, &tools);
-            match rpi_agent::AgentContext::new()
-                .with_system_prompt(&self.resources.system_prompt)
-                .with_tools(tools)
-            {
-                Ok(context) => {
-                    self.approvals.registry = registry;
-                    self.environment.context = context;
-                }
-                Err(err) => {
-                    self.settings.permissions.mode = previous;
-                    return Err(SessionError::Invalid(err.to_string()));
-                }
-            }
+        if previous_sandbox != next_sandbox
+            && let Err(err) = self.rebuild_tools_for_sandbox(&next_sandbox)
+        {
+            self.settings.permissions.mode = previous;
+            return Err(err);
         }
         Ok(mode)
     }
@@ -265,7 +268,7 @@ impl Session {
             self.approvals.session_rules.list(),
         );
 
-        let mut effective_rules: Vec<EffectiveRuleDto> = diag
+        let effective_rules: Vec<EffectiveRuleDto> = diag
             .effective_rules
             .into_iter()
             .map(|r| EffectiveRuleDto {
@@ -277,17 +280,6 @@ impl Session {
                 shadowed_by: r.shadowed_by.map(|s| format!("{}:{}", s.tier, s.rule_id)),
             })
             .collect();
-
-        for rule in &self.settings.permissions.rules {
-            effective_rules.push(EffectiveRuleDto {
-                tier: "session_config".to_owned(),
-                id: rule.id.clone(),
-                effect: rule.effect.to_dto(),
-                priority: 0,
-                summary: describe_session_rule(rule),
-                shadowed_by: None,
-            });
-        }
 
         let shadowed_warnings: Vec<String> = diag
             .shadowed_warnings
@@ -342,13 +334,7 @@ impl Session {
             WorkspaceTrust::Untrusted => "untrusted",
         };
         let ignored_untrusted_count = diag.ignored_untrusted.len();
-        let repo_policy_summary = summarize_project_policy(&self.settings.cwd)
-            .ok()
-            .flatten()
-            .map(|summary| RepoPolicySummaryDto {
-                allow_rule_count: summary.allow_rules.len(),
-                mode_relaxations: summary.mode_relaxations,
-            });
+        let repo_policy_summary = self.settings.repo_policy_summary.clone();
 
         Ok(SessionPermissionsView {
             session_id: self.state.session_id.clone(),
@@ -431,7 +417,7 @@ impl Session {
             .prepare_authorization(&run_id, &call, &registration)
             .await;
         match result {
-            Ok((entry_id, request, resource, suggested, PermissionEffect::Ask)) => {
+            Ok((entry_id, request, resource, suggested, PolicyDecision::Ask)) => {
                 let id = request.id.clone();
                 let deadline = self
                     .approvals
@@ -475,7 +461,7 @@ impl Session {
                 }
             }
             Ok((entry_id, request, resource, _suggested, effect)) => {
-                let allowed = effect == PermissionEffect::Allow;
+                let allowed = effect == PolicyDecision::Allow;
                 let result = self
                     .decide(
                         &entry_id,
@@ -525,7 +511,7 @@ impl Session {
             ApprovalRequest,
             Resource,
             SuggestedApproval,
-            PermissionEffect,
+            PolicyDecision,
         ),
         SessionError,
     > {
@@ -578,23 +564,23 @@ impl Session {
                 grant.registration.same_registration(registration) && grant.scope == resource.scope
             })
         {
-            evaluation.effect = PermissionEffect::Allow;
+            evaluation.effect = PolicyDecision::Allow;
             evaluation.reason = "matching live session grant".into();
         }
-        if evaluation.effect == PermissionEffect::Allow
+        if evaluation.effect == PolicyDecision::Allow
             && !resource.resolved
             && !self.settings.permissions.mode.is_full_access()
         {
-            evaluation.effect = PermissionEffect::Ask;
+            evaluation.effect = PolicyDecision::Ask;
             evaluation.reason =
                 "target cannot be resolved reliably; explicit approval required".into();
         }
 
         // Headless fail-closed: when no approval channel is attached, unresolved Ask becomes Deny.
-        if evaluation.effect == PermissionEffect::Ask
+        if evaluation.effect == PolicyDecision::Ask
             && self.approvals.options.channel == ApprovalChannel::Disabled
         {
-            evaluation.effect = PermissionEffect::Deny;
+            evaluation.effect = PolicyDecision::Deny;
             evaluation.reason =
                 "approval required but no approval channel is enabled (headless mode)".into();
         }
@@ -897,8 +883,14 @@ impl Session {
         draft: RuleDraft,
         scope: PersistScope,
     ) -> Result<(), SessionError> {
-        let target_path =
-            persist_rule_for_scope(&self.settings.cwd, None, scope, &draft).map_err(|err| {
+        let persister = self.settings.rule_persister.as_ref().ok_or_else(|| {
+            SessionError::Invalid(
+                "persistent approval rules are not configured for this session".into(),
+            )
+        })?;
+        let target_path = persister
+            .persist_rule(&self.settings.cwd, scope, &draft)
+            .map_err(|err| {
                 SessionError::Invalid(format!("failed to persist approval rule: {err}"))
             })?;
         let rule_cfg = rule_config_from_draft(&draft).map_err(|err| {
@@ -908,8 +900,13 @@ impl Session {
             PersistScope::ProjectLocal => ConfigTier::ProjectLocal,
             PersistScope::UserGlobal => ConfigTier::UserGlobal,
         };
-        let compiled = CompiledRule::from_config(tier, &rule_cfg, None, &target_path)
-            .map_err(|err| SessionError::Invalid(format!("failed to compile rule: {err}")))?;
+        let compiled = CompiledRule::from_config(
+            tier,
+            &rule_cfg,
+            self.settings.home_dir.as_deref(),
+            &target_path,
+        )
+        .map_err(|err| SessionError::Invalid(format!("failed to compile rule: {err}")))?;
         if let Some(existing) = self
             .approvals
             .policy_snapshot
@@ -965,18 +962,18 @@ impl Session {
                         && grant.scope == pending.resource.scope
                 })
             {
-                evaluation.effect = PermissionEffect::Allow;
+                evaluation.effect = PolicyDecision::Allow;
                 evaluation.reason = "auto-approved by matching live session grant".into();
             }
 
-            if evaluation.effect == PermissionEffect::Ask {
+            if evaluation.effect == PolicyDecision::Ask {
                 continue;
             }
 
             let Some(pending) = self.approvals.pending.remove(&id) else {
                 continue;
             };
-            let allowed = evaluation.effect == PermissionEffect::Allow;
+            let allowed = evaluation.effect == PolicyDecision::Allow;
             let outcome = if allowed {
                 ApprovalOutcome::Allowed
             } else {

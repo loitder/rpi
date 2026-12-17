@@ -1,5 +1,4 @@
 //! Provider configuration, secret handling, and typed protocol variations.
-pub mod config;
 use crate::{
     error::ConfigError,
     model::{ApiKind, Model},

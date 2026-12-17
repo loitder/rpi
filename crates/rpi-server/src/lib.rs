@@ -4,6 +4,9 @@
 //! HTTP REST + SSE + OpenAPI 3.1 adapter in [`http`]. Future Route 2 transports (JSON-RPC 2.0 /
 //! ACP over `stdio://` or `ws://`) can invoke every operation on [`ServerCore`] directly without
 //! touching `rpi-harness`, `rpi-agent`, or `rpi-ai`.
+//!
+//! All configuration discovery and TOML parsing live exclusively in `rpi-config`; [`bootstrap`]
+//! only assembles an already-loaded [`rpi_config::LoadedConfig`] into runtime objects.
 
 pub mod bootstrap;
 pub mod config;
@@ -11,11 +14,7 @@ pub mod core;
 pub mod error;
 pub mod http;
 
-pub use bootstrap::{
-    BootstrapOverrides, ConfigFile, DefaultsConfig, McpEntryConfig, ModelEntryConfig, ServerHost,
-    ServerSectionConfig, discover_config_path, expand_env_vars,
-};
-
+pub use bootstrap::{BootstrapOverrides, ServerHost, assemble_from_loaded};
 pub use config::{
     AuthConfig, AuthToken, DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_EVENT_REPLAY_CAPACITY,
     DEFAULT_IDLE_SWEEP_INTERVAL, DEFAULT_LISTEN_PORT, DEFAULT_MAX_STEPS, IdleUnloadConfig,

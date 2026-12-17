@@ -2,10 +2,10 @@
 
 `rpi` 是用 Rust（1.94 / Edition 2024）构建的轻量、可扩展 Coding Agent 引擎与统一控制面服务。本文是全仓常驻工程指南；深入设计与线协议以 `docs/` 为唯一真相源。
 
-## 1. 工作区结构与分层红线（8 Crates）
+## 1. 工作区结构与分层红线（9 Crates）
 
 ```text
-apps/rpi-cli          纯客户端入口（TUI / run / attach / serve / session / policy）
+apps/rpi-cli          纯客户端入口（TUI / run / attach / serve / session / config / policy）
   └─ crates/rpi-client   官方 Rust SDK 与双传输抽象（LocalClient / HttpClient）
        └─ crates/rpi-server    唯一控制面宿主（ServerHost / ServerCore / bootstrap / axum HTTP+SSE）
             └─ crates/rpi-harness  多会话 Runtime、JSONL v3 持久化、SessionStore、Skills/MCP/内置工具
@@ -14,12 +14,14 @@ apps/rpi-cli          纯客户端入口（TUI / run / attach / serve / session 
 
 横向共享：
 - crates/rpi-protocol  全仓领域模型、带前缀 ID、ServerEvent、错误与可选 OpenAPI 派生（零运行时/HTTP 依赖）
-- crates/rpi-policy    零 UI 依赖的权限与沙箱内核（4 级 TOML 策略、路径/Shell AST 规范化、OS 沙箱、脱敏审计）
+- crates/rpi-policy    纯内存权限策略、路径/Shell AST 规范化、OS 沙箱与脱敏诊断内核（零 UI / 零 TOML 依赖）
+- crates/rpi-config    唯一配置组件：3 层 config.toml 发现/解析/合并、${ENV_VAR} 展开、脱敏视图、规则写回与 Trust 存储
 ```
 
 **依赖红线**：
-- `apps/rpi-cli` 及所有前端**只能**通过 `rpi-client` + `rpi-protocol` 访问控制面（本地宿主初始化仅经 `rpi-server::bootstrap`），**禁止**直连 `rpi-harness`、`rpi-agent`、`rpi-ai`。
-- `rpi-protocol` 保持零运行时与 HTTP 框架依赖；`rpi-policy` 保持零 UI 依赖。
+- `apps/rpi-cli` 及所有前端**只能**通过 `rpi-client` + `rpi-protocol` 访问控制面（本地宿主装配仅经 `rpi-server::bootstrap`，配置加载与离线诊断经 `rpi-config`），**禁止**直连 `rpi-harness`、`rpi-agent`、`rpi-ai`。
+- **纯注入边界**：全仓只有 `rpi-config` 读写配置文件与环境变量（`$RPI_HOME` / `$RPI_CONFIG` / `${ENV_VAR}`）；`rpi-policy`、`rpi-harness`、`rpi-server` 均不依赖 `toml`、不自动解析配置文件，完全靠注入。
+- `rpi-protocol` 保持零运行时与 HTTP 框架依赖；`rpi-policy` 保持零 UI 与零 TOML 依赖。
 
 ## 2. 统一领域模型与词汇
 
@@ -52,7 +54,7 @@ apps/rpi-cli          纯客户端入口（TUI / run / attach / serve / session 
 - **对齐行业标准**：设计新子系统前先调研主流 Harness（Codex / Claude Code / OpenCode / Pi / Rig / ACP / MCP），对齐概念与交互标准，但剥离其历史包袱。
 - **先设计后编码**：当用户要求调研或出方案时，只产出设计与 Plan，**未经明确批准禁止直接改代码**。
 - **Commit 规范**：严格遵守 Conventional Commits：`<type>(<scope>)[!]: <subject>`（如 `refactor(permissions)!: ...`、`feat(cli): ...`）。允许 `type`：`feat` / `fix` / `refactor` / `docs` / `test` / `chore` / `ci` / `perf` / `build` / `style`。
-- **提交前脱敏**：严禁提交真实 API Key、Token、私钥或本地私有文件（`agent.local.json`、`rpi.json`、`.env*`、`.rpi/policy.local.toml`、`.rpi/sessions/`）。
+- **提交前脱敏**：严禁提交真实 API Key、Token、私钥或本地私有文件（`agent.local.json`、`rpi.json`、`.env*`、`.rpi/config.local.toml`、`.rpi/policy.local.toml`、`.rpi/sessions/`）。
 
 ## 5. 开发门禁与 Git Hooks
 

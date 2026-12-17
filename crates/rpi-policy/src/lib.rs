@@ -1,10 +1,10 @@
-//! Pure policy configuration, action normalization, deterministic evaluation, and OS sandboxing for `rpi`.
+//! Pure in-memory policy compilation, action normalization, deterministic evaluation, and OS sandboxing for `rpi`.
 //!
 //! Architecture overview:
 //! - [`model`]: 3-tier [`PermissionMode`] (`read_only` / `auto` / `full_access`), [`SandboxMode`],
 //!   [`PolicyDecision`], [`RiskLevel`], [`ConfigTier`], [`WorkspaceTrust`], [`ToolAction`], and [`EvaluationResult`].
-//! - [`config`]: TOML `version = 1` schema, 4-tier discovery & trust-gated loading, atomic persistence,
-//!   and [`WorkspaceTrustStore`].
+//! - [`config`]: in-memory policy schema types and multi-layer [`PolicySnapshot`] rule compilation
+//!   (no TOML parsing or filesystem discovery; those live exclusively in `rpi-config`).
 //! - [`normalizer`]: fail-closed Shell AST splitting, redirection extraction, path `realpath`
 //!   canonicalization, sensitive-path detection, and MCP tool normalization.
 //! - [`engine`]: deterministic `Deny > Ask > Allow` evaluator with built-in safe read-only Shell
@@ -28,19 +28,16 @@ pub use audit::{
     ShadowedRuleWarning, inspect_policy_snapshot, redact_secrets, summarize_compiled_rule,
 };
 pub use config::{
-    CliPolicyArgs, CompiledGlob, CompiledRule, DefaultsConfig, FsPolicyConfigLoader,
-    GitignoreStatus, McpServerConfig, PolicyConfigLoader, PolicyFile, PolicyPaths, PolicySnapshot,
-    RuleConfig, SUPPORTED_POLICY_VERSION, SandboxConfig, SandboxModeName, StringOrVec,
-    UntrustedPolicySummary, WorkspaceTrustDecision, WorkspaceTrustStore,
-    check_local_policy_gitignored, persist_rule, persist_rule_for_scope, rule_config_from_draft,
-    summarize_project_policy,
+    CliPolicyArgs, CompiledGlob, CompiledRule, McpServerConfig, PermissionsSection, PolicyFile,
+    PolicyLayer, PolicySnapshot, RuleConfig, SUPPORTED_POLICY_VERSION, SandboxConfig,
+    SandboxModeName, StringOrVec, compile_glob, expand_tilde_in_pattern, rule_config_from_draft,
 };
 pub use engine::{
     ApprovalOption, DefaultPolicyEngine, NO_WILDCARD_PERSIST_BLACKLIST, PolicyEngine,
     PolicyEvalInput, RuleSuggester, SAFE_SUBCOMMAND_TOOLS, SuggestedApproval,
     is_safe_readonly_subcommand,
 };
-pub use error::{NormalizeError, PersistError, PolicyConfigError, SandboxError};
+pub use error::{NormalizeError, PolicyConfigError, SandboxError};
 pub use model::{
     ConfigTier, DecisionTrace, EvaluationResult, IgnoredRuleEntry, McpAnnotations, ParseStatus,
     ParsedCommand, PermissionMode, PersistScope, PolicyDecision, RiskLevel, RuleDraft, RuleRef,

@@ -1267,45 +1267,28 @@ mod tests {
     }
 
     fn write_test_config(root: &std::path::Path, base_url: &str) -> std::path::PathBuf {
-        let cfg = root.join("rpi.json");
+        let cfg = root.join("config.toml");
         std::fs::write(
             &cfg,
-            json!({
-                "defaultModel": "m1",
-                "models": [
-                    {
-                        "id": "m1",
-                        "provider": "local",
-                        "api": "openai-chat",
-                        "baseUrl": base_url,
-                        "model": "fixture-1",
-                        "apiKey": null,
-                        "maxTokens": 128
-                    },
-                    {
-                        "id": "m2",
-                        "provider": "local",
-                        "api": "openai-chat",
-                        "baseUrl": base_url,
-                        "model": "fixture-2",
-                        "apiKey": null,
-                        "maxTokens": 128
-                    }
-                ],
-                "defaults": {
-                    "permissions": {
-                        "mode": "auto",
-                        "rules": [
-                            {
-                                "id": "ask-write",
-                                "tool": { "kind": "builtin", "name": "write" },
-                                "effect": "ask"
-                            }
-                        ]
-                    }
-                }
-            })
-            .to_string(),
+            format!(
+                r#"
+model = "local/fixture-1"
+
+[providers.local]
+api = "openai-chat"
+base_url = "{base_url}"
+models = ["fixture-1", "fixture-2"]
+max_tokens = 128
+
+[permissions]
+mode = "auto"
+
+[[permissions.rules]]
+id = "ask-write"
+effect = "ask"
+tool = "write"
+"#
+            ),
         )
         .unwrap();
         cfg
@@ -1425,8 +1408,20 @@ mod tests {
             json!({"choices":[{"index":0,"delta":{"content":"All done."},"finish_reason":"stop"}]}),
         ]);
         let cfg = write_test_config(root.path(), &base_url);
-        let host = ServerHost::from_config_file(
-            &cfg,
+        let loaded = rpi_config::LoadedConfig::load(
+            &rpi_config::ConfigPaths {
+                explicit: Some(cfg),
+                project_shared: Some(root.path().join(".rpi/config.toml")),
+                project_local: Some(root.path().join(".rpi/config.local.toml")),
+                ..Default::default()
+            },
+            root.path(),
+            rpi_policy::WorkspaceTrust::Untrusted,
+            &rpi_policy::CliPolicyArgs::default(),
+        )
+        .unwrap();
+        let host = ServerHost::from_loaded(
+            loaded,
             BootstrapOverrides {
                 cwd: Some(root.path().to_path_buf()),
                 ..BootstrapOverrides::default()
@@ -1457,8 +1452,8 @@ mod tests {
         app.step_once().await.unwrap();
         assert_eq!(app.states[&app.current].session.model.id, "fixture-1");
 
-        // 2. /model m2 hot-switches the model while idle
-        app.dispatch_action(Action::Submit("/model m2".into()))
+        // 2. /model local/fixture-2 hot-switches the model while idle
+        app.dispatch_action(Action::Submit("/model local/fixture-2".into()))
             .unwrap();
         while !app.operations.is_empty() {
             app.step_once().await.unwrap();
@@ -1558,8 +1553,20 @@ mod tests {
         });
 
         let cfg = write_test_config(root.path(), &base_url);
-        let host = ServerHost::from_config_file(
-            &cfg,
+        let loaded = rpi_config::LoadedConfig::load(
+            &rpi_config::ConfigPaths {
+                explicit: Some(cfg),
+                project_shared: Some(root.path().join(".rpi/config.toml")),
+                project_local: Some(root.path().join(".rpi/config.local.toml")),
+                ..Default::default()
+            },
+            root.path(),
+            rpi_policy::WorkspaceTrust::Untrusted,
+            &rpi_policy::CliPolicyArgs::default(),
+        )
+        .unwrap();
+        let host = ServerHost::from_loaded(
+            loaded,
             BootstrapOverrides {
                 cwd: Some(root.path().to_path_buf()),
                 listen: Some("127.0.0.1:0".parse().unwrap()),

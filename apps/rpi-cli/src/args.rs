@@ -11,7 +11,7 @@ use std::path::PathBuf;
     after_help = "Exit status: 0 completed, 1 failed, 2 invalid arguments, 130 cancelled.\nLocal tools run with your user permissions; cwd is not a sandbox."
 )]
 pub(crate) struct Args {
-    /// Optional subcommand (`run`, `attach`, `serve`, `session`, `policy`)
+    /// Optional subcommand (`run`, `attach`, `serve`, `session`, `config`, `policy`)
     #[command(subcommand)]
     pub command: Option<SubCommand>,
     /// Connection and local host options (used by default TUI mode)
@@ -33,6 +33,8 @@ pub(crate) enum SubCommand {
     Serve(ServeArgs),
     /// Manage persisted and loaded sessions via the control plane
     Session(SessionSubcommand),
+    /// Inspect loaded `config.toml` files and effective (redacted) configuration
+    Config(ConfigArgs),
     /// Inspect and dry-run permission policies offline
     Policy(PolicySubcommand),
 }
@@ -49,7 +51,7 @@ pub(crate) struct ConnectArgs {
     /// Working directory for sessions (default: current directory)
     #[arg(short = 'C', long)]
     pub cwd: Option<PathBuf>,
-    /// Path to `rpi.json` configuration file (local embedded mode only)
+    /// Path to `config.toml` configuration override (local embedded mode only)
     #[arg(long, env = "RPI_CONFIG")]
     pub config: Option<PathBuf>,
     /// Persisted session log directory (local embedded mode only; default: `<cwd>/.rpi/sessions`)
@@ -72,7 +74,7 @@ pub(crate) struct SessionArgs {
     /// Continue the most recently updated session in the current working directory
     #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
     pub continue_session: bool,
-    /// Model profile identifier configured on the server or in `rpi.json`
+    /// Model profile identifier (`<provider>/<model>`) configured on the server or in `config.toml`
     #[arg(short = 'm', long, value_name = "MODEL_ID", value_parser = nonblank)]
     pub model: Option<String>,
     /// Model reasoning effort: low, medium, or high
@@ -135,7 +137,7 @@ pub(crate) struct ServeArgs {
     /// Listen address (`host:port` or `unix:///path/to/rpi.sock`)
     #[arg(long)]
     pub listen: Option<ListenAddr>,
-    /// Path to `rpi.json` configuration file
+    /// Path to `config.toml` configuration override
     #[arg(long, env = "RPI_CONFIG")]
     pub config: Option<PathBuf>,
     /// Default workspace directory (default: current directory)
@@ -228,6 +230,26 @@ pub(crate) enum SessionAction {
     },
 }
 
+/// Arguments for `rpi config`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct ConfigArgs {
+    /// Path to explicit `config.toml` override
+    #[arg(long, env = "RPI_CONFIG")]
+    pub config: Option<PathBuf>,
+    /// Workspace root and working directory (defaults to current directory)
+    #[arg(short = 'C', long)]
+    pub cwd: Option<PathBuf>,
+    /// Simulate workspace as trusted (enables `.rpi/config.toml`)
+    #[arg(long, conflicts_with = "untrusted")]
+    pub trust: bool,
+    /// Simulate workspace as untrusted (skips `.rpi/config.toml`)
+    #[arg(long, conflicts_with = "trust")]
+    pub untrusted: bool,
+    /// Emit redacted configuration JSON on stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
 /// Arguments for `rpi policy`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct PolicySubcommand {
@@ -247,24 +269,24 @@ pub(crate) enum PolicyAction {
 /// Arguments for `rpi policy inspect`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct PolicyInspectArgs {
+    /// Optional explicit `config.toml` override
+    #[arg(long, env = "RPI_CONFIG")]
+    pub config: Option<PathBuf>,
     /// Permission mode override (`read-only`, `auto`, `full-access`)
     #[arg(long, value_enum)]
     pub mode: Option<PolicyModeArg>,
     /// Sandbox mode override (`read-only`, `workspace-write`, `unrestricted`)
     #[arg(long, value_enum)]
     pub sandbox: Option<SandboxModeArg>,
-    /// Treat workspace as explicitly trusted (enables `.rpi/policy.toml` allows)
+    /// Treat workspace as explicitly trusted (enables `.rpi/config.toml`)
     #[arg(long, conflicts_with = "untrusted")]
     pub trust: bool,
-    /// Treat workspace as untrusted (default; strips `.rpi/policy.toml` allows)
+    /// Treat workspace as untrusted (skips `.rpi/config.toml`)
     #[arg(long, conflicts_with = "trust")]
     pub untrusted: bool,
     /// Workspace root and working directory (defaults to current directory)
     #[arg(short = 'C', long)]
     pub cwd: Option<PathBuf>,
-    /// Optional extra TOML policy rules file loaded at runtime CLI tier
-    #[arg(long, value_name = "FILE")]
-    pub rules: Option<PathBuf>,
     /// Emit full structured `PermissionsDiagnosticView` JSON on stdout
     #[arg(long)]
     pub json: bool,
@@ -273,6 +295,9 @@ pub(crate) struct PolicyInspectArgs {
 /// Arguments for `rpi policy check`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct PolicyCheckArgs {
+    /// Optional explicit `config.toml` override
+    #[arg(long, env = "RPI_CONFIG")]
+    pub config: Option<PathBuf>,
     /// Permission mode override (`read-only`, `auto`, `full-access`)
     #[arg(long, value_enum)]
     pub mode: Option<PolicyModeArg>,
@@ -282,10 +307,10 @@ pub(crate) struct PolicyCheckArgs {
     /// Simulate an actively enforced network-isolated OS sandbox
     #[arg(long)]
     pub sandbox_active: bool,
-    /// Treat workspace as explicitly trusted (enables `.rpi/policy.toml` allows)
+    /// Treat workspace as explicitly trusted (enables `.rpi/config.toml`)
     #[arg(long, conflicts_with = "untrusted")]
     pub trust: bool,
-    /// Treat workspace as untrusted (default; strips `.rpi/policy.toml` allows)
+    /// Treat workspace as untrusted (skips `.rpi/config.toml`)
     #[arg(long, conflicts_with = "trust")]
     pub untrusted: bool,
     /// Tool name to evaluate (e.g. `read`, `write`, `bash`, `network_fetch`, `mcp`)
@@ -303,9 +328,6 @@ pub(crate) struct PolicyCheckArgs {
     /// Workspace root and working directory (defaults to current directory)
     #[arg(short = 'C', long)]
     pub cwd: Option<PathBuf>,
-    /// Optional extra TOML policy rules file loaded at runtime CLI tier
-    #[arg(long, value_name = "FILE")]
-    pub rules: Option<PathBuf>,
     /// Emit full structured `EvaluationResult` JSON on stdout
     #[arg(long)]
     pub json: bool,

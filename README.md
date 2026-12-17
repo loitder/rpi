@@ -4,22 +4,23 @@
 
 全仓统一遵循 **`Session (ses_*) → Run (run_*) → Step → Item (itm_*)`** 四层领域模型与 **`Approval (apr_*)`** 权限审批契约。所有前端通过统一的 `rpi-client`（`LocalClient` / `HttpClient`）接入单一 `ServerCore` 控制面，支持 **本地 Embedded（零端口单进程）**、**常驻控制面（`rpi serve`）** 与 **瘦客户端挂载（`rpi attach` / `--server`）** 三种正交运行形态。
 
-## 核心文档与工作区结构（8 Crates）
+## 核心文档与工作区结构（9 Crates）
 
 - **[整体架构与统一领域模型](docs/architecture.md)**：四层领域模型、统一词汇、分层与核心接口、系统不变量、权限审批契约与持久化恢复。
-- **[控制面 API 与线协议规范](docs/api.md)**：`rpi-protocol` 线格式、统一配置 `rpi.json`、安全鉴权边界、HTTP REST 端点、错误码与 SSE 事件流。
-- **[权限与审批体系方案](docs/permission-approval/README.md)**：行业调研、四层纵深防御架构、5 级 TOML 策略与 Workspace Trust、Shell AST 防绕过、审批队列、OS 沙箱、Hook / MCP 治理与 AI Guardian。
+- **[控制面 API 与线协议规范](docs/api.md)**：`rpi-protocol` 线格式、统一配置 `config.toml`、安全鉴权边界、HTTP REST 端点、错误码与 SSE 事件流。
+- **[权限与审批体系方案](docs/permission-approval/README.md)**：行业调研、四层纵深防御架构、统一 TOML 策略与 Workspace Trust、Shell AST 防绕过、审批队列、OS 沙箱与脱敏诊断。
 
 | Crate | 核心职责 | 使用说明 |
 | --- | --- | --- |
 | `rpi-ai` | OpenAI Chat / Anthropic Messages 协议适配、流式 Thinking / ToolCall / Usage 聚合、跨模型转换 | [crates/rpi-ai](crates/rpi-ai/README.md) |
 | `rpi-protocol` | 全仓共享领域模型、带前缀 ID、`ServerEvent`、统一错误与可选 `openapi` 派生（零运行时依赖） | [crates/rpi-protocol](crates/rpi-protocol/README.md) |
-| `rpi-policy` | 零 UI 依赖的权限与安全内核：5 级 TOML 策略、路径/Shell AST 安全规范化、并发审批与 ACP 适配、OS 硬沙箱（macOS Seatbelt / Linux `bwrap`）、可编程 Hook、AI Guardian 与脱敏 JSONL 审计 | [crates/rpi-policy](crates/rpi-policy/README.md) |
+| `rpi-policy` | 零 UI / 零 TOML 依赖的纯内存权限与安全内核：规则编译、路径/Shell AST 安全规范化、Workspace Trust 门禁、OS 硬沙箱（macOS Seatbelt / Linux `bwrap`）与脱敏诊断 | [crates/rpi-policy](crates/rpi-policy/README.md) |
+| `rpi-config` | 全仓唯一配置组件：3 层 `config.toml` 发现/解析/合并、`${ENV_VAR}` 展开、脱敏视图、规则原子写回与 Workspace Trust 存储 | [crates/rpi-config](crates/rpi-config/README.md) |
 | `rpi-agent` | 内存态 `Run → Step` 四阶段循环、工具校验与调度、Hooks、`steer`/`follow_up` 队列、提交屏障 | [crates/rpi-agent](crates/rpi-agent/README.md) |
-| `rpi-harness` | `Runtime` 多会话宿主、JSONL Schema v3 持久化与恢复、无锁只读 `SessionStore`（含 `fork`）、审批屏障与沙箱执行、`AGENTS.md` + `Skill`、内置与 MCP 工具 | [crates/rpi-harness](crates/rpi-harness/README.md) |
-| `rpi-server` | 传输无关 `ServerCore` + `bootstrap`（唯一 `rpi.json` 加载与 `ServerHost`）+ `axum` HTTP REST / SSE / Unix Socket / OpenAPI 3.1 控制面 | [crates/rpi-server](crates/rpi-server/README.md) |
+| `rpi-harness` | 纯注入 `Runtime` 多会话宿主、JSONL Schema v3 持久化与恢复、无锁只读 `SessionStore`（含 `fork`）、审批屏障与沙箱执行、`AGENTS.md` + `Skill`、内置与 MCP 工具 | [crates/rpi-harness](crates/rpi-harness/README.md) |
+| `rpi-server` | 纯注入传输无关 `ServerCore` + `bootstrap`（`LoadedConfig` → `ServerHost` 薄装配）+ `axum` HTTP REST / SSE / Unix Socket / OpenAPI 3.1 控制面 | [crates/rpi-server](crates/rpi-server/README.md) |
 | `rpi-client` | 官方 Rust SDK 与双传输客户端：`RpiClient` trait、`Client` 句柄、`HttpClient`（TCP / Unix Socket / SSE 自动重连）、`LocalClient`（`embedded`）与 SDK `canUseTool` 审批回调 | [crates/rpi-client](crates/rpi-client/README.md) |
-| `rpi-cli` | 极简纯客户端命令行入口：`rpi`（默认全屏 TUI）、`rpi run`、`rpi attach`、`rpi serve`（含 `openapi`）、`rpi session`、`rpi policy`（`check` / `inspect`） | [apps/rpi-cli](apps/rpi-cli/README.md) |
+| `rpi-cli` | 极简纯客户端命令行入口：`rpi`（默认全屏 TUI）、`rpi run`、`rpi attach`、`rpi serve`（含 `openapi`）、`rpi session`、`rpi config`、`rpi policy`（`check` / `inspect`） | [apps/rpi-cli](apps/rpi-cli/README.md) |
 
 ## 快速开始
 
@@ -37,38 +38,31 @@ cargo run -p rpi-server --example sdk_client
 # 离线导出 OpenAPI 3.1 规范
 cargo run -p rpi-cli -- serve openapi --out openapi.json
 
-# 离线策略模拟与 5 级配置诊断（无需 API Key）
+# 离线查看已加载配置与策略诊断（无需 API Key）
+cargo run -p rpi-cli -- config
 cargo run -p rpi-cli -- policy check --cmd "git status && rm -rf /" --trust
 cargo run -p rpi-cli -- policy inspect --trust
 ```
 
-### 2. 配置模型（统一 `rpi.json`）
+### 2. 配置模型与策略（统一 `config.toml`）
 
-在项目根目录创建 `rpi.json`（或全局 `~/.config/rpi/config.json`，支持 `--config` 与 `RPI_CONFIG` 覆盖）：
+创建用户全局配置 `~/.rpi/config.toml`（环境变量 `RPI_HOME` 可覆盖目录），项目级可按需在 `<workspace>/.rpi/config.toml`（入 Git，未信任仓库整份跳过）与 `<workspace>/.rpi/config.local.toml`（不入 Git）做增量覆盖：
 
-```json
-{
-  "defaultModel": "claude-sonnet",
-  "models": [
-    {
-      "id": "claude-sonnet",
-      "provider": "anthropic",
-      "api": "anthropic-messages",
-      "baseUrl": "https://api.anthropic.com",
-      "model": "claude-sonnet-4-5",
-      "apiKey": "${ANTHROPIC_API_KEY}",
-      "maxTokens": 8192,
-      "reasoning": "medium"
-    }
-  ],
-  "defaults": {
-    "maxSteps": 32,
-    "permissions": { "mode": "ask", "rules": [] }
-  }
-}
+```toml
+model = "anthropic/claude-sonnet-4-5"
+reasoning = "medium"
+
+[providers.anthropic]
+api = "anthropic-messages"
+base_url = "https://api.anthropic.com"
+api_key = "${ANTHROPIC_API_KEY}"
+models = ["claude-sonnet-4-5", "claude-opus-4-1"]
+
+[permissions]
+mode = "auto"
 ```
 
-`api` 支持 `openai-chat` 与 `anthropic-messages`；无需认证时设 `"apiKey": null`。`apiKey` 与 `server.token` 支持 `${ENV_VAR}` 占位符展开并在日志与 API 中严格脱敏。完整配置项见 [API 与配置规范](docs/api.md#2-统一配置rpijson)。
+`api` 支持 `openai-chat` 与 `anthropic-messages`；无需认证时省略 `api_key`。`api_key`、`headers.*`、`server.token` 与 `mcp_servers.*.env.*` 均支持 `${ENV_VAR}` 占位符展开并在日志与 API 中严格脱敏。完整配置项见 [API 与配置规范](docs/api.md#2-统一配置configtoml)。
 
 ### 3. 本地交互 TUI 与无头执行（Embedded）
 
@@ -76,9 +70,9 @@ cargo run -p rpi-cli -- policy inspect --trust
 cargo run -p rpi-cli --                                    # 默认全屏 TUI
 cargo run -p rpi-cli -- -c                                 # 续接当前目录最近会话
 cargo run -p rpi-cli -- -r ses_... --reasoning medium      # 恢复已有会话并设置思考等级
-cargo run -p rpi-cli -- run '总结架构'                      # 无头单次执行（默认 never 审批）
+cargo run -p rpi-cli -- run '总结架构'                      # 无头单次执行（默认 read_only）
 cargo run -p rpi-cli -- run --json '总结架构'               # 原生 ServerEvent NDJSON 流
-cargo run -p rpi-cli -- run --approval auto-approve '检查测试'
+cargo run -p rpi-cli -- run --approval full-access '检查测试'
 ```
 
 ### 4. 常驻服务、远程挂载与会话管理
@@ -100,16 +94,17 @@ cargo run -p rpi-cli -- session close ses_...
 
 ### 5. 权限策略、审批与沙箱
 
-`rpi` 提供对齐行业标准的四层纵深权限体系（详见 [权限与审批体系方案](docs/permission-approval/README.md) 与 [rpi-policy](crates/rpi-policy/README.md)）：
+`rpi` 提供对齐行业标准的权限与沙箱体系（详见 [权限与审批体系方案](docs/permission-approval/README.md) 与 [rpi-policy](crates/rpi-policy/README.md)）：
 
-- **5 级 TOML 策略**：Managed（`/Library/Application Support/rpi/policy.toml` 或 `/etc/rpi/policy.toml`）> CLI > `.rpi/policy.local.toml` > `.rpi/policy.toml`（受 Workspace Trust 门禁控制）> `~/.rpi/policy.toml`；`Deny` 永远最高优先。
-- **6 种运行模式（`--approval`）**：`plan`、`default`（兼容 `ask`）、`accept-edits`、`auto`（AI 安全分类器 Guardian 托管）、`dont-ask`（兼容 `never`，无头 `rpi run` 默认值）、`bypass-permissions`（兼容 `auto-approve`，仍受 `Deny` 与 Managed 锁控约束）。
+- **3 层统一 TOML 配置**：`~/.rpi/config.toml`（`$RPI_HOME`）→ `.rpi/config.toml`（项目共享，未信任仓库整份忽略）→ `.rpi/config.local.toml`（个人覆盖与审批持久化）→ CLI 参数；`Deny > Ask > Allow`。
+- **3 档权限模式（`--approval`）**：`read-only`（只读沙箱）、`auto`（默认，联动 OS `workspace-write` 沙箱，工作区内低打扰、外部/敏感/非沙箱操作审批）、`full-access`（无沙箱免审批，显式 `Deny` 仍不可绕过）；无交互通道时所有 `Ask` 一律 fail-closed 拒绝。
 - **离线诊断与运行时控制**：
-  - 离线模拟：`rpi policy check --cmd "..." [--mode ...] [--sandbox ...] [--sandbox-active] [--rules FILE] [--json]`
-  - 配置与遮蔽冲突审计：`rpi policy inspect [--trust|--untrusted] [--json]`
+  - 生效配置查看：`rpi config [--trust|--untrusted] [--json]`
+  - 离线策略模拟：`rpi policy check --cmd "..." [--mode ...] [--sandbox ...] [--sandbox-active] [--config FILE] [--json]`
+  - 策略与遮蔽冲突审计：`rpi policy inspect [--trust|--untrusted] [--json]`
   - TUI 会话内命令：`/permissions`、`/permissions mode <mode>`、`/permissions revoke <grant_id>`、`/permissions clear`
   - 控制面 REST 端点：`GET/PATCH /v1/sessions/{sessionId}/permissions`、`DELETE /v1/sessions/{sessionId}/permissions/grants[/{grantId}]`
-- **OS 级硬沙箱与扩展**：支持 macOS Seatbelt（`sandbox-exec`）与 Linux `bwrap` 隔离、单次动态扩权（Sandbox Expansion）、`PreToolUse` / `PermissionRequest` Hook、MCP Server 信任分级与 Annotations 风险提示，以及脱敏 JSONL 审计日志。
+- **OS 级硬沙箱与 MCP 治理**：支持 macOS Seatbelt（`sandbox-exec`）与 Linux `bwrap` 物理隔离（可在 `[sandbox.workspace_write]` 细配）、MCP Server 信任分级与工具白/黑名单（在 `[mcp_servers.<name>]` 一并配置）。
 
 > 默认仅自动允许工作区内非敏感只读工具（`read` / `grep` / `find` / `ls`），其余调用按模式与规则审批或 fail-closed 拒绝；开启 `SandboxMode::WorkspaceWrite` / `ReadOnly` 后由 OS 内核提供物理文件系统与网络隔离。
 

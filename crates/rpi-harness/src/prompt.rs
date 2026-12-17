@@ -13,7 +13,10 @@ pub struct PromptSnapshot {
 }
 
 pub(crate) async fn load(settings: &WorkspaceOptions) -> Result<PromptSnapshot, SessionError> {
-    let mut snapshot = build(&settings.cwd, resources::load(&settings.cwd).await?);
+    let mut snapshot = build(
+        &settings.cwd,
+        resources::load(&settings.cwd, &settings.global_instruction_files).await?,
+    );
     snapshot.resources = ResourceCatalog::discover(settings).await?;
     if !snapshot.resources.skills.is_empty() {
         snapshot.system_prompt.push_str(

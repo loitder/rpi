@@ -16,9 +16,8 @@ use rpi_harness::{
 use rpi_protocol::{
     ApprovalDecision, ApprovalKind, ApprovalReply, ApprovalStatus, ApprovalStatusFilter,
     ArchivedFilter, ContentPart, IncompleteReason, Input, Item, ItemDelta, ItemStatus,
-    ModelOptionsPatch, PermissionEffectDto, PermissionModeDto, PermissionRuleDto,
-    PermissionsConfigDto, ReasoningEffort, ResourceMatcherDto, RunStatus, ServerEventPayload,
-    SortOrder, StepStatus, ToolSelectorDto, UpdateSessionRequest,
+    ModelOptionsPatch, PermissionEffectDto, PermissionModeDto, PermissionsConfigDto, PolicyRuleDto,
+    ReasoningEffort, RunStatus, ServerEventPayload, SortOrder, StepStatus, UpdateSessionRequest,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs::OpenOptions, io::Write, sync::Arc, time::Duration};
@@ -890,15 +889,10 @@ async fn server_ready_metadata_patch_force_close_multimodal_and_approval_contrac
     // 4. PermissionsConfigDto conversion + ApprovalKind mapping + approvals()/approval() APIs.
     let dto = PermissionsConfigDto {
         mode: PermissionModeDto::Auto,
-        rules: vec![PermissionRuleDto {
-            id: "ask-bash".into(),
-            tool: ToolSelectorDto::Builtin {
-                name: "bash".into(),
-            },
-            resource: Some(ResourceMatcherDto::Command {
-                command: "echo hi".into(),
-            }),
-            effect: PermissionEffectDto::Ask,
+        rules: vec![PolicyRuleDto {
+            tool: vec!["shell_exec".into()],
+            command_prefix: vec![vec!["echo".into(), "hi".into()]],
+            ..PolicyRuleDto::new("ask-bash", PermissionEffectDto::Ask)
         }],
     };
     let perm = PermissionOptions::from_dto(&dto);

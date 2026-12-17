@@ -14,12 +14,6 @@ pub enum ConfigError {
     /// Unknown provider or model.
     #[error("configuration not found: {0}")]
     NotFound(String),
-    /// Missing environment variable referenced by TOML.
-    #[error("missing environment variable: {0}")]
-    MissingEnvironment(String),
-    /// Malformed TOML; diagnostics omit the original input and secrets.
-    #[error("invalid TOML configuration")]
-    Toml(#[source] toml::de::Error),
     /// HTTP client initialization failure.
     #[error("could not initialize HTTP client")]
     Http(#[source] reqwest::Error),

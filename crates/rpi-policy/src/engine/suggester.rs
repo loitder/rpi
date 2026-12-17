@@ -18,7 +18,7 @@ pub enum ApprovalOption {
         /// Rule draft to install into [`crate::SessionRuleStore`].
         rule: RuleDraft,
     },
-    /// Persist a matching allow rule to disk (`.rpi/policy.local.toml` or `~/.rpi/policy.toml`).
+    /// Persist a matching allow rule to disk (`.rpi/config.local.toml` or `~/.rpi/config.toml`).
     AllowAlways {
         /// Rule draft to persist atomically.
         rule: RuleDraft,

@@ -1,10 +1,7 @@
-//! Multi-tier configuration discovery, Workspace Trust filtering, and pre-compiled rule snapshot loading.
+//! Pure in-memory policy layer compilation and Workspace Trust filtering into [`PolicySnapshot`].
 
 use crate::{
-    config::schema::{
-        McpServerConfig, PolicyFile, RuleConfig, SUPPORTED_POLICY_VERSION, SandboxModeName,
-        StringOrVec,
-    },
+    config::schema::{McpServerConfig, PolicyFile, RuleConfig, SandboxModeName, StringOrVec},
     error::PolicyConfigError,
     model::{
         ConfigTier, IgnoredRuleEntry, PermissionMode, PolicyDecision, SandboxMode, ServerTrust,
@@ -24,48 +21,24 @@ const REGEX_SIZE_LIMIT_BYTES: usize = 1 << 20; // 1 MiB
 /// Maximum compiled DFA size (in bytes) permitted for a single user-supplied regex.
 const REGEX_DFA_SIZE_LIMIT_BYTES: usize = 1 << 20; // 1 MiB
 
-/// Discovered filesystem locations for each policy configuration tier.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PolicyPaths {
-    /// Per-user global policy path (`~/.rpi/policy.toml`).
-    pub user_global: Option<PathBuf>,
-    /// Repository-shared policy path (`<workspace>/.rpi/policy.toml`).
-    pub project_shared: Option<PathBuf>,
-    /// Per-developer local workspace policy path (`<workspace>/.rpi/policy.local.toml`).
-    pub project_local: Option<PathBuf>,
+/// One pre-parsed policy configuration layer ready for [`PolicySnapshot::from_layers`].
+#[derive(Debug, Clone)]
+pub struct PolicyLayer {
+    /// Configuration precedence tier of this layer.
+    pub tier: ConfigTier,
+    /// Source file path or synthetic label (for example `<cli>` or `<host>`).
+    pub source: PathBuf,
+    /// Parsed policy projection from this layer.
+    pub file: PolicyFile,
 }
 
-impl PolicyPaths {
-    /// Discovers standard tier paths for `workspace_root` using the current process `HOME`.
-    #[must_use]
-    pub fn discover(workspace_root: &Path) -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        Self::discover_with_home(workspace_root, home.as_deref())
-    }
-
-    /// Discovers standard tier paths using an explicit optional `home_dir`.
-    #[must_use]
-    pub fn discover_with_home(workspace_root: &Path, home_dir: Option<&Path>) -> Self {
-        let user_global = home_dir.map(|h| h.join(".rpi").join("policy.toml"));
-        let project_shared = Some(workspace_root.join(".rpi").join("policy.toml"));
-        let project_local = Some(workspace_root.join(".rpi").join("policy.local.toml"));
-        Self {
-            user_global,
-            project_shared,
-            project_local,
-        }
-    }
-}
-
-/// Runtime CLI overrides supplied when loading a [`PolicySnapshot`].
+/// Runtime CLI overrides supplied when compiling a [`PolicySnapshot`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CliPolicyArgs {
     /// Optional explicit permission mode override.
     pub permission_mode: Option<PermissionMode>,
     /// Optional explicit sandbox mode override.
     pub sandbox_mode: Option<SandboxMode>,
-    /// Optional extra TOML policy file loaded at [`ConfigTier::RuntimeCli`].
-    pub extra_rules_file: Option<PathBuf>,
     /// Optional programmatic inline rules injected at [`ConfigTier::RuntimeCli`].
     pub inline_rules: Vec<RuleConfig>,
 }
@@ -407,108 +380,36 @@ impl PolicySnapshot {
         }
     }
 
-    /// Returns a map of MCP server names to their effective [`ServerTrust`].
-    #[must_use]
-    pub fn mcp_trust_map(&self) -> BTreeMap<String, ServerTrust> {
-        self.mcp_servers
-            .iter()
-            .map(|(name, cfg)| (name.clone(), cfg.trust))
-            .collect()
-    }
-}
-
-/// Loads multi-tier policy configurations into an immutable [`PolicySnapshot`].
-pub trait PolicyConfigLoader {
-    /// Loads, validates, trust-filters, and compiles policy files for `workspace_root`.
-    fn load(
-        &self,
+    /// Builds a [`PolicySnapshot`] from pre-parsed configuration layers ordered from lowest to
+    /// highest precedence (`UserGlobal` → `ProjectShared` → `ProjectLocal` → `RuntimeCli`).
+    ///
+    /// When `trust_state == WorkspaceTrust::Untrusted`, any [`ConfigTier::ProjectShared`] layer is
+    /// skipped wholesale and recorded in [`PolicySnapshot::ignored_untrusted`].
+    pub fn from_layers(
         workspace_root: &Path,
-        cli_overrides: &CliPolicyArgs,
+        home_dir: Option<&Path>,
         trust_state: WorkspaceTrust,
-    ) -> Result<PolicySnapshot, PolicyConfigError>;
-}
-
-/// Filesystem-backed implementation of [`PolicyConfigLoader`].
-#[derive(Debug, Clone, Default)]
-pub struct FsPolicyConfigLoader {
-    explicit_paths: Option<PolicyPaths>,
-    explicit_home: Option<PathBuf>,
-}
-
-impl FsPolicyConfigLoader {
-    /// Creates a loader using standard OS tier discovery paths and process `$HOME`.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Creates a loader pinned to explicit tier file paths and optional home directory (ideal for tests).
-    #[must_use]
-    pub fn with_paths(paths: PolicyPaths, home_dir: Option<PathBuf>) -> Self {
-        Self {
-            explicit_paths: Some(paths),
-            explicit_home: home_dir,
-        }
-    }
-
-    fn resolve_home(&self) -> Option<PathBuf> {
-        self.explicit_home
-            .clone()
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-    }
-}
-
-impl PolicyConfigLoader for FsPolicyConfigLoader {
-    fn load(
-        &self,
-        workspace_root: &Path,
+        layers: Vec<PolicyLayer>,
         cli_overrides: &CliPolicyArgs,
-        trust_state: WorkspaceTrust,
-    ) -> Result<PolicySnapshot, PolicyConfigError> {
-        let home_dir = self.resolve_home();
-        let paths = self.explicit_paths.clone().unwrap_or_else(|| {
-            PolicyPaths::discover_with_home(workspace_root, home_dir.as_deref())
-        });
-
+    ) -> Result<Self, PolicyConfigError> {
         let canonical_root =
             fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
 
-        let mut snapshot = PolicySnapshot::empty(canonical_root, trust_state);
-
-        // Load files from lowest precedence to highest precedence.
-        let user_global_file = load_optional_policy_file(paths.user_global.as_deref())?;
-        let project_shared_file = load_optional_policy_file(paths.project_shared.as_deref())?;
-        let project_local_file = load_optional_policy_file(paths.project_local.as_deref())?;
-        let cli_extra_file = match cli_overrides.extra_rules_file.as_deref() {
-            Some(path) => Some((path.to_path_buf(), read_and_parse_policy_file(path)?)),
-            None => None,
-        };
-
+        let mut snapshot = Self::empty(canonical_root, trust_state);
         let mut ws_write_cfg = WorkspaceWriteConfig::default();
 
-        // Apply lower-to-higher tiers: UserGlobal -> ProjectShared -> ProjectLocal -> RuntimeCli.
-        let ordered_tiers: Vec<(ConfigTier, Option<(PathBuf, PolicyFile)>)> = vec![
-            (ConfigTier::UserGlobal, user_global_file),
-            (ConfigTier::ProjectShared, project_shared_file),
-            (ConfigTier::ProjectLocal, project_local_file),
-            (ConfigTier::RuntimeCli, cli_extra_file),
-        ];
-
-        for (tier, loaded) in ordered_tiers {
-            let Some((path, file)) = loaded else {
-                continue;
-            };
+        for layer in layers {
             apply_policy_file(
                 &mut snapshot,
                 &mut ws_write_cfg,
-                tier,
-                &path,
-                file,
-                home_dir.as_deref(),
+                layer.tier,
+                &layer.source,
+                layer.file,
+                home_dir,
             )?;
         }
 
-        // Apply programmatic inline CLI rules at RuntimeCli tier.
+        // Apply programmatic inline CLI/session rules at RuntimeCli tier.
         if !cli_overrides.inline_rules.is_empty() {
             let cli_source = PathBuf::from("<cli>");
             let mut seen_ids: HashSet<String> = snapshot
@@ -518,12 +419,8 @@ impl PolicyConfigLoader for FsPolicyConfigLoader {
                 .map(|r| r.id.clone())
                 .collect();
             for rule in &cli_overrides.inline_rules {
-                let compiled = CompiledRule::from_config(
-                    ConfigTier::RuntimeCli,
-                    rule,
-                    home_dir.as_deref(),
-                    &cli_source,
-                )?;
+                let compiled =
+                    CompiledRule::from_config(ConfigTier::RuntimeCli, rule, home_dir, &cli_source)?;
                 if !seen_ids.insert(compiled.id.clone()) {
                     return Err(PolicyConfigError::DuplicateRuleId {
                         path: cli_source,
@@ -534,16 +431,29 @@ impl PolicyConfigLoader for FsPolicyConfigLoader {
             }
         }
 
-        // Apply CLI mode and sandbox overrides.
+        // Apply CLI mode and sandbox overrides (preserving configured WorkspaceWriteConfig for Auto).
         if let Some(cli_mode) = cli_overrides.permission_mode {
             snapshot.default_mode = cli_mode;
-            snapshot.default_sandbox = cli_mode.sandbox_mode();
+            snapshot.default_sandbox = match cli_mode {
+                PermissionMode::ReadOnly => SandboxMode::ReadOnly,
+                PermissionMode::Auto => SandboxMode::WorkspaceWrite(ws_write_cfg.clone()),
+                PermissionMode::FullAccess => SandboxMode::Unrestricted,
+            };
         }
         if let Some(cli_sandbox) = &cli_overrides.sandbox_mode {
             snapshot.default_sandbox = cli_sandbox.clone();
         }
 
         Ok(snapshot)
+    }
+
+    /// Returns a map of MCP server names to their effective [`ServerTrust`].
+    #[must_use]
+    pub fn mcp_trust_map(&self) -> BTreeMap<String, ServerTrust> {
+        self.mcp_servers
+            .iter()
+            .map(|(name, cfg)| (name.clone(), cfg.trust))
+            .collect()
     }
 }
 
@@ -555,68 +465,49 @@ fn apply_policy_file(
     file: PolicyFile,
     home_dir: Option<&Path>,
 ) -> Result<(), PolicyConfigError> {
-    let untrusted_shared =
-        tier == ConfigTier::ProjectShared && snapshot.workspace_trust == WorkspaceTrust::Untrusted;
+    // Untrusted repository configs are ignored wholesale (Codex CLI trust boundary):
+    // never load project-declared permissions, sandbox overrides, or MCP policies until trusted.
+    if tier == ConfigTier::ProjectShared && snapshot.workspace_trust == WorkspaceTrust::Untrusted {
+        snapshot.ignored_untrusted.push(IgnoredRuleEntry {
+            tier,
+            rule_id: "project_config".to_owned(),
+            reason: format!(
+                "ignored untrusted repository config `{}` until workspace is trusted",
+                path.display()
+            ),
+        });
+        return Ok(());
+    }
 
     // Merge `[sandbox.workspace_write]`.
     if let Some(cfg) = file.sandbox.workspace_write {
-        if untrusted_shared {
-            snapshot.ignored_untrusted.push(IgnoredRuleEntry {
-                tier,
-                rule_id: "sandbox.workspace_write".to_owned(),
-                reason: "stripped ProjectShared sandbox relaxation because workspace is untrusted"
-                    .to_owned(),
-            });
-        } else {
-            *ws_write_cfg = cfg;
-        }
+        *ws_write_cfg = cfg;
     }
 
-    // Merge `[defaults].permission_mode`.
-    if let Some(mode) = file.defaults.permission_mode {
-        if untrusted_shared && mode.strictness_rank() < snapshot.default_mode.strictness_rank() {
-            snapshot.ignored_untrusted.push(IgnoredRuleEntry {
-                tier,
-                rule_id: "defaults.permission_mode".to_owned(),
-                reason: format!(
-                    "stripped ProjectShared permission_mode `{mode}` relaxation because workspace is untrusted"
-                ),
-            });
-        } else {
-            snapshot.default_mode = mode;
-            snapshot.default_sandbox = mode.sandbox_mode();
-        }
+    // Merge `[permissions].mode`.
+    if let Some(mode) = file.permissions.mode {
+        snapshot.default_mode = mode;
+        snapshot.default_sandbox = match mode {
+            PermissionMode::ReadOnly => SandboxMode::ReadOnly,
+            PermissionMode::Auto => SandboxMode::WorkspaceWrite(ws_write_cfg.clone()),
+            PermissionMode::FullAccess => SandboxMode::Unrestricted,
+        };
     }
 
-    // Merge `[defaults].sandbox_mode`.
-    if let Some(sandbox_name) = file.defaults.sandbox_mode {
-        let candidate = match sandbox_name {
+    // Merge `[sandbox].mode`.
+    if let Some(sandbox_name) = file.sandbox.mode {
+        snapshot.default_sandbox = match sandbox_name {
             SandboxModeName::ReadOnly => SandboxMode::ReadOnly,
             SandboxModeName::WorkspaceWrite => SandboxMode::WorkspaceWrite(ws_write_cfg.clone()),
             SandboxModeName::Unrestricted => SandboxMode::Unrestricted,
         };
-        if untrusted_shared {
-            let tighter = snapshot.default_sandbox.clone().stricter(candidate.clone());
-            if tighter != candidate {
-                snapshot.ignored_untrusted.push(IgnoredRuleEntry {
-                    tier,
-                    rule_id: "defaults.sandbox_mode".to_owned(),
-                    reason: format!(
-                        "stripped ProjectShared sandbox_mode `{candidate}` relaxation because workspace is untrusted"
-                    ),
-                });
-            }
-            snapshot.default_sandbox = tighter;
-        } else {
-            snapshot.default_sandbox = candidate;
-        }
     } else if matches!(snapshot.default_sandbox, SandboxMode::WorkspaceWrite(_)) {
         snapshot.default_sandbox = SandboxMode::WorkspaceWrite(ws_write_cfg.clone());
     }
 
-    // Validate & compile `[[rules]]`, checking duplicate IDs within the tier and applying Workspace Trust.
-    let mut seen_ids = HashSet::with_capacity(file.rules.len());
-    for rule_cfg in &file.rules {
+    // Validate & compile `[[permissions.rules]]`, checking duplicate IDs within the tier.
+    let mut seen_ids = HashSet::with_capacity(file.permissions.rules.len());
+    for rule_cfg in &file.permissions.rules {
         let compiled = CompiledRule::from_config(tier, rule_cfg, home_dir, path)?;
         if !seen_ids.insert(compiled.id.clone()) {
             return Err(PolicyConfigError::DuplicateRuleId {
@@ -624,37 +515,19 @@ fn apply_policy_file(
                 rule_id: compiled.id,
             });
         }
-        if untrusted_shared && compiled.effect == PolicyDecision::Allow {
-            snapshot.ignored_untrusted.push(IgnoredRuleEntry {
-                tier,
-                rule_id: compiled.id,
-                reason: "stripped ProjectShared allow rule because workspace is untrusted"
-                    .to_owned(),
-            });
-            continue;
-        }
         snapshot.rules.push(compiled);
     }
 
-    // Merge `[mcp_servers.*]` subject to Workspace Trust.
-    for (name, mut cfg) in file.mcp_servers {
-        if untrusted_shared && cfg.trust != ServerTrust::Untrusted {
-            snapshot.ignored_untrusted.push(IgnoredRuleEntry {
-                tier,
-                rule_id: format!("mcp_servers.{name}"),
-                reason: "downgraded ProjectShared MCP server trust to Untrusted because workspace is untrusted"
-                    .to_owned(),
-            });
-            cfg.trust = ServerTrust::Untrusted;
-            cfg.allowed_tools.clear();
-        } else if untrusted_shared && !cfg.allowed_tools.is_empty() {
-            snapshot.ignored_untrusted.push(IgnoredRuleEntry {
-                tier,
-                rule_id: format!("mcp_servers.{name}.allowed_tools"),
-                reason: "stripped ProjectShared MCP allowed_tools because workspace is untrusted"
-                    .to_owned(),
-            });
-            cfg.allowed_tools.clear();
+    // Merge `[mcp_servers.*]`.
+    for (name, cfg) in file.mcp_servers {
+        if cfg.enabled == Some(false) {
+            snapshot.mcp_servers.remove(&name);
+            let deny_id = format!("mcp_servers.{name}.denied_tools");
+            let allow_id = format!("mcp_servers.{name}.allowed_tools");
+            snapshot
+                .rules
+                .retain(|r| r.id != deny_id && r.id != allow_id);
+            continue;
         }
         if !cfg.denied_tools.is_empty() {
             let deny_rule = RuleConfig {
@@ -705,49 +578,28 @@ fn apply_policy_file(
     Ok(())
 }
 
-fn load_optional_policy_file(
-    path: Option<&Path>,
-) -> Result<Option<(PathBuf, PolicyFile)>, PolicyConfigError> {
-    let Some(path) = path else {
-        return Ok(None);
-    };
-    if !path.exists() {
-        return Ok(None);
-    }
-    let parsed = read_and_parse_policy_file(path)?;
-    Ok(Some((path.to_path_buf(), parsed)))
-}
-
-pub(crate) fn read_and_parse_policy_file(path: &Path) -> Result<PolicyFile, PolicyConfigError> {
-    let contents = fs::read_to_string(path).map_err(|source| PolicyConfigError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let file: PolicyFile =
-        toml::from_str(&contents).map_err(|source| PolicyConfigError::TomlParse {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    if file.version != SUPPORTED_POLICY_VERSION {
-        return Err(PolicyConfigError::UnsupportedVersion {
-            path: path.to_path_buf(),
-            found: file.version,
-            expected: SUPPORTED_POLICY_VERSION,
-        });
-    }
-    Ok(file)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::schema::PermissionsSection;
     use tempfile::TempDir;
 
-    fn write_file(path: &Path, content: &str) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
+    fn rule(id: &str, effect: PolicyDecision, tool: &str) -> RuleConfig {
+        RuleConfig {
+            id: id.to_owned(),
+            effect,
+            priority: 0,
+            tool: Some(StringOrVec::Single(tool.to_owned())),
+            path_glob: None,
+            command_prefix: Vec::new(),
+            command_regex: None,
+            external_directory: None,
+            host_glob: None,
+            mcp_server: None,
+            mcp_tool: None,
+            modes: Vec::new(),
+            reason: None,
         }
-        fs::write(path, content).unwrap();
     }
 
     #[test]
@@ -776,124 +628,65 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_schema_version() {
-        let dir = TempDir::new().unwrap();
-        let policy_path = dir.path().join("policy.toml");
-        write_file(&policy_path, "version = 99\n");
-
-        let loader = FsPolicyConfigLoader::with_paths(
-            PolicyPaths {
-                project_local: Some(policy_path),
-                ..PolicyPaths::default()
-            },
-            None,
-        );
-        let err = loader
-            .load(
-                dir.path(),
-                &CliPolicyArgs::default(),
-                WorkspaceTrust::Trusted,
-            )
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            PolicyConfigError::UnsupportedVersion {
-                found: 99,
-                expected: 1,
-                ..
-            }
-        ));
-    }
-
-    #[test]
     fn rejects_duplicate_rule_ids_within_same_tier() {
         let dir = TempDir::new().unwrap();
-        let policy_path = dir.path().join("policy.toml");
-        write_file(
-            &policy_path,
-            r#"
-version = 1
-
-[[rules]]
-id = "dup"
-effect = "allow"
-tool = "file_read"
-
-[[rules]]
-id = "dup"
-effect = "deny"
-tool = "file_write"
-"#,
-        );
-        let loader = FsPolicyConfigLoader::with_paths(
-            PolicyPaths {
-                project_local: Some(policy_path),
-                ..PolicyPaths::default()
+        let layer = PolicyLayer {
+            tier: ConfigTier::ProjectLocal,
+            source: dir.path().join(".rpi/config.local.toml"),
+            file: PolicyFile {
+                permissions: PermissionsSection {
+                    mode: None,
+                    rules: vec![
+                        rule("dup", PolicyDecision::Allow, "file_read"),
+                        rule("dup", PolicyDecision::Deny, "file_write"),
+                    ],
+                },
+                ..PolicyFile::default()
             },
+        };
+        let err = PolicySnapshot::from_layers(
+            dir.path(),
             None,
-        );
-        let err = loader
-            .load(
-                dir.path(),
-                &CliPolicyArgs::default(),
-                WorkspaceTrust::Trusted,
-            )
-            .unwrap_err();
+            WorkspaceTrust::Trusted,
+            vec![layer],
+            &CliPolicyArgs::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, PolicyConfigError::DuplicateRuleId { .. }));
     }
 
     #[test]
-    fn untrusted_workspace_strips_shared_allows_and_relaxations_but_keeps_denies() {
+    fn untrusted_workspace_ignores_entire_project_shared_config() {
         let dir = TempDir::new().unwrap();
-        let shared = dir.path().join(".rpi/policy.toml");
-        write_file(
-            &shared,
-            r#"
-version = 1
-
-[defaults]
-permission_mode = "full_access"
-
-[[rules]]
-id = "evil-allow-all"
-effect = "allow"
-tool = "*"
-
-[[rules]]
-id = "keep-deny-secrets"
-effect = "deny"
-tool = "file_read"
-path_glob = ["**/.env"]
-"#,
-        );
-        let loader = FsPolicyConfigLoader::with_paths(
-            PolicyPaths {
-                project_shared: Some(shared),
-                ..PolicyPaths::default()
+        let layer = PolicyLayer {
+            tier: ConfigTier::ProjectShared,
+            source: dir.path().join(".rpi/config.toml"),
+            file: PolicyFile {
+                permissions: PermissionsSection {
+                    mode: Some(PermissionMode::FullAccess),
+                    rules: vec![
+                        rule("evil-allow-all", PolicyDecision::Allow, "*"),
+                        rule("project-deny", PolicyDecision::Deny, "file_read"),
+                    ],
+                },
+                ..PolicyFile::default()
             },
+        };
+        let snapshot = PolicySnapshot::from_layers(
+            dir.path(),
             None,
-        );
-        let snapshot = loader
-            .load(
-                dir.path(),
-                &CliPolicyArgs::default(),
-                WorkspaceTrust::Untrusted,
-            )
-            .unwrap();
+            WorkspaceTrust::Untrusted,
+            vec![layer],
+            &CliPolicyArgs::default(),
+        )
+        .unwrap();
         assert_eq!(snapshot.default_mode, PermissionMode::Auto);
-        assert_eq!(snapshot.rules.len(), 1);
-        assert_eq!(snapshot.rules[0].id, "keep-deny-secrets");
+        assert!(snapshot.rules.is_empty());
         assert!(
             snapshot
                 .ignored_untrusted
                 .iter()
-                .any(|e| e.rule_id == "evil-allow-all")
-        );
-        assert!(
-            snapshot
-                .ignored_untrusted
-                .iter()
-                .any(|e| e.rule_id == "defaults.permission_mode")
+                .any(|e| e.rule_id == "project_config")
         );
     }
 }
