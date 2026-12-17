@@ -59,7 +59,7 @@ pub struct SuggestedApproval {
     pub suggested_rule: Option<RuleDraft>,
     /// Exhaustive list of permitted [`ApprovalOption`] choices for this action.
     pub allowed_options: Vec<ApprovalOption>,
-    /// `true` when suggesting a switch to [`crate::PermissionMode::AcceptEdits`] is helpful.
+    /// `true` when suggesting a switch to [`crate::PermissionMode::Auto`] is helpful.
     pub suggest_accept_edits: bool,
 }
 
