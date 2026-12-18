@@ -1,8 +1,8 @@
-//! Pure host assembly from an injected [`rpi_config::LoadedConfig`] into [`ServerHost`].
+//! Pure host assembly from an injected [`rpi_config::HostConfig`] into [`ServerHost`].
 //!
-//! `rpi-server` never discovers or parses `config.toml` on its own; callers load configuration
-//! explicitly via `rpi-config` and pass the resulting [`LoadedConfig`] into [`assemble_from_loaded`]
-//! or [`ServerHost::from_loaded`].
+//! `rpi-server` never discovers or parses `config.toml` on its own; callers load host configuration
+//! explicitly via `rpi-config` and pass the resulting [`HostConfig`] into
+//! [`assemble_from_host_config`] or [`ServerHost::from_host_config`].
 
 use crate::{
     config::{AuthConfig, AuthToken, IdleUnloadConfig, ListenAddr, PolicyCeiling, ServerConfig},
@@ -13,7 +13,7 @@ use crate::{
     error::{ServerError, StartupError},
 };
 use rpi_ai::{ApiKind, Auth, Client, Model, ProviderOptions, RequestOptions, Secret};
-use rpi_config::{DEFAULT_MAX_TOKENS, LoadedConfig, ProviderApi, expand_env_vars_with};
+use rpi_config::{DEFAULT_MAX_TOKENS, HostConfig, ProviderApi, expand_env_vars_with};
 use rpi_harness::{
     ApprovalMode, PermissionOptions,
     mcp::{CancellationToken, McpConnection, McpServerOptions},
@@ -29,7 +29,7 @@ use std::{
 };
 use tokio::task::JoinHandle;
 
-/// Explicit runtime/CLI overrides applied when assembling a [`LoadedConfig`] into a [`ServerHost`].
+/// Explicit runtime/CLI overrides applied when assembling a [`HostConfig`] into a [`ServerHost`].
 #[derive(Clone, Default)]
 pub struct BootstrapOverrides {
     /// Override for the default working directory.
@@ -48,8 +48,8 @@ pub struct BootstrapOverrides {
     pub idle_unload_seconds: Option<u64>,
     /// Override for whether `full_access` mode is permitted.
     pub allow_full_access: Option<bool>,
-    /// Optional explicit workspace trust store path overriding `LoadedConfig.trust_store_path`.
-    pub trust_store_path: Option<PathBuf>,
+    /// Optional explicit `workspaces.toml` store path overriding `$RPI_HOME/workspaces.toml`.
+    pub workspace_store_path: Option<PathBuf>,
 }
 
 impl fmt::Debug for BootstrapOverrides {
@@ -63,23 +63,23 @@ impl fmt::Debug for BootstrapOverrides {
             .field("allowed_origins", &self.allowed_origins)
             .field("idle_unload_seconds", &self.idle_unload_seconds)
             .field("allow_full_access", &self.allow_full_access)
-            .field("trust_store_path", &self.trust_store_path)
+            .field("workspace_store_path", &self.workspace_store_path)
             .finish()
     }
 }
 
-/// Validates, expands `${ENV_VAR}` secrets, and assembles an already-loaded [`LoadedConfig`]
+/// Validates, expands `${ENV_VAR}` secrets, and assembles an already-loaded [`HostConfig`]
 /// into `(ServerConfig, ModelRegistry, Vec<McpServerOptions>)`.
 ///
 /// # Errors
 /// Returns [`StartupError`] if no providers/models are configured, `model` does not match any
 /// registered `<provider>/<model>`, a built-in tool name is unknown, an `${ENV_VAR}` placeholder
 /// is missing/empty, or server validation fails.
-pub fn assemble_from_loaded(
-    loaded: LoadedConfig,
+pub fn assemble_from_host_config(
+    host: HostConfig,
     overrides: &BootstrapOverrides,
 ) -> Result<(ServerConfig, ModelRegistry, Vec<McpServerOptions>), StartupError> {
-    assemble_from_loaded_with_env(loaded, overrides, |key| std::env::var(key).ok())
+    assemble_from_host_config_with_env(host, overrides, |key| std::env::var(key).ok())
 }
 
 fn map_provider_api(api: ProviderApi) -> ApiKind {
@@ -89,39 +89,31 @@ fn map_provider_api(api: ProviderApi) -> ApiKind {
     }
 }
 
-fn derive_host_permissions(loaded: &LoadedConfig) -> PermissionOptions {
-    let mut mode = ApprovalMode::Auto;
-    let mut rules = Vec::new();
-    for layer in &loaded.host_policy_layers {
-        if let Some(layer_mode) = layer.file.permissions.mode {
-            mode = ApprovalMode::from_policy_mode(layer_mode);
-        }
-        rules.extend(layer.file.permissions.rules.clone());
-    }
-    PermissionOptions { mode, rules }
-}
-
-fn assemble_from_loaded_with_env(
-    loaded: LoadedConfig,
+fn assemble_from_host_config_with_env(
+    host: HostConfig,
     overrides: &BootstrapOverrides,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<(ServerConfig, ModelRegistry, Vec<McpServerOptions>), StartupError> {
-    let resolved_session_dir = loaded.resolve_session_dir(overrides.session_dir.as_deref());
-    let host_permissions = derive_host_permissions(&loaded);
-    let workspace_config = loaded.to_workspace_config(overrides.trust_store_path.clone());
-    let loaded_files: Vec<String> = loaded
+    let resolved_session_dir = host.resolve_session_dir(overrides.session_dir.as_deref());
+    let host_permissions = PermissionOptions {
+        mode: ApprovalMode::from_policy_mode(host.host_permission_mode()),
+        rules: host.host_rules(),
+    };
+    let host_skill_dirs = host.resolved_host_skill_directories();
+    let workspace_config = host.to_workspace_config(overrides.workspace_store_path.clone());
+    let loaded_files: Vec<String> = host
         .loaded_files
         .iter()
         .map(|p| p.display().to_string())
         .collect();
-    let home_dir = loaded.home_dir;
-    let global_instruction_files = loaded.global_instruction_files;
-    let global_skill_directories = loaded.global_skill_directories;
-    let cfg = loaded.merged;
+    let home_dir = host.home_dir;
+    let global_instruction_files = host.global_instruction_files;
+    let global_skill_directories = host.global_skill_directories;
+    let cfg = host.merged;
 
     if cfg.providers.is_empty() {
         return Err(StartupError::InvalidConfig(
-            "no `[providers.<name>]` configured (configure `~/.rpi/config.toml` or `.rpi/config.toml`)"
+            "no `[providers.<name>]` configured (configure `~/.rpi/config.toml` or pass `-c/--config`)"
                 .into(),
         ));
     }
@@ -344,7 +336,7 @@ fn assemble_from_loaded_with_env(
     }
     server_config.default_context_budget = cfg.defaults.context_budget;
     server_config.default_auto_compact = cfg.defaults.auto_compact.unwrap_or(false);
-    server_config.skill_directories = cfg.defaults.skill_directories;
+    server_config.skill_directories = host_skill_dirs;
     server_config.idle_unload = IdleUnloadConfig {
         idle_timeout,
         ..IdleUnloadConfig::default()
@@ -452,16 +444,16 @@ impl ServerHost {
         })
     }
 
-    /// Assembles an already-loaded [`LoadedConfig`] with `overrides` and starts a [`ServerHost`].
+    /// Assembles an already-loaded [`HostConfig`] with `overrides` and starts a [`ServerHost`].
     ///
     /// # Errors
     /// Returns [`StartupError`] if validation, secret expansion, MCP initialization, or server
     /// construction fails.
-    pub async fn from_loaded(
-        loaded: LoadedConfig,
+    pub async fn from_host_config(
+        host: HostConfig,
         overrides: BootstrapOverrides,
     ) -> Result<Self, StartupError> {
-        let (config, models, mcp_servers) = assemble_from_loaded(loaded, &overrides)?;
+        let (config, models, mcp_servers) = assemble_from_host_config(host, &overrides)?;
         Self::start(config, models, mcp_servers).await
     }
 
@@ -507,20 +499,19 @@ async fn close_mcp_connections(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rpi_config::ConfigPaths;
-    use rpi_policy::{CliPolicyArgs, WorkspaceTrust};
+    use rpi_config::RpiHome;
     use std::fs;
 
     #[test]
-    fn assemble_from_loaded_expands_secrets_redacts_debug_and_builds_parts() {
+    fn assemble_from_host_config_expands_secrets_redacts_debug_and_builds_parts() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("repo");
-        let global = tmp.path().join("rpi-home/config.toml");
-        fs::create_dir_all(global.parent().unwrap()).unwrap();
+        let rpi_home = RpiHome::new(tmp.path().join("rpi-home"), Some(tmp.path().to_path_buf()));
+        fs::create_dir_all(rpi_home.root()).unwrap();
         fs::create_dir_all(&ws).unwrap();
 
         fs::write(
-            &global,
+            rpi_home.config_file(),
             r#"
 model = "anthropic/claude-sonnet-4-5"
 reasoning = "medium"
@@ -550,22 +541,10 @@ idle_unload_seconds = 300
         )
         .unwrap();
 
-        let paths = ConfigPaths {
-            home_dir: Some(tmp.path().to_path_buf()),
-            rpi_home: Some(tmp.path().join("rpi-home")),
-            user_global: Some(global),
-            ..ConfigPaths::default()
-        };
-        let loaded = LoadedConfig::load(
-            &paths,
-            &ws,
-            WorkspaceTrust::Trusted,
-            &CliPolicyArgs::default(),
-        )
-        .unwrap();
+        let host_cfg = HostConfig::load(Some(&rpi_home), None).unwrap();
 
-        let (server_cfg, registry, mcp_servers) = assemble_from_loaded_with_env(
-            loaded,
+        let (server_cfg, registry, mcp_servers) = assemble_from_host_config_with_env(
+            host_cfg,
             &BootstrapOverrides {
                 cwd: Some(ws),
                 ..Default::default()
@@ -596,21 +575,22 @@ idle_unload_seconds = 300
     }
 
     #[tokio::test]
-    async fn server_host_starts_from_loaded_and_preserves_explicit_config_across_trust_toggle() {
+    async fn server_host_applies_trusted_project_preferences_per_session_and_preserves_explicit_rules()
+     {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("repo");
         fs::create_dir_all(ws.join(".rpi")).unwrap();
+        let rpi_home = RpiHome::new(tmp.path().join("rpi-home"), Some(tmp.path().to_path_buf()));
+        fs::create_dir_all(rpi_home.root()).unwrap();
 
         let explicit_cfg = tmp.path().join("explicit.toml");
         fs::write(
             &explicit_cfg,
             r#"
-model = "local/test-model"
-
 [providers.local]
 api = "openai-chat"
 base_url = "http://127.0.0.1:8000/v1"
-models = ["test-model"]
+models = ["default-model", "project-model"]
 
 [[permissions.rules]]
 id = "explicit-deny-secret"
@@ -624,6 +604,11 @@ path_glob = ["**/secret.key"]
         fs::write(
             ws.join(".rpi/config.toml"),
             r#"
+model = "local/project-model"
+
+[defaults]
+max_steps = 42
+
 [[permissions.rules]]
 id = "repo-allow-cargo"
 effect = "allow"
@@ -633,22 +618,9 @@ command_prefix = [["cargo", "test"]]
         )
         .unwrap();
 
-        let paths = ConfigPaths {
-            explicit: Some(explicit_cfg),
-            project_shared: Some(ws.join(".rpi/config.toml")),
-            trust_store: Some(tmp.path().join("trusted-workspaces.toml")),
-            ..ConfigPaths::default()
-        };
-        let loaded = LoadedConfig::load(
-            &paths,
-            &ws,
-            WorkspaceTrust::Untrusted,
-            &CliPolicyArgs::default(),
-        )
-        .unwrap();
-
-        let host = ServerHost::from_loaded(
-            loaded,
+        let host_cfg = HostConfig::load(Some(&rpi_home), Some(&explicit_cfg)).unwrap();
+        let host = ServerHost::from_host_config(
+            host_cfg,
             BootstrapOverrides {
                 cwd: Some(ws.clone()),
                 session_dir: Some(tmp.path().join("sessions")),
@@ -658,6 +630,7 @@ command_prefix = [["cargo", "test"]]
         .await
         .unwrap();
 
+        // Untrusted workspace ignores `.rpi/config.toml` model, defaults, and allow rules.
         let session = host
             .core()
             .create_session(rpi_protocol::CreateSessionRequest {
@@ -666,6 +639,8 @@ command_prefix = [["cargo", "test"]]
             })
             .await
             .unwrap();
+        assert_eq!(session.model.provider.as_deref(), Some("local"));
+        assert_eq!(session.model.id, "default-model");
 
         let before = host
             .core()
@@ -712,6 +687,72 @@ command_prefix = [["cargo", "test"]]
                 .any(|r| r.id == "repo-allow-cargo")
         );
 
+        // New session in the now-trusted workspace honors `.rpi/config.toml` model preference.
+        let trusted_session = host
+            .core()
+            .create_session(rpi_protocol::CreateSessionRequest {
+                cwd: Some(ws.to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(trusted_session.model.provider.as_deref(), Some("local"));
+        assert_eq!(trusted_session.model.id, "project-model");
+
+        host.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn project_shared_unknown_model_falls_back_gracefully_to_host_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("repo");
+        fs::create_dir_all(ws.join(".rpi")).unwrap();
+        let rpi_home = RpiHome::new(tmp.path().join("rpi-home"), Some(tmp.path().to_path_buf()));
+        fs::create_dir_all(rpi_home.root()).unwrap();
+        fs::write(
+            rpi_home.config_file(),
+            r#"
+model = "local/m1"
+
+[providers.local]
+api = "openai-chat"
+base_url = "http://127.0.0.1:8000/v1"
+models = ["m1"]
+"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.join(".rpi/config.toml"),
+            "model = \"unconfigured-provider/other-model\"\n",
+        )
+        .unwrap();
+
+        let store = rpi_config::WorkspaceStore::from_home(&rpi_home);
+        store
+            .set_trusted(&ws, rpi_policy::WorkspaceTrust::Trusted)
+            .unwrap();
+
+        let host_cfg = HostConfig::load(Some(&rpi_home), None).unwrap();
+        let host = ServerHost::from_host_config(
+            host_cfg,
+            BootstrapOverrides {
+                cwd: Some(ws.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let session = host
+            .core()
+            .create_session(rpi_protocol::CreateSessionRequest {
+                cwd: Some(ws.to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(session.model.provider.as_deref(), Some("local"));
+        assert_eq!(session.model.id, "m1");
         host.shutdown().await.unwrap();
     }
 
@@ -731,20 +772,10 @@ models = ["m1"]
 "#,
         )
         .unwrap();
-        let paths = ConfigPaths {
-            explicit: Some(explicit_cfg),
-            ..ConfigPaths::default()
-        };
-        let loaded = LoadedConfig::load(
-            &paths,
-            &ws,
-            WorkspaceTrust::Untrusted,
-            &CliPolicyArgs::default(),
-        )
-        .unwrap();
+        let host_cfg = HostConfig::load(None, Some(&explicit_cfg)).unwrap();
 
-        let err = assemble_from_loaded_with_env(
-            loaded,
+        let err = assemble_from_host_config_with_env(
+            host_cfg,
             &BootstrapOverrides {
                 cwd: Some(ws),
                 ..Default::default()

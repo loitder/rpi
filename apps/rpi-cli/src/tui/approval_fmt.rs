@@ -255,9 +255,9 @@ pub(crate) fn choices(request: &ApprovalRequest) -> Vec<ApprovalChoice> {
         .contains(&ApprovalDecision::AllowAlways)
     {
         let label = if let Some(scope) = scope_summary(request) {
-            format!("Yes, always allow {scope} (.rpi/config.local.toml)")
+            format!("Yes, always allow {scope} (~/.rpi/workspaces.toml)")
         } else {
-            "Yes, always allow (save to .rpi/config.local.toml)".into()
+            "Yes, always allow (save to ~/.rpi/workspaces.toml)".into()
         };
         choices.push(ApprovalChoice {
             decision: ApprovalDecision::AllowAlways,
@@ -493,7 +493,7 @@ mod tests {
         assert_eq!(list.len(), 4);
         assert!(list[1].label.contains("`cargo test *`"));
         assert!(list[2].label.contains("`cargo test *`"));
-        assert!(list[2].label.contains(".rpi/config.local.toml"));
+        assert!(list[2].label.contains("~/.rpi/workspaces.toml"));
         assert!(list[3].inline_feedback);
         assert!(has_deny_always(&request));
     }

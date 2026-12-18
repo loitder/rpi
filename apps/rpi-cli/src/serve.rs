@@ -28,12 +28,12 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<ExitCode> {
         allowed_origins: (!args.allowed_origins.is_empty()).then_some(args.allowed_origins),
         idle_unload_seconds: args.idle_unload_seconds,
         allow_full_access: args.allow_full_access.then_some(true),
-        trust_store_path: None,
+        workspace_store_path: None,
     };
 
-    let loaded = doctor_cmd::load_host_config(args.config.as_deref(), &cwd)
-        .with_context(|| format!("loading server configuration in {}", cwd.display()))?;
-    let host = ServerHost::from_loaded(loaded, overrides)
+    let host_cfg = doctor_cmd::load_host_config(args.config.as_deref())
+        .context("loading host server configuration")?;
+    let host = ServerHost::from_host_config(host_cfg, overrides)
         .await
         .with_context(|| format!("starting server host in {}", cwd.display()))?;
     let server = HttpServer::bind(Arc::clone(host.core())).await?;

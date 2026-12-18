@@ -19,11 +19,13 @@ use crate::{
     },
     error::{ServerError, StartupError},
 };
+use rpi_config::{ConfigValueSource, ResolvedSessionDefaults, ResolvedWorkspaceConfig};
 use rpi_harness::{
     ApprovalChannel, ApprovalOptions, ForkOptions, ItemQuery, ResourceCatalog, RunQuery, Runtime,
     SessionHandle, SessionListFilter, SessionOptions, SessionPersistence, SessionStore,
-    WorkspaceOptions, apply_model_options_patch, tools::BuiltinTool,
+    WorkspaceOptions, apply_model_options_patch, reasoning_level_from_effort, tools::BuiltinTool,
 };
+use rpi_policy::CliPolicyArgs;
 use rpi_protocol::{
     ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ArchivedFilter,
     CheckoutRequest, CheckoutResponse, ClearInputsResponse, CloseSessionRequest,
@@ -460,31 +462,23 @@ impl ServerCore {
             .config
             .policy_ceiling
             .resolve(req.permissions.as_ref())?;
-        let profile = self.models.resolve(req.model_id.as_deref())?;
+        let resolved_ws = self.resolve_workspace_for_cwd(&cwd)?;
+        let ws_defaults = resolved_ws.as_ref().map(|r| &r.resolved.session_defaults);
+
+        let profile = self.resolve_session_model(req.model_id.as_deref(), ws_defaults)?;
 
         let builtin_tools = if let Some(names) = req.builtin_tools {
-            let mut parsed = Vec::with_capacity(names.len());
-            for name in names {
-                let tool = BuiltinTool::from_name(&name).ok_or_else(|| {
-                    ServerError::invalid_param(
-                        Some("builtinTools"),
-                        format!("unknown builtin tool `{name}`"),
-                    )
-                })?;
-                if parsed.contains(&tool) {
-                    return Err(ServerError::invalid_param(
-                        Some("builtinTools"),
-                        format!("duplicate builtin tool `{name}`"),
-                    ));
-                }
-                parsed.push(tool);
-            }
-            parsed
+            parse_builtin_tools(&names, Some("builtinTools"))?
+        } else if let Some(names) = ws_defaults.and_then(|d| d.builtin_tools.as_deref()) {
+            parse_builtin_tools(names, Some("defaults.builtin_tools"))?
         } else {
             self.config.default_builtin_tools.clone()
         };
 
-        let max_steps = req.max_steps.unwrap_or(self.config.default_max_steps);
+        let max_steps = req
+            .max_steps
+            .or_else(|| ws_defaults.and_then(|d| d.max_steps))
+            .unwrap_or(self.config.default_max_steps);
         if max_steps == 0 {
             return Err(ServerError::invalid_param(
                 Some("maxSteps"),
@@ -503,8 +497,14 @@ impl ServerCore {
             None => self.config.default_approval_timeout,
         };
 
-        let context_budget = req.context_budget.or(self.config.default_context_budget);
-        let auto_compact = req.auto_compact.unwrap_or(self.config.default_auto_compact);
+        let context_budget = req
+            .context_budget
+            .or_else(|| ws_defaults.and_then(|d| d.context_budget))
+            .or(self.config.default_context_budget);
+        let auto_compact = req
+            .auto_compact
+            .or_else(|| ws_defaults.and_then(|d| d.auto_compact))
+            .unwrap_or(self.config.default_auto_compact);
 
         let persistence_mode = req.persistence.unwrap_or_default();
         let persistence = match persistence_mode {
@@ -523,19 +523,24 @@ impl ServerCore {
             }
         };
 
+        let mut base_request_options = profile.default_options.clone();
+        if let Some(effort) = ws_defaults.and_then(|d| d.reasoning) {
+            base_request_options.reasoning = Some(reasoning_level_from_effort(effort));
+        }
+        let request_options = match req.options.as_ref() {
+            Some(patch) => apply_model_options_patch(&base_request_options, patch),
+            None => base_request_options,
+        };
+
         let workspace = self.build_workspace_options(
             cwd,
+            resolved_ws,
             req.permissions.as_ref(),
             max_steps,
             builtin_tools,
             context_budget,
             auto_compact,
         )?;
-
-        let request_options = match req.options.as_ref() {
-            Some(patch) => apply_model_options_patch(&profile.default_options, patch),
-            None => profile.default_options.clone(),
-        };
 
         let mut options = SessionOptions::new(profile.client.clone(), profile.model.clone());
         options.approval = ApprovalOptions {
@@ -702,7 +707,14 @@ impl ServerCore {
                     let trust = ws_cfg
                         .update_trust(&cwd, action)
                         .map_err(|err| ServerError::Internal(err.to_string()))?;
-                    let resolved = ws_cfg.resolve_workspace_policy(&cwd, trust);
+                    let resolved = ws_cfg
+                        .resolve(&cwd, trust, &CliPolicyArgs::default())
+                        .map_err(|err| {
+                            ServerError::invalid_param(
+                                Some("workspaceTrust"),
+                                format!("invalid workspace configuration: {err}"),
+                            )
+                        })?;
                     (
                         trust,
                         resolved.snapshot,
@@ -803,16 +815,29 @@ impl ServerCore {
         let cwd = self
             .config
             .validate_workspace_cwd(&PathBuf::from(&persisted.cwd))?;
+        let resolved_ws = self.resolve_workspace_for_cwd(&cwd)?;
+        let ws_defaults = resolved_ws.as_ref().map(|r| &r.resolved.session_defaults);
+
         let profile = if let Some(requested_model) = req.model_id.as_deref() {
             self.models.resolve(Some(requested_model))?
         } else {
             match self.models.resolve(Some(&persisted.model.id)) {
                 Ok(profile) => profile,
-                Err(_) => self.models.resolve(None)?,
+                Err(_) => self.resolve_session_model(None, ws_defaults)?,
             }
         };
 
-        let max_steps = req.max_steps.unwrap_or(self.config.default_max_steps);
+        let builtin_tools =
+            if let Some(names) = ws_defaults.and_then(|d| d.builtin_tools.as_deref()) {
+                parse_builtin_tools(names, Some("defaults.builtin_tools"))?
+            } else {
+                self.config.default_builtin_tools.clone()
+            };
+
+        let max_steps = req
+            .max_steps
+            .or_else(|| ws_defaults.and_then(|d| d.max_steps))
+            .unwrap_or(self.config.default_max_steps);
         if max_steps == 0 {
             return Err(ServerError::invalid_param(
                 Some("maxSteps"),
@@ -831,19 +856,31 @@ impl ServerCore {
             None => self.config.default_approval_timeout,
         };
 
+        let context_budget = ws_defaults
+            .and_then(|d| d.context_budget)
+            .or(self.config.default_context_budget);
+        let auto_compact = ws_defaults
+            .and_then(|d| d.auto_compact)
+            .unwrap_or(self.config.default_auto_compact);
+
+        let mut base_request_options = profile.default_options.clone();
+        if let Some(effort) = ws_defaults.and_then(|d| d.reasoning) {
+            base_request_options.reasoning = Some(reasoning_level_from_effort(effort));
+        }
+        let request_options = match req.options.as_ref() {
+            Some(patch) => apply_model_options_patch(&base_request_options, patch),
+            None => base_request_options,
+        };
+
         let workspace = self.build_workspace_options(
             cwd,
+            resolved_ws,
             req.permissions.as_ref(),
             max_steps,
-            self.config.default_builtin_tools.clone(),
-            self.config.default_context_budget,
-            self.config.default_auto_compact,
+            builtin_tools,
+            context_budget,
+            auto_compact,
         )?;
-
-        let request_options = match req.options.as_ref() {
-            Some(patch) => apply_model_options_patch(&profile.default_options, patch),
-            None => profile.default_options.clone(),
-        };
 
         let mut options = SessionOptions::new(profile.client.clone(), profile.model.clone());
         options.approval = ApprovalOptions {
@@ -1552,9 +1589,58 @@ impl ServerCore {
             ),
         ))
     }
+    fn resolve_workspace_for_cwd(
+        &self,
+        cwd: &Path,
+    ) -> Result<Option<ResolvedWorkspaceState>, ServerError> {
+        let Some(ws_cfg) = &self.config.workspace_config else {
+            return Ok(None);
+        };
+        let (trust, known) = ws_cfg.resolve_trust(cwd);
+        let resolved = ws_cfg
+            .resolve(cwd, trust, &CliPolicyArgs::default())
+            .map_err(|err| {
+                ServerError::invalid_param(
+                    Some("cwd"),
+                    format!("invalid workspace configuration: {err}"),
+                )
+            })?;
+        Ok(Some(ResolvedWorkspaceState {
+            trust,
+            trust_known: known,
+            resolved,
+        }))
+    }
+
+    fn resolve_session_model(
+        &self,
+        requested_model: Option<&str>,
+        ws_defaults: Option<&ResolvedSessionDefaults>,
+    ) -> Result<&crate::core::models::ModelProfile, ServerError> {
+        if let Some(model_id) = requested_model {
+            return self.models.resolve(Some(model_id));
+        }
+        if let Some(ws_model) = ws_defaults.and_then(|d| d.model.as_deref()) {
+            match self.models.resolve(Some(ws_model)) {
+                Ok(profile) => return Ok(profile),
+                Err(_)
+                    if ws_defaults.and_then(|d| d.model_source)
+                        == Some(ConfigValueSource::ProjectShared) =>
+                {
+                    // Repository-shared `.rpi/config.toml` may name a model from a provider the
+                    // current developer has not configured; fall back safely to the host default.
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        self.models.resolve(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn build_workspace_options(
         &self,
         cwd: PathBuf,
+        resolved_ws: Option<ResolvedWorkspaceState>,
         requested_permissions: Option<&PermissionsConfigDto>,
         max_steps: usize,
         builtin_tools: Vec<BuiltinTool>,
@@ -1568,22 +1654,46 @@ impl ServerCore {
             repo_policy_summary,
             rule_persister,
             home_dir,
-        ) = if let Some(ws_cfg) = &self.config.workspace_config {
-            let (trust, known) = ws_cfg.resolve_trust(&cwd);
-            let resolved = ws_cfg.resolve_workspace_policy(&cwd, trust);
+            model_retries,
+            bash_timeout,
+            skill_directories,
+        ) = if let (Some(ws_cfg), Some(state)) = (&self.config.workspace_config, resolved_ws) {
             let persister: Arc<dyn rpi_harness::RulePersister> =
                 Arc::new(WorkspaceRulePersister(ws_cfg.clone()));
             let home = ws_cfg
                 .home_dir()
                 .map(Path::to_path_buf)
                 .or_else(|| self.config.home_dir.clone());
+            let ws_defaults = state.resolved.session_defaults;
+            let bash_timeout = match ws_defaults.bash_timeout_seconds {
+                Some(0) => {
+                    return Err(ServerError::invalid_param(
+                        Some("defaults.bash_timeout_seconds"),
+                        "defaults.bash_timeout_seconds must be positive",
+                    ));
+                }
+                Some(secs) => Duration::from_secs(secs),
+                None => self.config.default_bash_timeout,
+            };
+            let model_retries = ws_defaults
+                .model_retries
+                .unwrap_or(self.config.default_model_retries);
+            let mut skill_dirs = ws_defaults.skill_directories;
+            for dir in &self.config.skill_directories {
+                if !skill_dirs.contains(dir) {
+                    skill_dirs.push(dir.clone());
+                }
+            }
             (
-                trust,
-                known,
-                resolved.snapshot,
-                resolved.repo_summary.map(|s| s.to_dto()),
+                state.trust,
+                state.trust_known,
+                state.resolved.snapshot,
+                state.resolved.repo_summary.map(|s| s.to_dto()),
                 Some(persister),
                 home,
+                model_retries,
+                bash_timeout,
+                skill_dirs,
             )
         } else {
             let trust = rpi_policy::WorkspaceTrust::Untrusted;
@@ -1594,6 +1704,9 @@ impl ServerCore {
                 None,
                 None,
                 self.config.home_dir.clone(),
+                self.config.default_model_retries,
+                self.config.default_bash_timeout,
+                self.config.skill_directories.clone(),
             )
         };
 
@@ -1614,14 +1727,14 @@ impl ServerCore {
         workspace.workspace_trust_known = workspace_trust_known;
         workspace.allow_full_access = self.config.policy_ceiling.allow_full_access;
         workspace.max_steps = max_steps;
-        workspace.model_retries = self.config.default_model_retries;
-        workspace.bash_timeout = self.config.default_bash_timeout;
+        workspace.model_retries = model_retries;
+        workspace.bash_timeout = bash_timeout;
         workspace.builtin_tools = builtin_tools;
         workspace.context_budget = context_budget;
         workspace.auto_compact = auto_compact;
         workspace.global_instruction_files = self.config.global_instruction_files.clone();
         workspace.global_skill_directories = self.config.global_skill_directories.clone();
-        workspace.skill_directories = self.config.skill_directories.clone();
+        workspace.skill_directories = skill_directories;
         workspace.extensions = self.config.extensions.clone();
         Ok(workspace)
     }
@@ -1654,6 +1767,32 @@ impl ServerCore {
         }
         Ok(permissions)
     }
+}
+
+struct ResolvedWorkspaceState {
+    trust: rpi_policy::WorkspaceTrust,
+    trust_known: bool,
+    resolved: ResolvedWorkspaceConfig,
+}
+
+fn parse_builtin_tools(
+    names: &[String],
+    param: Option<&str>,
+) -> Result<Vec<BuiltinTool>, ServerError> {
+    let mut parsed = Vec::with_capacity(names.len());
+    for name in names {
+        let tool = BuiltinTool::from_name(name).ok_or_else(|| {
+            ServerError::invalid_param(param, format!("unknown builtin tool `{name}`"))
+        })?;
+        if parsed.contains(&tool) {
+            return Err(ServerError::invalid_param(
+                param,
+                format!("duplicate builtin tool `{name}`"),
+            ));
+        }
+        parsed.push(tool);
+    }
+    Ok(parsed)
 }
 
 struct WorkspaceRulePersister(rpi_config::WorkspaceConfig);

@@ -415,7 +415,7 @@ mod tests {
         )
         .unwrap();
         let allow = CompiledRule::from_config(
-            ConfigTier::ProjectLocal,
+            ConfigTier::WorkspaceLocal,
             &RuleConfig {
                 id: "local-allow-env".into(),
                 effect: PolicyDecision::Allow,

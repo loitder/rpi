@@ -44,14 +44,14 @@ rpi doctor [--trust|--untrusted] [--json]                         # 统一查看
 rpi doctor check --cmd "git status && rm -rf /" [--json]          # 模拟单次工具/Shell 权限求值与 DecisionTrace
 ```
 
-## 统一配置文件（`config.toml`）
+## 统一配置与本机工作区状态（`config.toml` + `workspaces.toml`）
 
-所有本地、服务端与离线诊断共用唯一 3 层 TOML（`snake_case`、`deny_unknown_fields`）加载链，按优先级从低到高合并：
+所有本地、服务端与离线诊断共用唯一 TOML（`snake_case`、`deny_unknown_fields`）分层体系，**零仓库污染**（`rpi` 永不往 Git 仓库自动写文件），按优先级从低到高合并：
 
-1. 用户全局：`$RPI_HOME/config.toml`（默认 `~/.rpi/config.toml`）
-2. 显式覆盖：`-c, --config <FILE>` 或环境变量 `RPI_CONFIG`
-3. 项目共享：`<cwd>/.rpi/config.toml`（入 Git；**未信任仓库整份跳过**）
-4. 项目本地：`<cwd>/.rpi/config.local.toml`（不入 Git；个人覆盖与审批持久化）
+1. 用户全局（`UserGlobal`）：`$RPI_HOME/config.toml`（默认 `~/.rpi/config.toml`；宿主唯一配置，含 `[providers]`、`[server]` 与完整 MCP 启动命令）
+2. 项目共享（`ProjectShared`）：`<cwd>/.rpi/config.toml`（可选、入 Git；仅安全策略与会话级偏好，**未信任仓库整份跳过**）
+3. 本机工作区状态（`WorkspaceLocal`）：`$RPI_HOME/workspaces.toml`（自动维护各目录 Trust 与审批弹窗「Always Allow / Deny」持久化规则）
+4. 显式覆盖（`RuntimeCli`）：`-c, --config <FILE>` 或环境变量 `RPI_CONFIG`（Overlay 叠加）及 CLI 参数
 
 ```toml
 model = "anthropic/claude-sonnet-4-5"

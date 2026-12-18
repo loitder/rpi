@@ -7,7 +7,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ConfigError {
-    /// Failed to perform filesystem I/O on a configuration or trust-store file.
+    /// Failed to perform filesystem I/O on a configuration or workspace state file.
     #[error("failed to access configuration file `{path}`: {source}")]
     Io {
         /// Target file or directory path.
@@ -37,7 +37,7 @@ pub enum ConfigError {
         source: toml::ser::Error,
     },
 
-    /// Configuration or trust-store file declared an unsupported schema version.
+    /// Configuration or workspace state file declared an unsupported schema version.
     #[error("unsupported config version {found} in `{path}` (expected {expected})")]
     UnsupportedVersion {
         /// Path of the offending file.
@@ -46,13 +46,6 @@ pub enum ConfigError {
         found: u32,
         /// Supported schema version.
         expected: u32,
-    },
-
-    /// Project-level configuration declared a host-only `[server]` section.
-    #[error("`[server]` section in `{path}` is not allowed in project configuration")]
-    DisallowedServerSection {
-        /// Path of the project configuration file.
-        path: PathBuf,
     },
 
     /// Referenced `${ENV_VAR}` placeholder was unset or empty.
@@ -64,8 +57,8 @@ pub enum ConfigError {
         field: String,
     },
 
-    /// User-global persistence was requested without a discoverable home directory.
-    #[error("cannot resolve user-global config path: home directory is unavailable")]
+    /// Host or workspace persistence was requested without a discoverable `$RPI_HOME` / `$HOME`.
+    #[error("cannot resolve $RPI_HOME path: neither $RPI_HOME nor $HOME is available")]
     MissingHomeDir,
 
     /// Underlying policy rule compilation error from `rpi-policy`.

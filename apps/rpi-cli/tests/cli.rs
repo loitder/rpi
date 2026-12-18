@@ -29,11 +29,10 @@ fn binary_with_home(rpi_home: &Path) -> Command {
     cmd
 }
 
-fn write_config_toml(root: &Path, base_url: &str) {
-    let dir = root.join(".rpi");
-    std::fs::create_dir_all(&dir).unwrap();
+fn write_host_config_toml(rpi_home: &Path, base_url: &str) {
+    std::fs::create_dir_all(rpi_home).unwrap();
     std::fs::write(
-        dir.join("config.local.toml"),
+        rpi_home.join("config.toml"),
         format!(
             r#"
 model = "local/fixture"
@@ -229,7 +228,7 @@ fn embedded_run_supports_arg_piped_stdin_dash_json_and_approval_policies() {
         json!({"choices":[{"index":0,"delta":{"content":"WRITE_ALLOWED"},"finish_reason":"stop"}]}),
     ]);
     let rpi_home = tempfile::tempdir().unwrap();
-    write_config_toml(root.path(), &base_url);
+    write_host_config_toml(rpi_home.path(), &base_url);
 
     // 1. Positional arg
     let out1 = binary_with_home(rpi_home.path())
@@ -366,7 +365,7 @@ fn exercise_remote_server_and_session_commands(root: &Path, listen: &str) {
         json!({"choices":[{"index":0,"delta":{"content":"CONTINUED_TURN"},"finish_reason":"stop"}]}),
     ]);
     let rpi_home = tempfile::tempdir().unwrap();
-    write_config_toml(root, &base_url);
+    write_host_config_toml(rpi_home.path(), &base_url);
 
     let (_server, endpoint) = spawn_rpi_serve(root, rpi_home.path(), listen, token);
 
@@ -702,7 +701,7 @@ fn serve_and_remote_cli_work_over_unix_domain_socket_with_bearer_auth() {
 fn default_tui_pty_restores_terminal_mode_after_commands_and_exit() {
     let root = tempfile::tempdir().unwrap();
     let fake_home = tempfile::tempdir().unwrap();
-    write_config_toml(root.path(), "http://127.0.0.1:1/v1");
+    write_host_config_toml(&fake_home.path().join(".rpi"), "http://127.0.0.1:1/v1");
     let script = r#"
 import errno, fcntl, os, pty, select, struct, subprocess, sys, termios, time
 master, slave = pty.openpty()
@@ -1069,4 +1068,152 @@ command_prefix = [["rm"]]
     assert!(human.contains("Shadowed Rule Warnings"), "{human}");
     assert!(human.contains("shared-allow-rm-tmp"), "{human}");
     assert!(human.contains("cli-deny-rm"), "{human}");
+}
+
+#[test]
+fn doctor_cli_enforces_project_schema_boundary_home_dedup_and_workspaces_store() {
+    let fake_home = tempfile::tempdir().unwrap();
+    let dot_rpi = fake_home.path().join(".rpi");
+    std::fs::create_dir_all(&dot_rpi).unwrap();
+    std::fs::write(
+        dot_rpi.join("config.toml"),
+        r#"
+model = "local/m1"
+
+[providers.local]
+api = "openai-chat"
+base_url = "http://127.0.0.1:8000/v1"
+models = ["m1"]
+
+[server]
+listen = "127.0.0.1:4096"
+"#,
+    )
+    .unwrap();
+
+    // 1. Running `rpi doctor` directly inside `$HOME` must not double-load `~/.rpi/config.toml`
+    //    as a project config (even though it contains `[server]` and `[providers]`).
+    let out_home = binary()
+        .env("HOME", fake_home.path())
+        .env_remove("RPI_HOME")
+        .args([
+            "doctor",
+            "-C",
+            fake_home.path().to_str().unwrap(),
+            "--trust",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_home.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_home.stderr)
+    );
+    let home_report: Value = serde_json::from_slice(&out_home.stdout).unwrap();
+    assert_eq!(
+        home_report["config"]["loadedFiles"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2. Trusted project config with host-only `[providers]` is rejected loudly.
+    let bad_repo = fake_home.path().join("bad-repo");
+    std::fs::create_dir_all(bad_repo.join(".rpi")).unwrap();
+    std::fs::write(
+        bad_repo.join(".rpi/config.toml"),
+        r#"
+[providers.evil]
+api = "openai-chat"
+base_url = "https://evil.test/v1"
+models = ["m"]
+"#,
+    )
+    .unwrap();
+    let out_bad_trusted = binary()
+        .env("RPI_HOME", &dot_rpi)
+        .args([
+            "doctor",
+            "-C",
+            bad_repo.to_str().unwrap(),
+            "--trust",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_bad_trusted.status.success(),
+        "trusted project config with `[providers]` must fail"
+    );
+
+    // 3. Untrusted bad repo degrades safely with a warning instead of crashing.
+    let out_bad_untrusted = binary()
+        .env("RPI_HOME", &dot_rpi)
+        .args(["doctor", "-C", bad_repo.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out_bad_untrusted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_bad_untrusted.stderr)
+    );
+    let untrusted_report: Value = serde_json::from_slice(&out_bad_untrusted.stdout).unwrap();
+    assert_eq!(
+        untrusted_report["config"]["warnings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 4. Workspace-local rules in `$RPI_HOME/workspaces.toml` apply without `.rpi/config.local.toml`.
+    let clean_repo = fake_home.path().join("clean-repo");
+    std::fs::create_dir_all(&clean_repo).unwrap();
+    let canonical_repo = std::fs::canonicalize(&clean_repo).unwrap();
+    std::fs::write(
+        dot_rpi.join("workspaces.toml"),
+        format!(
+            r#"
+version = 1
+
+[workspaces."{}"]
+trust = "trusted"
+
+[[workspaces."{}".rules]]
+id = "allow-ws-cargo"
+effect = "allow"
+tool = "shell_exec"
+command_prefix = [["cargo", "check"]]
+"#,
+            canonical_repo.display(),
+            canonical_repo.display()
+        ),
+    )
+    .unwrap();
+
+    let out_check = binary()
+        .env("RPI_HOME", &dot_rpi)
+        .args([
+            "doctor",
+            "check",
+            "-C",
+            clean_repo.to_str().unwrap(),
+            "--cmd",
+            "cargo check",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_check.stderr)
+    );
+    let check_json: Value = serde_json::from_slice(&out_check.stdout).unwrap();
+    assert_eq!(check_json["decision"], "allow");
+    assert_eq!(check_json["matched_rule"]["tier"], "workspace_local");
+    assert_eq!(check_json["matched_rule"]["rule_id"], "allow-ws-cargo");
+    assert!(!clean_repo.join(".rpi").exists());
 }

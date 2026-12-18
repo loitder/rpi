@@ -8,7 +8,7 @@
   - 零 `axum` / `http` / `hyper` / `tower-http` 依赖，以 Rust `async fn` 暴露全部业务用例，统一返回 `rpi-protocol` DTO 与 `ServerError`。
   - 内部托管 `ModelRegistry`（凭证严格隔离）、`EventHub`（有界环形回放缓冲与零竞态订阅锚点）、`ApprovalIndex`（全局 `/v1/approvals/*` 索引）、`IdempotencyStore`（SHA-256 请求体冲突检测）与后台空闲卸载任务。
 - **纯注入宿主装配与生命周期（`rpi_server::bootstrap`）**：
-  - `assemble_from_loaded` / `ServerHost::from_loaded` 接收由 `rpi-config` 加载好的 `LoadedConfig`（本 crate 不直接读取或解析 TOML 文件），完成 `${ENV_VAR}` 凭证展开、模型注册表构建与 `WorkspaceConfig` 注入。
+  - `assemble_from_host_config` / `ServerHost::from_host_config` 接收由 `rpi-config` 加载好的 `HostConfig`（启动与 `cwd` 无关；本 crate 不直接读取或解析 TOML 文件），完成 `${ENV_VAR}` 凭证展开、模型注册表构建与 `WorkspaceConfig` 注入。
   - `ServerHost` 集中持有 `Arc<ServerCore>`、已连接的 stdio `McpConnection` 列表与后台空闲卸载任务，由本地嵌入式 `rpi` 与常驻 `rpi serve` 共用。
 - **HTTP / SSE 传输适配（`rpi_server::http`）**：
   - `HttpServer` / `build_router` 提供 HTTP REST + SSE（15s keepalive + `Last-Event-ID` 回放）+ 实时 `GET /openapi.json`（`openapi_doc()`），支持本地 TCP、强制 Bearer 鉴权的非 loopback TCP 与 `0600` 权限 Unix Domain Socket。
@@ -16,7 +16,7 @@
 ## 启动与离线导出
 
 ```sh
-# 本地 TCP（默认 127.0.0.1:4096，自动合并 ~/.rpi/config.toml 与工作区配置）
+# 本地 TCP（默认 127.0.0.1:4096，加载 ~/.rpi/config.toml，项目配置按会话 cwd 动态解析）
 rpi serve
 
 # 指定配置与本机 Unix Domain Socket（自动 chmod 0600）
@@ -32,20 +32,13 @@ rpi serve openapi --out openapi.json
 ## Rust 嵌入（`ServerHost`）
 
 ```rust,no_run
-use rpi_config::LoadedConfig;
-use rpi_policy::{CliPolicyArgs, WorkspaceTrust};
+use rpi_config::HostConfig;
 use rpi_server::{BootstrapOverrides, HttpServer, ServerHost};
 use std::path::Path;
 
 async fn run_embedded_server() -> Result<(), Box<dyn std::error::Error>> {
-    let cwd = std::env::current_dir()?;
-    let loaded = LoadedConfig::discover_and_load(
-        Some(Path::new("config.toml")),
-        &cwd,
-        WorkspaceTrust::Trusted,
-        &CliPolicyArgs::default(),
-    )?;
-    let host = ServerHost::from_loaded(loaded, BootstrapOverrides::default()).await?;
+    let host_cfg = HostConfig::discover_and_load(Some(Path::new("config.toml")))?;
+    let host = ServerHost::from_host_config(host_cfg, BootstrapOverrides::default()).await?;
     let http = HttpServer::bind(host.core().clone()).await?;
     http.serve_with_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;

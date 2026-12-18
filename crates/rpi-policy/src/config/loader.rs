@@ -381,7 +381,7 @@ impl PolicySnapshot {
     }
 
     /// Builds a [`PolicySnapshot`] from pre-parsed configuration layers ordered from lowest to
-    /// highest precedence (`UserGlobal` → `ProjectShared` → `ProjectLocal` → `RuntimeCli`).
+    /// highest precedence (`UserGlobal` → `ProjectShared` → `WorkspaceLocal` → `RuntimeCli`).
     ///
     /// When `trust_state == WorkspaceTrust::Untrusted`, any [`ConfigTier::ProjectShared`] layer is
     /// skipped wholesale and recorded in [`PolicySnapshot::ignored_untrusted`].
@@ -631,8 +631,8 @@ mod tests {
     fn rejects_duplicate_rule_ids_within_same_tier() {
         let dir = TempDir::new().unwrap();
         let layer = PolicyLayer {
-            tier: ConfigTier::ProjectLocal,
-            source: dir.path().join(".rpi/config.local.toml"),
+            tier: ConfigTier::WorkspaceLocal,
+            source: dir.path().join("workspaces.toml"),
             file: PolicyFile {
                 permissions: PermissionsSection {
                     mode: None,

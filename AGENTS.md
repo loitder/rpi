@@ -15,7 +15,7 @@ apps/rpi-cli          纯客户端入口（TUI / resume / attach / run / serve /
 横向共享：
 - crates/rpi-protocol  全仓领域模型、带前缀 ID、ServerEvent、错误与可选 OpenAPI 派生（零运行时/HTTP 依赖）
 - crates/rpi-policy    纯内存权限策略、路径/Shell AST 规范化、OS 沙箱与脱敏诊断内核（零 UI / 零 TOML 依赖）
-- crates/rpi-config    唯一配置组件：3 层 config.toml 发现/解析/合并、${ENV_VAR} 展开、脱敏视图、规则写回与 Trust 存储
+- crates/rpi-config    唯一配置与本机状态组件：RpiHome 路径布局、HostConfig/ProjectConfig 双 Schema、${ENV_VAR} 展开、脱敏视图与 workspaces.toml 存储
 ```
 
 **依赖红线**：
@@ -54,7 +54,7 @@ apps/rpi-cli          纯客户端入口（TUI / resume / attach / run / serve /
 - **对齐行业标准**：设计新子系统前先调研主流 Harness（Codex / Claude Code / OpenCode / Pi / Rig / ACP / MCP），对齐概念与交互标准，但剥离其历史包袱。
 - **先设计后编码**：当用户要求调研或出方案时，只产出设计与 Plan，**未经明确批准禁止直接改代码**。
 - **Commit 规范**：严格遵守 Conventional Commits：`<type>(<scope>)[!]: <subject>`（如 `refactor(permissions)!: ...`、`feat(cli): ...`）。允许 `type`：`feat` / `fix` / `refactor` / `docs` / `test` / `chore` / `ci` / `perf` / `build` / `style`。
-- **提交前脱敏**：严禁提交真实 API Key、Token、私钥或本地私有文件（`agent.local.json`、`rpi.json`、`.env*`、`.rpi/config.local.toml`、`.rpi/policy.local.toml`、`.rpi/sessions/`）。
+- **提交前脱敏**：严禁提交真实 API Key、Token、私钥或本地私有文件（`agent.local.json`、`rpi.json`、`.env*`、`.rpi/sessions/`）。
 
 ## 5. 开发门禁与 Git Hooks
 

@@ -528,7 +528,7 @@ fn select_winning_rule<'a>(matched: &[&'a CompiledRule]) -> Option<&'a CompiledR
 }
 
 fn compare_rules(a: &CompiledRule, b: &CompiledRule) -> Ordering {
-    // 1. Higher tier rank wins (Managed 70 > RuntimeCli 60 > ProjectLocal 50 > SessionMemory 45 > ...).
+    // 1. Higher tier rank wins (RuntimeCli 60 > SessionMemory 50 > WorkspaceLocal 40 > ProjectShared 30 > UserGlobal 20).
     b.tier
         .rank()
         .cmp(&a.tier.rank())

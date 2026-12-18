@@ -782,7 +782,7 @@ async fn allow_always_persists_feedback_propagates_and_full_access_ceiling_guard
     let root = tempfile::tempdir().unwrap();
     let runtime = Runtime::new();
 
-    // 1. Blacklisted command omits AllowAlways; safe command offers AllowAlways & persists to .rpi/config.local.toml;
+    // 1. Blacklisted command omits AllowAlways; safe command offers AllowAlways & persists to workspaces.toml;
     //    Deny feedback is surfaced cleanly in tool result.
     let mut config = options(
         root.path(),
@@ -807,7 +807,7 @@ async fn allow_always_persists_feedback_propagates_and_full_access_ceiling_guard
                 scope,
                 draft.id.clone(),
             ));
-            Ok(cwd.join(".rpi").join("config.local.toml"))
+            Ok(cwd.join("workspaces.toml"))
         }
     }
     let persister = std::sync::Arc::new(RecordingPersister(std::sync::Mutex::new(Vec::new())));
@@ -868,7 +868,7 @@ async fn allow_always_persists_feedback_propagates_and_full_access_ceiling_guard
         .await
         .unwrap();
 
-    // Second call (`git init`) offers AllowAlways and persists to `.rpi/config.local.toml`.
+    // Second call (`git init`) offers AllowAlways and persists to `workspaces.toml`.
     let git_req = tokio::time::timeout(Duration::from_secs(5), async {
         let mut watch = session.watch();
         loop {
@@ -901,7 +901,7 @@ async fn allow_always_persists_feedback_propagates_and_full_access_ceiling_guard
             1,
             "AllowAlways must delegate persistence to the injected RulePersister"
         );
-        assert_eq!(persisted[0].1, rpi_policy::PersistScope::ProjectLocal);
+        assert_eq!(persisted[0].1, rpi_policy::PersistScope::WorkspaceLocal);
     }
 
     // Verify user feedback reached the denied tool call output.

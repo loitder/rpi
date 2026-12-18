@@ -282,19 +282,18 @@ impl fmt::Display for RiskLevel {
 /// Configuration precedence tier for policy rules and settings.
 ///
 /// Precedence ranking for Ask/Allow competition:
-/// Precedence rank:
-/// `RuntimeCli(60) > SessionMemory(50) > ProjectLocal(40) > ProjectShared(30) > UserGlobal(20)`.
+/// `RuntimeCli(60) > SessionMemory(50) > WorkspaceLocal(40) > ProjectShared(30) > UserGlobal(20)`.
 ///
 /// Any tier's explicit `Deny` always overrides any `Allow`, regardless of rank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigTier {
-    /// Runtime CLI flags or explicit dry-run rules override.
+    /// Runtime CLI flags or explicit config overlay (`-c/--config`, `$RPI_CONFIG`).
     RuntimeCli,
     /// In-memory rules granted during the current session.
     SessionMemory,
-    /// Per-developer local workspace overrides (`.rpi/config.local.toml`, gitignored).
-    ProjectLocal,
+    /// Per-workspace local rules persisted under `$RPI_HOME/workspaces.toml`.
+    WorkspaceLocal,
     /// Repository-shared config (`.rpi/config.toml`, gated by [`WorkspaceTrust`]).
     ProjectShared,
     /// Per-user global config (`$RPI_HOME/config.toml`, default `~/.rpi/config.toml`).
@@ -308,7 +307,7 @@ impl ConfigTier {
         match self {
             Self::RuntimeCli => 60,
             Self::SessionMemory => 50,
-            Self::ProjectLocal => 40,
+            Self::WorkspaceLocal => 40,
             Self::ProjectShared => 30,
             Self::UserGlobal => 20,
         }
@@ -320,7 +319,7 @@ impl ConfigTier {
         match self {
             Self::RuntimeCli => "runtime_cli",
             Self::SessionMemory => "session_memory",
-            Self::ProjectLocal => "project_local",
+            Self::WorkspaceLocal => "workspace_local",
             Self::ProjectShared => "project_shared",
             Self::UserGlobal => "user_global",
         }
@@ -521,12 +520,12 @@ pub struct RuleRef {
     pub rule_id: String,
 }
 
-/// Target persistence scope for user-approved rules (used by Phase 2 approval persistence).
+/// Target persistence scope for user-approved rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PersistScope {
-    /// Persist into `.rpi/config.local.toml`.
-    ProjectLocal,
+    /// Persist into `$RPI_HOME/workspaces.toml` scoped to the current workspace.
+    WorkspaceLocal,
     /// Persist into `$RPI_HOME/config.toml` (default `~/.rpi/config.toml`).
     UserGlobal,
 }

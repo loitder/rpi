@@ -82,7 +82,7 @@ models = ["claude-sonnet-4-5", "claude-opus-4-1"]
 mode = "auto"
 ```
 
-> `api` 支持 `anthropic-messages` 与 `openai-chat`（兼容 OpenAI / DeepSeek / vLLM 等）。所有 `api_key`、`headers.*`、`server.token` 与 `mcp_servers.*.env.*` 均支持 `${ENV_VAR}` 展开并在日志与 API 视图中严格脱敏。项目目录可通过 `.rpi/config.toml`（入 Git，未信任仓库自动跳过）与 `.rpi/config.local.toml`（个人覆盖，不入 Git）做 3 层增量合并。
+> `api` 支持 `anthropic-messages` 与 `openai-chat`（兼容 OpenAI / DeepSeek / vLLM 等）。所有 `api_key`、`headers.*`、`server.token` 与 `mcp_servers.*.env.*` 均支持 `${ENV_VAR}` 展开并在日志与 API 视图中严格脱敏。项目目录可通过可选入 Git 的 `.rpi/config.toml`（未信任仓库整份跳过，仅含安全策略与会话偏好）覆盖行为；本机工作区 Trust 与审批持久化规则统一存于 `$RPI_HOME/workspaces.toml`，零仓库污染。
 
 ### 3. 开始使用
 
@@ -222,7 +222,7 @@ flowchart LR
     Protocol["rpi-protocol (领域模型与线协议)"] -.-> Transport
     Protocol -.-> Engine
     Policy["rpi-policy (策略引擎 / Shell AST / OS 沙箱)"] -.-> Harness
-    Config["rpi-config (唯一 3 层 config.toml 与 Trust)"] -.-> CLI
+    Config["rpi-config (HostConfig / ProjectConfig / workspaces.toml)"] -.-> CLI
 ```
 
 | Crate | 分层 | 核心职责 | 文档 |
@@ -235,7 +235,7 @@ flowchart LR
 | `rpi-ai` | 模型适配 | 流式优先 LLM SDK（OpenAI Chat / Anthropic Messages）、Thinking & Usage 归一化与跨模型转换 | [README](crates/rpi-ai/README.md) |
 | `rpi-protocol` | 横向契约 | 全仓共享领域模型、带前缀 ID、`ServerEvent`、统一错误码与可选 `openapi` 派生（零运行时依赖） | [README](crates/rpi-protocol/README.md) |
 | `rpi-policy` | 安全内核 | 零 UI / 零 TOML 纯内存策略内核：规则编译、Shell AST 与路径防绕过、OS 沙箱与脱敏诊断 | [README](crates/rpi-policy/README.md) |
-| `rpi-config` | 配置组件 | 全仓唯一 `config.toml` 3 层发现/合并、`${ENV_VAR}` 展开、脱敏视图、规则写回与 Trust 存储 | [README](crates/rpi-config/README.md) |
+| `rpi-config` | 配置组件 | 全仓唯一配置与状态组件：`RpiHome` 路径布局、宿主/项目双 Schema 解析、`${ENV_VAR}` 展开、脱敏视图与 `workspaces.toml` 原子存储 | [README](crates/rpi-config/README.md) |
 
 ---
 

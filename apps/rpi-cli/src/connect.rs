@@ -74,9 +74,9 @@ pub(crate) async fn connect_local(args: &LocalHostArgs) -> anyhow::Result<Connec
         ..BootstrapOverrides::default()
     };
 
-    let loaded = doctor_cmd::load_host_config(args.config.as_deref(), &cwd)
-        .with_context(|| format!("loading configuration in {}", cwd.display()))?;
-    let host = ServerHost::from_loaded(loaded, overrides)
+    let host_cfg = doctor_cmd::load_host_config(args.config.as_deref())
+        .context("loading host configuration")?;
+    let host = ServerHost::from_host_config(host_cfg, overrides)
         .await
         .with_context(|| format!("starting embedded host in {}", cwd.display()))?;
     let client = Client::local(std::sync::Arc::clone(host.core()));

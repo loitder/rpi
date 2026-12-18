@@ -22,15 +22,14 @@
 
 完整 Schema 以 [`crates/rpi-protocol/src/lib.rs`](../crates/rpi-protocol/src/lib.rs) 与 `rpi serve openapi` 导出的 OpenAPI 3.1 规范为准。
 
-## 2. 统一配置（`config.toml`）
+## 2. 统一配置与本机工作区状态（`config.toml` + `workspaces.toml`）
 
-`rpi_config::LoadedConfig` 是全仓唯一配置加载器（TOML `snake_case`、`deny_unknown_fields`），由本地嵌入式 `rpi`、常驻 `rpi serve` 与离线 `rpi doctor` 共用，按以下优先级逐层合并（低 → 高）：
+`rpi-config` 严格分离**宿主全局配置（`HostConfig`）**、**项目共享配置（`ProjectConfigFile`）**与**本机工作区状态（`WorkspaceStore`）**，所有 TOML 均采用 `snake_case` + `deny_unknown_fields`（`version = 1`）。`ServerHost` 启动 100% 与 `cwd` 无关；每个会话与 `rpi doctor` 共享唯一的 `WorkspaceConfig::resolve` 解析链路，按以下优先级合并（低 → 高）：
 
-1. 用户全局：`$RPI_HOME/config.toml`（默认 `~/.rpi/config.toml`）
-2. 显式覆盖：`-c, --config <PATH>` 或环境变量 `RPI_CONFIG`
-3. 项目共享：`<cwd>/.rpi/config.toml`（可入 Git；**未信任仓库整份忽略**，通过 `~/.rpi/trusted-workspaces.toml` 控制）
-4. 项目本地：`<cwd>/.rpi/config.local.toml`（应 `.gitignore`；个人覆盖与审批持久化落盘点）
-5. CLI 参数与会话请求覆盖
+1. 用户全局（`UserGlobal`）：`$RPI_HOME/config.toml`（默认 `~/.rpi/config.toml`；宿主唯一配置，含 `[providers]`、`[server]` 与完整 MCP 启动定义）
+2. 项目共享（`ProjectShared`）：`<cwd>/.rpi/config.toml`（可选、入 Git；**未信任仓库整份忽略**，类型层禁止 `[server]`、`[providers]` 与 MCP 启动命令，仅允许安全策略与会话级偏好）
+3. 本机工作区状态（`WorkspaceLocal`）：`$RPI_HOME/workspaces.toml`（自动维护各目录 Trust 继承与审批弹窗「Always Allow / Deny」落盘规则，永不往用户仓库写文件）
+4. 显式覆盖（`RuntimeCli`）：`-c, --config <PATH>` 或环境变量 `RPI_CONFIG`（Overlay 叠加）及 CLI 参数 / API 请求覆盖
 
 ```toml
 model = "anthropic/claude-sonnet-4-5"
@@ -78,7 +77,8 @@ bash_timeout_seconds = 120
 builtin_tools = ["read", "edit", "write", "bash", "grep", "find", "ls"]
 skill_directories = []
 
-# 仅允许在全局配置或显式 --config 中声明；项目层出现即拒绝加载
+# [仅宿主允许] `[providers]`、`[server]` 与 `[mcp_servers]` 启动命令仅可在 `$RPI_HOME/config.toml` 或 `--config` 中声明；
+# 出现在项目 `<cwd>/.rpi/config.toml` 中时在反序列化阶段即拒绝加载。
 [server]
 listen = "127.0.0.1:4096"
 token = "${RPI_SERVER_TOKEN}"

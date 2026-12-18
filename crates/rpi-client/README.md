@@ -58,27 +58,19 @@ async fn run_remote() -> Result<(), ClientError> {
 [dependencies]
 rpi-client = { path = "../rpi-client", features = ["embedded"] }
 rpi-config = { path = "../rpi-config" }
-rpi-policy = { path = "../rpi-policy" }
 rpi-server = { path = "../rpi-server" }
 ```
 
 ```rust,no_run
 use rpi_client::Client;
-use rpi_config::LoadedConfig;
-use rpi_policy::{CliPolicyArgs, WorkspaceTrust};
+use rpi_config::HostConfig;
 use rpi_protocol::{CreateSessionRequest, Input, StartRunRequest};
 use rpi_server::{BootstrapOverrides, ServerHost};
 use std::path::Path;
 
 async fn run_embedded() -> Result<(), Box<dyn std::error::Error>> {
-    let cwd = std::env::current_dir()?;
-    let loaded = LoadedConfig::discover_and_load(
-        Some(Path::new("config.toml")),
-        &cwd,
-        WorkspaceTrust::Trusted,
-        &CliPolicyArgs::default(),
-    )?;
-    let host = ServerHost::from_loaded(loaded, BootstrapOverrides::default()).await?;
+    let host_cfg = HostConfig::discover_and_load(Some(Path::new("config.toml")))?;
+    let host = ServerHost::from_host_config(host_cfg, BootstrapOverrides::default()).await?;
     let client = Client::local(host.core().clone());
 
     let session = client.create_session(CreateSessionRequest::default()).await?;

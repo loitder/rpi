@@ -897,7 +897,7 @@ impl Session {
             SessionError::Invalid(format!("invalid persisted approval rule: {err}"))
         })?;
         let tier = match scope {
-            PersistScope::ProjectLocal => ConfigTier::ProjectLocal,
+            PersistScope::WorkspaceLocal => ConfigTier::WorkspaceLocal,
             PersistScope::UserGlobal => ConfigTier::UserGlobal,
         };
         let compiled = CompiledRule::from_config(

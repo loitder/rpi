@@ -56,7 +56,7 @@ flowchart TB
     end
 
     subgraph Server["crates/rpi-server（唯一控制面宿主，纯注入）"]
-        Bootstrap["bootstrap<br/>LoadedConfig → ServerHost(MCP) 薄装配"]
+        Bootstrap["bootstrap<br/>HostConfig → ServerHost(MCP) 薄装配"]
         HTTP["http (axum REST + SSE + OpenAPI 3.1)"]
         Core["ServerCore（传输无关）<br/>ModelRegistry / EventHub / ApprovalIndex / Idempotency"]
     end
@@ -67,7 +67,7 @@ flowchart TB
         AI["crates/rpi-ai<br/>OpenAI Chat / Anthropic"]
     end
 
-    Cfg["crates/rpi-config<br/>唯一 config.toml 解析/合并/写回/Trust 存储"]
+    Cfg["crates/rpi-config<br/>唯一 HostConfig / ProjectConfig / RpiHome / workspaces.toml"]
     Pol["crates/rpi-policy<br/>纯内存策略评估与 OS 沙箱"]
     Proto["crates/rpi-protocol<br/>零运行时依赖 + OpenAPI 3.1"]
 
@@ -94,10 +94,10 @@ flowchart TB
 | `rpi-ai` | 单次模型请求（OpenAI Chat / Anthropic Messages）、有界 SSE 解析、Thinking 与 Usage 归一化、跨模型消息转换 | `Client`、`Model`、`ApiKind`、`RequestOptions`、`RequestControl`、`AssistantStream`、`Usage` | [rpi-ai README](../crates/rpi-ai/README.md) |
 | `rpi-protocol` | 全仓共享领域模型与线协议契约；零运行时/HTTP 依赖，可选 `openapi` feature | `Session`、`Run`、`StepSummary`、`Item`、`ApprovalRequest`、`SessionPermissionsView`、`ServerEvent`、`ListPage`、`ApiErrorBody` | [rpi-protocol README](../crates/rpi-protocol/README.md) |
 | `rpi-policy` | 纯内存权限策略与安全隔离内核（零 UI / 零 TOML）：规则编译、路径/Shell AST 解析、OS 沙箱与脱敏诊断 | `PolicySnapshot`、`DefaultActionNormalizer`、`DefaultPolicyEngine`、`SandboxRuntime`、`inspect_policy_snapshot` | [rpi-policy README](../crates/rpi-policy/README.md) |
-| `rpi-config` | 全仓唯一配置组件：3 层 `config.toml` 发现/解析/合并、`${ENV_VAR}` 展开、脱敏视图、规则原子写回与 Workspace Trust 存储 | `ConfigFile`、`ConfigPaths`、`LoadedConfig`、`WorkspaceConfig`、`WorkspaceTrustStore`、`RedactedConfigView`、`expand_env_vars` | [rpi-config README](../crates/rpi-config/README.md) |
+| `rpi-config` | 全仓唯一配置与本机状态组件：`RpiHome` 路径布局、宿主/项目双 Schema 解析、`${ENV_VAR}` 展开、脱敏视图与 `workspaces.toml` 原子存储 | `RpiHome`、`HostConfigFile`、`HostConfig`、`ProjectConfigFile`、`WorkspaceConfig`、`WorkspaceStore`、`RedactedConfigView`、`expand_env_vars` | [rpi-config README](../crates/rpi-config/README.md) |
 | `rpi-agent` | 内存态 `Run → Step` 四阶段循环、工具 Schema 校验与调度、Hooks、`steer`/`follow_up` 队列、提交屏障 | `Agent`、`AgentOptions`、`AgentLoopRequest`、`Tool`、`DynamicTool`、`AgentHooks`、`ExecutionSink`、`EventSink`、`AgentHandle` | [rpi-agent README](../crates/rpi-agent/README.md) |
 | `rpi-harness` | 纯注入 `Runtime` 多会话宿主、JSONL Schema v3 持久化与恢复、对话树、无锁只读 `SessionStore`（含 `fork`）、权限审批屏障、`AGENTS.md` + `Skill`、内置与 MCP 工具 | `Runtime`、`SessionHandle`、`SessionStore`、`SessionOptions`、`WorkspaceOptions`、`RulePersister`、`ApprovalChannel`、`Extension`、`Skill`、`McpConnection` | [rpi-harness README](../crates/rpi-harness/README.md) |
-| `rpi-server` | 纯注入传输无关 `ServerCore` + `bootstrap`（`LoadedConfig` → `ServerHost` 装配）+ `http`（REST / SSE / Unix Socket / OpenAPI 3.1） | `ServerCore`、`ServerHost`、`assemble_from_loaded`、`BootstrapOverrides`、`HttpServer`、`PolicyCeiling`、`ModelRegistry` | [rpi-server README](../crates/rpi-server/README.md) |
+| `rpi-server` | 纯注入传输无关 `ServerCore` + `bootstrap`（`HostConfig` → `ServerHost` 装配）+ `http`（REST / SSE / Unix Socket / OpenAPI 3.1） | `ServerCore`、`ServerHost`、`assemble_from_host_config`、`BootstrapOverrides`、`HttpServer`、`PolicyCeiling`、`ModelRegistry` | [rpi-server README](../crates/rpi-server/README.md) |
 | `rpi-client` | 官方 Rust SDK 与双传输客户端（TCP / Unix Socket / SSE 自动重连 / 嵌入式零网络直调） | `RpiClient`、`Client`、`HttpClient`、`LocalClient`、`Endpoint`、`ClientEventStream`、`ClientError` | [rpi-client README](../crates/rpi-client/README.md) |
 | `rpi-cli` | 极简纯客户端命令行入口（唯一主动触发配置发现的入口）：`rpi`（全屏 TUI）、`rpi resume`、`rpi attach`、`rpi run`、`rpi serve`、`rpi session`、`rpi doctor` | 依赖 `rpi-protocol`、`rpi-policy`、`rpi-config`、`rpi-client`、`rpi-server` | [apps/rpi-cli README](../apps/rpi-cli/README.md) |
 
@@ -131,7 +131,7 @@ RpiClient (LocalClient / HttpClient) 提交 StartRunRequest
 | 完整历史、不可变对话树、活动游标（`checkout`）、压缩摘要、JSONL 写锁与恢复 | `rpi-harness` Session Owner |
 | 未加载会话只读扫描、分页投影与 `fork` | `rpi-harness` `SessionStore` |
 | 单次 Run 的工作上下文、四阶段循环、步数计数与步内重试 | `rpi-agent` `Agent`（Run 结束后释放） |
-| 多模型凭证隔离、跨会话审批索引、幂等表、SSE 回放、空闲卸载与 3 层 `config.toml` 加载 | `rpi-server` `ServerCore` / `ServerHost` |
+| 多模型凭证隔离、跨会话审批索引、幂等表、SSE 回放、空闲卸载与按会话工作区配置解析 | `rpi-server` `ServerCore` / `ServerHost` |
 | 统一客户端抽象、TCP/Unix Socket 传输与 SSE `Last-Event-ID` 断线重连 | `rpi-client` `Client` |
 
 - **Schema v3 持久化与恢复**：JSONL 仅读写 `SCHEMA_VERSION = 3`（拒绝旧版本日志）。损坏尾行先备份再截断，中部损坏拒绝可写打开；恢复时未结算 Run 标记为 `incomplete (interrupted)`，未决审批标记为 `expired`，未配对工具补中断错误，绝不自动重放工具或 hooks。
@@ -162,7 +162,7 @@ RpiClient (LocalClient / HttpClient) 提交 StartRunRequest
 | [`crates/rpi-harness/src/session/owner.rs`](../crates/rpi-harness/src/session/owner.rs) | Session Owner 事件循环、事实提交、审批屏障与运行控制 |
 | [`crates/rpi-harness/src/store.rs`](../crates/rpi-harness/src/store.rs) | 无锁只读 `SessionStore` 与 `fork_session` |
 | [`crates/rpi-server/src/core/mod.rs`](../crates/rpi-server/src/core/mod.rs) | 传输无关 `ServerCore` 业务编排 |
-| [`crates/rpi-server/src/bootstrap.rs`](../crates/rpi-server/src/bootstrap.rs) | 统一 3 层 `config.toml` 加载器、`${ENV_VAR}` 展开与 `ServerHost` 生命周期 |
+| [`crates/rpi-server/src/bootstrap.rs`](../crates/rpi-server/src/bootstrap.rs) | 纯注入 `HostConfig` 装配、`${ENV_VAR}` 展开与 `ServerHost` 生命周期 |
 | [`crates/rpi-server/src/http/mod.rs`](../crates/rpi-server/src/http/mod.rs) | `axum` HTTP REST / SSE / Unix Socket 与 OpenAPI 3.1 |
 | [`crates/rpi-client/src/lib.rs`](../crates/rpi-client/src/lib.rs) | `RpiClient` trait、`Client` 句柄、`LocalClient` 与 `HttpClient` |
 | [`apps/rpi-cli/src/main.rs`](../apps/rpi-cli/src/main.rs) | `rpi` 五大正交命令行入口（TUI / `run` / `attach` / `serve` / `session`） |

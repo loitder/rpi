@@ -4,7 +4,7 @@ use crate::{
     args::{DoctorArgs, DoctorCheckArgs, DoctorCommand},
     error::CliError,
 };
-use rpi_config::{LoadedConfig, RedactedConfigView, WorkspaceTrustStore};
+use rpi_config::{HostConfig, RedactedConfigView, WorkspaceStore};
 use rpi_policy::{
     ActionNormalizer, CliPolicyArgs, DefaultActionNormalizer, DefaultPolicyEngine,
     EvaluationResult, NormalizeContext, PermissionMode, PermissionsDiagnosticView, PolicyEngine,
@@ -36,11 +36,11 @@ pub(crate) fn run(args: DoctorArgs) -> anyhow::Result<ExitCode> {
         sandbox_mode: args.sandbox.map(Into::into),
         inline_rules: Vec::new(),
     };
-    let loaded =
-        LoadedConfig::discover_and_load(args.config.as_deref(), &cwd, trust, &cli_overrides)?;
-    let config_view = loaded.redacted_view();
+    let host = HostConfig::discover_and_load(args.config.as_deref())?;
+    let resolved = host.resolve_workspace(&cwd, trust, &cli_overrides)?;
+    let config_view = host.redacted_view(&resolved);
 
-    let snapshot = &loaded.policy_snapshot;
+    let snapshot = &resolved.snapshot;
     let effective_mode = args.mode.map(Into::into).unwrap_or(snapshot.default_mode);
     let effective_sandbox = effective_sandbox(
         effective_mode,
@@ -64,20 +64,14 @@ pub(crate) fn run(args: DoctorArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-pub(crate) fn load_host_config(
-    explicit: Option<&std::path::Path>,
-    cwd: &std::path::Path,
-) -> anyhow::Result<LoadedConfig> {
-    let trust = resolve_trust(cwd, false, false);
-    let loaded = LoadedConfig::discover_and_load(explicit, cwd, trust, &CliPolicyArgs::default())?;
-    if loaded.loaded_files.is_empty() {
+pub(crate) fn load_host_config(explicit: Option<&std::path::Path>) -> anyhow::Result<HostConfig> {
+    let host = HostConfig::discover_and_load(explicit)?;
+    if host.loaded_files.is_empty() {
         anyhow::bail!(
-            "no `config.toml` found (checked ~/.rpi/config.toml, -c/--config or RPI_CONFIG, {}/.rpi/config.toml, and {}/.rpi/config.local.toml)",
-            cwd.display(),
-            cwd.display()
+            "no host `config.toml` found (checked ~/.rpi/config.toml and -c/--config or RPI_CONFIG)"
         );
     }
-    Ok(loaded)
+    Ok(host)
 }
 
 pub(crate) fn resolve_trust(cwd: &std::path::Path, trust: bool, untrusted: bool) -> WorkspaceTrust {
@@ -87,7 +81,7 @@ pub(crate) fn resolve_trust(cwd: &std::path::Path, trust: bool, untrusted: bool)
     if untrusted {
         return WorkspaceTrust::Untrusted;
     }
-    WorkspaceTrustStore::new()
+    WorkspaceStore::discover()
         .ok()
         .map_or(WorkspaceTrust::Untrusted, |store| store.trust_for(cwd))
 }
@@ -125,6 +119,12 @@ fn write_doctor_report(
         writeln!(out, "Skipped Untrusted:")?;
         for path in &config.skipped_untrusted {
             writeln!(out, "  ! {path}")?;
+        }
+    }
+    if !config.warnings.is_empty() {
+        writeln!(out, "Config Warnings:")?;
+        for warn in &config.warnings {
+            writeln!(out, "  ! {warn}")?;
         }
     }
 
@@ -263,9 +263,9 @@ fn run_check(args: DoctorCheckArgs) -> anyhow::Result<ExitCode> {
         inline_rules: Vec::new(),
     };
 
-    let loaded =
-        LoadedConfig::discover_and_load(args.config.as_deref(), &cwd, trust_state, &cli_overrides)?;
-    let snapshot = loaded.policy_snapshot;
+    let host = HostConfig::discover_and_load(args.config.as_deref())?;
+    let resolved = host.resolve_workspace(&cwd, trust_state, &cli_overrides)?;
+    let snapshot = resolved.snapshot;
 
     let effective_mode = args.mode.map(Into::into).unwrap_or(snapshot.default_mode);
     let effective_sandbox = effective_sandbox(

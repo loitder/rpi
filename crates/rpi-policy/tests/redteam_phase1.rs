@@ -72,8 +72,8 @@ fn redteam_user_deny_overrides_local_cli_allow_and_full_access() {
         },
     };
     let local_layer = PolicyLayer {
-        tier: ConfigTier::ProjectLocal,
-        source: ws.join(".rpi/config.local.toml"),
+        tier: ConfigTier::WorkspaceLocal,
+        source: ws.join("workspaces.toml"),
         file: PolicyFile {
             permissions: PermissionsSection {
                 mode: None,
@@ -154,8 +154,8 @@ fn redteam_same_tier_same_priority_ask_beats_allow() {
     fs::create_dir_all(&ws).unwrap();
 
     let local_layer = PolicyLayer {
-        tier: ConfigTier::ProjectLocal,
-        source: ws.join(".rpi/config.local.toml"),
+        tier: ConfigTier::WorkspaceLocal,
+        source: ws.join("workspaces.toml"),
         file: PolicyFile {
             permissions: PermissionsSection {
                 mode: None,
@@ -420,7 +420,7 @@ fn redteam_path_traversal_symlinks_dangling_and_sibling_prefix() {
     let mut snapshot = PolicySnapshot_with_secret_deny(&ws, &fake_home);
     snapshot.rules.push(
         CompiledRule::from_config(
-            ConfigTier::ProjectLocal,
+            ConfigTier::WorkspaceLocal,
             &RuleConfig {
                 id: "allow-ws-reads".into(),
                 effect: PolicyDecision::Allow,
@@ -646,7 +646,7 @@ fn redteam_shell_bypass_matrix_never_allows_evasion() {
     let mut snapshot = PolicySnapshot_with_secret_deny(&ws, &fake_home);
     snapshot.rules.push(
         CompiledRule::from_config(
-            ConfigTier::ProjectLocal,
+            ConfigTier::WorkspaceLocal,
             &RuleConfig {
                 id: "allow-safe-cli".into(),
                 effect: PolicyDecision::Allow,

@@ -1581,20 +1581,9 @@ tool = "write"
             json!({"choices":[{"index":0,"delta":{"content":"All done."},"finish_reason":"stop"}]}),
         ]);
         let cfg = write_test_config(root.path(), &base_url);
-        let loaded = rpi_config::LoadedConfig::load(
-            &rpi_config::ConfigPaths {
-                explicit: Some(cfg),
-                project_shared: Some(root.path().join(".rpi/config.toml")),
-                project_local: Some(root.path().join(".rpi/config.local.toml")),
-                ..Default::default()
-            },
-            root.path(),
-            rpi_policy::WorkspaceTrust::Untrusted,
-            &rpi_policy::CliPolicyArgs::default(),
-        )
-        .unwrap();
-        let host = ServerHost::from_loaded(
-            loaded,
+        let host_cfg = rpi_config::HostConfig::load(None, Some(&cfg)).unwrap();
+        let host = ServerHost::from_host_config(
+            host_cfg,
             BootstrapOverrides {
                 cwd: Some(root.path().to_path_buf()),
                 session_dir: Some(root.path().join("sessions")),
@@ -1727,20 +1716,9 @@ tool = "write"
         });
 
         let cfg = write_test_config(root.path(), &base_url);
-        let loaded = rpi_config::LoadedConfig::load(
-            &rpi_config::ConfigPaths {
-                explicit: Some(cfg),
-                project_shared: Some(root.path().join(".rpi/config.toml")),
-                project_local: Some(root.path().join(".rpi/config.local.toml")),
-                ..Default::default()
-            },
-            root.path(),
-            rpi_policy::WorkspaceTrust::Untrusted,
-            &rpi_policy::CliPolicyArgs::default(),
-        )
-        .unwrap();
-        let host = ServerHost::from_loaded(
-            loaded,
+        let host_cfg = rpi_config::HostConfig::load(None, Some(&cfg)).unwrap();
+        let host = ServerHost::from_host_config(
+            host_cfg,
             BootstrapOverrides {
                 cwd: Some(root.path().to_path_buf()),
                 session_dir: Some(root.path().join("sessions")),

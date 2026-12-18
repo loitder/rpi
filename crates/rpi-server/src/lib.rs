@@ -6,7 +6,7 @@
 //! touching `rpi-harness`, `rpi-agent`, or `rpi-ai`.
 //!
 //! All configuration discovery and TOML parsing live exclusively in `rpi-config`; [`bootstrap`]
-//! only assembles an already-loaded [`rpi_config::LoadedConfig`] into runtime objects.
+//! only assembles an already-loaded [`rpi_config::HostConfig`] into runtime objects.
 
 pub mod bootstrap;
 pub mod config;
@@ -14,7 +14,7 @@ pub mod core;
 pub mod error;
 pub mod http;
 
-pub use bootstrap::{BootstrapOverrides, ServerHost, assemble_from_loaded};
+pub use bootstrap::{BootstrapOverrides, ServerHost, assemble_from_host_config};
 pub use config::{
     AuthConfig, AuthToken, DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_EVENT_REPLAY_CAPACITY,
     DEFAULT_IDLE_SWEEP_INTERVAL, DEFAULT_LISTEN_PORT, DEFAULT_MAX_STEPS, IdleUnloadConfig,

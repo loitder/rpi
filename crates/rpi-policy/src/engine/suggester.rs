@@ -18,7 +18,7 @@ pub enum ApprovalOption {
         /// Rule draft to install into [`crate::SessionRuleStore`].
         rule: RuleDraft,
     },
-    /// Persist a matching allow rule to disk (`.rpi/config.local.toml` or `~/.rpi/config.toml`).
+    /// Persist a matching allow rule to disk (`$RPI_HOME/workspaces.toml` or `$RPI_HOME/config.toml`).
     AllowAlways {
         /// Rule draft to persist atomically.
         rule: RuleDraft,
@@ -207,7 +207,7 @@ impl RuleSuggester {
             if can_allow_always {
                 allowed_options.push(ApprovalOption::AllowAlways {
                     rule: draft.clone(),
-                    scope: PersistScope::ProjectLocal,
+                    scope: PersistScope::WorkspaceLocal,
                 });
             }
         }
@@ -216,7 +216,7 @@ impl RuleSuggester {
         if let Some(deny) = deny_draft {
             allowed_options.push(ApprovalOption::DenyAlways {
                 rule: deny,
-                scope: PersistScope::ProjectLocal,
+                scope: PersistScope::WorkspaceLocal,
             });
         }
 
