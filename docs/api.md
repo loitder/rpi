@@ -96,7 +96,7 @@ idle_unload_seconds = 3600
 
 ## 3. 监听、鉴权与安全边界
 
-- **监听地址**：`--listen 127.0.0.1:4096`（默认）、`--listen unix:///tmp/rpi.sock`（检测活跃监听避免误删，清理失效残余文件，绑定后立即 `chmod 0600`，退出时删除）、`--listen 0.0.0.0:4096`。
+- **监听地址**：`--listen 127.0.0.1:4096`（默认）、`--listen unix:///tmp/rpi.sock`（检测活跃监听避免误删，清理失效残余文件，绑定后立即 `chmod 0600`，退出时删除）、`--listen 0.0.0.0:4096`；可配合 `--pid-file <PATH>` 写入 PID/版本元数据并在优雅退出时自动清理（本机共享 Daemon 默认监听 `unix://$RPI_HOME/run/rpi.sock`，通过 `rpi daemon {status|start|stop|restart|logs}` 管理）。
 - **认证**：配置 `--token`（或 `RPI_SERVER_TOKEN` / `config.toml` `server.token`）时，`/v1/*` 与 `/openapi.json` 要求 `Authorization: Bearer <token>`（常量时间比对），`/healthz` 与 `/readyz` 保持开放供探针检查。**非 loopback TCP 监听强制要求有效 Token**，缺失时拒绝启动。
 - **浏览器 Origin 校验**：存在 `Origin` 请求头时严格校验同源或 `--allowed-origins` 白名单，非法来源返回 `403 forbidden`。
 - **目录与策略上限**：

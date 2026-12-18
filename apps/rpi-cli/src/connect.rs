@@ -6,7 +6,11 @@ use crate::{
     error::CliError,
 };
 use anyhow::{Context, bail};
-use rpi_client::{Client, ListSessionsQuery};
+use rpi_client::{
+    Client, ListSessionsQuery,
+    daemon::{DEFAULT_IDLE_UNLOAD_SECONDS, DaemonSpec, connect_or_spawn},
+};
+use rpi_config::RpiHome;
 use rpi_protocol::{
     ArchivedFilter, CreateSessionRequest, ModelOptionsPatch, OpenSessionRequest, PermissionModeDto,
     PermissionsConfigDto, Session, SessionId,
@@ -60,13 +64,55 @@ pub(crate) fn resolve_cwd(explicit: Option<&Path>) -> anyhow::Result<PathBuf> {
     Ok(raw.canonicalize().unwrap_or(raw))
 }
 
-/// Starts a local in-process embedded [`ServerHost`] backed by unified `config.toml` layers.
+/// Builds the canonical [`DaemonSpec`] from `$RPI_HOME` and the current `rpi` binary path.
+pub(crate) fn default_daemon_spec() -> anyhow::Result<DaemonSpec> {
+    let home = RpiHome::discover()
+        .context("could not resolve $RPI_HOME or $HOME for the local rpi daemon")?;
+    let binary = std::env::current_exe().context("resolving current `rpi` executable path")?;
+    Ok(DaemonSpec {
+        binary,
+        socket: home.daemon_socket(),
+        lock: home.daemon_lock(),
+        pid: home.daemon_pid(),
+        log: home.daemon_log(),
+        idle_unload_seconds: Some(DEFAULT_IDLE_UNLOAD_SECONDS),
+        allow_full_access: true,
+    })
+}
+
+/// Resolves the default local daemon Unix socket endpoint (`unix://$RPI_HOME/run/rpi.sock`).
+pub(crate) fn default_daemon_endpoint() -> anyhow::Result<String> {
+    let home = RpiHome::discover()
+        .context("could not resolve $RPI_HOME or $HOME for default daemon socket")?;
+    Ok(home.daemon_socket_endpoint())
+}
+
+/// Connects to the shared local daemon by default, or starts an in-process embedded [`ServerHost`]
+/// when `--embedded` is explicitly requested.
 ///
-/// Local embedded sessions default `allow_full_access = true` so the local user can opt into
-/// `Full Access` from `/permissions` or `--mode full-access`; remote `rpi serve` daemons keep
-/// `allow_full_access = false` unless explicitly opted in.
+/// Passing `-c/--config` or `--session-dir` without `--embedded` fails closed instead of silently
+/// ignoring overrides against an already-running daemon.
 pub(crate) async fn connect_local(args: &LocalHostArgs) -> anyhow::Result<ConnectedClient> {
     let cwd = resolve_cwd(args.cwd.as_deref())?;
+    if !args.embedded {
+        if args.config.is_some() || args.session_dir.is_some() {
+            return Err(CliError::invalid_arg(
+                "`-c/--config` and `--session-dir` require `--embedded` (for daemon config changes, edit `$RPI_HOME/config.toml` and run `rpi daemon restart`)",
+            )
+            .into());
+        }
+        let spec = default_daemon_spec()?;
+        let client = connect_or_spawn(&spec)
+            .await
+            .with_context(|| format!("connecting to local daemon at {}", spec.socket.display()))?;
+        return Ok(ConnectedClient {
+            client,
+            host: None,
+            label: "daemon".into(),
+            cwd,
+        });
+    }
+
     let overrides = BootstrapOverrides {
         cwd: Some(cwd.clone()),
         session_dir: args.session_dir.clone(),
@@ -83,13 +129,13 @@ pub(crate) async fn connect_local(args: &LocalHostArgs) -> anyhow::Result<Connec
     Ok(ConnectedClient {
         client,
         host: Some(host),
-        label: "local".into(),
+        label: "embedded".into(),
         cwd,
     })
 }
 
-/// Connects to a remote `rpi-server` when `--attach` / `RPI_SERVER` is set, or starts a local
-/// embedded [`ServerHost`] otherwise.
+/// Connects to a remote `rpi-server` when `--attach` / `RPI_SERVER` is set, or uses the local
+/// daemon / embedded host according to `args.local`.
 pub(crate) async fn connect_target(args: &TargetArgs) -> anyhow::Result<ConnectedClient> {
     if let Some(target) = args.attach.as_deref() {
         return connect_remote(target, args.token.clone(), args.local.cwd.as_deref());

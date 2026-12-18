@@ -22,7 +22,7 @@
 
 `rpi` 将交互式终端体验与清晰的控制面架构结合在一起——既可以直接装 CLI 当日常编程助手，也能按需拆解嵌入自己的应用与 CI 流水线：
 
-- **一套内核，三种形态**：默认单进程零端口嵌入式运行（`rpi`）；一键拉起常驻控制面并通过 HTTP/SSE 或 Unix Socket 远程挂载（`rpi serve` + `rpi attach`）；也可无头接入管道与 CI（`git diff | rpi run --json`）。三种形态共享同一 `ServerCore`，领域状态、事件流与错误码语义一致。
+- **一套内核，全端统一控制面（Daemon-First）**：默认自动拉起并复用本机共享后台 Daemon（`unix://$RPI_HOME/run/rpi.sock`），CLI、桌面端与多终端共享同一 `ServerCore` 无锁冲突；需单进程隔离时传 `--embedded`；也支持 `rpi serve` + `rpi attach` 远程挂载与 `git diff | rpi run --json` 无头管道。
 - **纵深安全与可审计策略**：内置递归下降 **Shell AST 解析器**（拆解复合命令、重定向与包装器）+ 符号链接祖先校验 + **macOS Seatbelt / Linux `bwrap` OS 级硬沙箱** + `Deny > Ask > Allow` 确定性策略引擎。无交互通道默认 **Fail-Closed**，并支持离线策略推演与完整决策追踪（`rpi doctor check`）。
 - **Git 风格的不可变会话树**：基于 JSONL Schema v3 持久化，所有状态先 `sync_data` 落盘再推进副作用，崩溃自动恢复且不重放工具；只读查询与 `fork` 零锁解耦；随时 `/tree` 查看、`/checkout` 切分支、`/compact` 压缩上下文。
 - **模型无关，会话中无缝切换**：流式优先适配 OpenAI Chat（兼容 DeepSeek / vLLM 等）与 Anthropic Messages（原生保留 Thinking 签名与预算控制），支持会话中途 `/model` 原子切换模型并自动做跨协议上下文转换。
@@ -34,8 +34,9 @@
 
 | 形态 | 典型命令 | 运行方式 | 适用场景 |
 | --- | --- | --- | --- |
-| **本地嵌入式（Embedded）** | `rpi` / `rpi resume` | 单进程、零监听端口，进程内直调 `ServerCore` | 日常终端开发，秒启秒用，退出时优雅收尾 |
-| **常驻服务 + 瘦客户端** | `rpi serve` + `rpi attach` | HTTP REST + SSE（TCP 或 `unix://` Socket，支持 `Last-Event-ID` 断线重连） | 长耗时后台任务、远程开发机、多端接入；退出 TUI **不中断** 服务端 Run |
+| **本机共享 Daemon（默认）** | `rpi` / `rpi resume` / `rpi daemon` | 自动复用或拉起 `unix://$RPI_HOME/run/rpi.sock` 后台服务（`0600` 权限），多终端与桌面端实时同步 | 日常多会话开发，退出客户端 **不中断** 后台 Run |
+| **本地嵌入式（`--embedded`）** | `rpi --embedded` / `rpi run --embedded` | 单进程、零监听端口，进程内直调 `ServerCore` | CI 隔离、临时 `-c` 配置或 `--session-dir` 调试 |
+| **远程常驻服务 + 瘦客户端** | `rpi serve` + `rpi attach` | HTTP REST + SSE（TCP 或 `unix://` Socket，支持 `Last-Event-ID` 断线重连） | 远程开发机、容器与多端接入 |
 | **无头管道 & CI** | `git diff \| rpi run --json` | 单次执行，默认 `read-only` 沙箱与 Fail-Closed 审批，输出原生 `ServerEvent` NDJSON | 代码审查、自动化脚本、CI/CD 流水线 |
 
 ---
@@ -87,11 +88,16 @@ mode = "auto"
 ### 3. 开始使用
 
 ```sh
-# 交互式全屏 TUI（本地零端口嵌入式）
+# 交互式全屏 TUI（默认接入本机共享 Daemon；加 `--embedded` 切单进程嵌入式）
 rpi                                                # 新建会话
 rpi resume                                         # 续接当前目录最近会话
 rpi resume ses_... -m anthropic/claude-sonnet-4-5  # 恢复指定会话并切换模型
-rpi -c ./dev.toml                                  # 指定显式配置文件覆盖
+rpi --embedded -c ./dev.toml                       # 单进程嵌入式 + 显式配置覆盖
+
+# 本机共享 Daemon 生命周期管理
+rpi daemon status                                  # 查看本机 Daemon 状态、PID、协议版本与加载会话数
+rpi daemon restart                                 # 重启本机 Daemon（修改 ~/.rpi/config.toml 后生效）
+rpi daemon stop [--force] && rpi daemon logs -n 50
 
 # 无头模式 & Unix 管道（默认 --mode read-only，fail-closed）
 rpi run '总结当前仓库的核心架构'
@@ -101,6 +107,7 @@ rpi run --json '运行测试并汇报'                      # 输出原生 Serve
 # 常驻控制面 + 远程 / 本机挂载
 rpi serve                                          # 默认监听 127.0.0.1:4096
 rpi serve --listen unix:///tmp/rpi.sock            # Unix Socket（自动 0600 权限）
+rpi attach                                         # 省略 URL 默认挂载本机 Daemon Socket
 rpi attach http://127.0.0.1:4096                   # 挂载远程最近会话（无则新建；退出不中断后台 Run）
 rpi attach unix:///tmp/rpi.sock ses_...            # 直接挂载远程指定会话
 

@@ -3,7 +3,7 @@
 use crate::{
     args::{Args, SubCommand},
     connect::{self, SessionTarget},
-    doctor_cmd,
+    daemon_cmd, doctor_cmd,
     error::CliError,
     run, serve, session_cmd, tui,
 };
@@ -15,19 +15,30 @@ use std::{
 pub(crate) async fn run(args: Args) -> anyhow::Result<ExitCode> {
     match args.command {
         Some(SubCommand::Serve(serve_args)) => serve::run(serve_args).await,
+        Some(SubCommand::Daemon(daemon_args)) => daemon_cmd::run(daemon_args).await,
         Some(SubCommand::Run(run_args)) => run::run(run_args).await,
         Some(SubCommand::Session(session_args)) => session_cmd::run(session_args).await,
         Some(SubCommand::Doctor(doctor_args)) => doctor_cmd::run(doctor_args),
         Some(SubCommand::Attach(attach_args)) => {
             ensure_terminal()?;
-            let conn = connect::connect_remote(
-                &attach_args.target,
-                attach_args.token,
-                attach_args.cwd.as_deref(),
-            )?;
+            let (endpoint, session_id) = match (attach_args.target, attach_args.session_id) {
+                (Some(raw), None) if raw.starts_with("ses_") && !raw.contains("://") => {
+                    if attach_args.new_session {
+                        return Err(CliError::invalid_arg(
+                            "cannot combine a session ID with `--new`",
+                        )
+                        .into());
+                    }
+                    (connect::default_daemon_endpoint()?, Some(raw))
+                }
+                (Some(url), sid) => (url, sid),
+                (None, sid) => (connect::default_daemon_endpoint()?, sid),
+            };
+            let conn =
+                connect::connect_remote(&endpoint, attach_args.token, attach_args.cwd.as_deref())?;
             let target = if attach_args.new_session {
                 SessionTarget::CreateNew
-            } else if let Some(id) = attach_args.session_id.as_deref() {
+            } else if let Some(id) = session_id.as_deref() {
                 SessionTarget::OpenId(id)
             } else {
                 SessionTarget::AttachLatestOrCreate

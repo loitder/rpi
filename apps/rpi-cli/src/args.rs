@@ -11,7 +11,7 @@ use std::path::PathBuf;
     after_help = "Exit status: 0 completed, 1 failed, 2 invalid arguments, 130 cancelled.\nLocal tools run with your user permissions unless an OS sandbox is active."
 )]
 pub(crate) struct Args {
-    /// Subcommand (`resume`, `attach`, `run`, `serve`, `session`, `doctor`)
+    /// Subcommand (`resume`, `attach`, `run`, `serve`, `daemon`, `session`, `doctor`)
     #[command(subcommand)]
     pub command: Option<SubCommand>,
     /// Local host options (used when starting a fresh local TUI session)
@@ -33,37 +33,48 @@ pub(crate) enum SubCommand {
     Run(RunSubcommand),
     /// Start the unified HTTP REST + SSE control-plane server or export its OpenAPI 3.1 contract
     Serve(ServeArgs),
+    /// Manage the shared local `rpi` background daemon (`status`, `start`, `stop`, `restart`, `logs`)
+    Daemon(DaemonArgs),
     /// Manage persisted and loaded sessions
     Session(SessionSubcommand),
     /// Inspect effective configuration, sandbox status, and policy rules (`doctor check` dry-runs policies)
     Doctor(DoctorArgs),
 }
 
-/// Local embedded-host options (never mixed with remote connection flags on TUI entrypoints).
+/// Local daemon / embedded-host options (never mixed with remote connection flags on TUI entrypoints).
 #[derive(Debug, Clone, Default, clap::Args)]
 pub(crate) struct LocalHostArgs {
-    /// Path to `config.toml` configuration override (local embedded mode only)
+    /// Run an isolated in-process server instead of connecting to the shared local daemon
+    #[arg(long)]
+    pub embedded: bool,
+    /// Path to `config.toml` configuration override (requires `--embedded`)
     #[arg(short = 'c', long, env = "RPI_CONFIG")]
     pub config: Option<PathBuf>,
     /// Working directory for sessions (default: current directory)
     #[arg(short = 'C', long)]
     pub cwd: Option<PathBuf>,
-    /// Persisted session log directory (local embedded mode only; default: `$RPI_HOME/sessions`, i.e. `~/.rpi/sessions`)
+    /// Persisted session log directory (requires `--embedded`; default: `$RPI_HOME/sessions`, i.e. `~/.rpi/sessions`)
     #[arg(long)]
     pub session_dir: Option<PathBuf>,
 }
 
-/// Target selection for non-TUI commands (`rpi run` and `rpi session`): local embedded by default,
-/// or remote when `--attach <URL>` / `RPI_SERVER` is provided.
+/// Target selection for non-TUI commands (`rpi run` and `rpi session`): shared local daemon by
+/// default, in-process with `--embedded`, or remote when `--attach <URL>` / `RPI_SERVER` is set.
 #[derive(Debug, Clone, Default, clap::Args)]
 pub(crate) struct TargetArgs {
-    /// Remote `rpi-server` endpoint (`http://`, `https://`, or `unix://`); local embedded when omitted
-    #[arg(long, env = "RPI_SERVER", value_name = "URL", value_parser = nonblank)]
+    /// Remote `rpi-server` endpoint (`http://`, `https://`, or `unix://`); defaults to local daemon when omitted
+    #[arg(
+        long,
+        env = "RPI_SERVER",
+        value_name = "URL",
+        value_parser = nonblank,
+        conflicts_with = "embedded"
+    )]
     pub attach: Option<String>,
     /// Bearer token for authenticating with `--attach`
     #[arg(long, env = "RPI_SERVER_TOKEN", value_parser = nonblank)]
     pub token: Option<String>,
-    /// Local host options (ignored for host bootstrap when `--attach` is set, except `-C/--cwd`)
+    /// Local host options (`--embedded`, `-c/--config`, `-C/--cwd`, `--session-dir`)
     #[command(flatten)]
     pub local: LocalHostArgs,
 }
@@ -97,13 +108,13 @@ pub(crate) struct ResumeArgs {
     pub options: RunOptionsArgs,
 }
 
-/// Arguments for `rpi attach <URL> [SESSION_ID]`.
+/// Arguments for `rpi attach [URL] [SESSION_ID]`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct AttachArgs {
-    /// Remote `rpi-server` endpoint (`http://`, `https://`, or `unix://`)
+    /// Server endpoint (`http://`, `https://`, or `unix://`); defaults to local daemon socket when omitted
     #[arg(value_name = "URL", value_parser = nonblank)]
-    pub target: String,
-    /// Specific remote session ID (`ses_*`) to attach to; defaults to latest session in cwd (or creates one)
+    pub target: Option<String>,
+    /// Specific session ID (`ses_*`) to attach to; defaults to latest session in cwd (or creates one)
     #[arg(
         value_name = "SESSION_ID",
         value_parser = nonblank,
@@ -176,6 +187,57 @@ pub(crate) struct ServeArgs {
     /// Allow clients to request `full_access` permission mode
     #[arg(long)]
     pub allow_full_access: bool,
+    /// Write daemon PID and version JSON metadata to PATH on startup and remove on graceful exit
+    #[arg(long, value_name = "PATH")]
+    pub pid_file: Option<PathBuf>,
+}
+
+/// Arguments for `rpi daemon`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct DaemonArgs {
+    #[command(subcommand)]
+    pub action: DaemonAction,
+}
+
+/// Local background daemon management subcommands under `rpi daemon`.
+#[derive(Debug, Subcommand)]
+pub(crate) enum DaemonAction {
+    /// Show local daemon status, PID, socket, protocol version, and loaded sessions
+    Status {
+        /// Emit raw `DaemonStatus` JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start the local daemon if it is not already running (idempotent)
+    Start {
+        /// Emit raw `DaemonStatus` JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop the local daemon (refuses when runs are active unless `--force` is passed)
+    Stop {
+        /// Force stop even when sessions have active runs
+        #[arg(long)]
+        force: bool,
+        /// Emit raw `StopDaemonOutcome` JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restart the local daemon
+    Restart {
+        /// Force stop even when sessions have active runs
+        #[arg(long)]
+        force: bool,
+        /// Emit raw `DaemonStatus` JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show trailing lines from `$RPI_HOME/run/daemon.log`
+    Logs {
+        /// Number of trailing lines to print
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: usize,
+    },
 }
 
 /// Utility subcommands under `rpi serve`.
@@ -500,10 +562,37 @@ mod tests {
         let Some(SubCommand::Attach(attach)) = attach.command else {
             panic!("expected attach subcommand");
         };
-        assert_eq!(attach.target, "unix:///tmp/rpi.sock");
+        assert_eq!(attach.target.as_deref(), Some("unix:///tmp/rpi.sock"));
         assert_eq!(attach.session_id.as_deref(), Some("ses_01"));
         assert!(!attach.new_session);
         assert_eq!(attach.token.as_deref(), Some("tok"));
+
+        let attach_default = Args::try_parse_from(["rpi", "attach"]).unwrap();
+        let Some(SubCommand::Attach(attach_default)) = attach_default.command else {
+            panic!("expected attach subcommand");
+        };
+        assert!(attach_default.target.is_none());
+        assert!(attach_default.session_id.is_none());
+
+        let daemon_restart =
+            Args::try_parse_from(["rpi", "daemon", "restart", "--force", "--json"]).unwrap();
+        assert!(matches!(
+            daemon_restart.command,
+            Some(SubCommand::Daemon(DaemonArgs {
+                action: DaemonAction::Restart {
+                    force: true,
+                    json: true
+                }
+            }))
+        ));
+
+        let daemon_logs = Args::try_parse_from(["rpi", "daemon", "logs", "-n", "25"]).unwrap();
+        assert!(matches!(
+            daemon_logs.command,
+            Some(SubCommand::Daemon(DaemonArgs {
+                action: DaemonAction::Logs { lines: 25 }
+            }))
+        ));
 
         let attach_new =
             Args::try_parse_from(["rpi", "attach", "http://127.0.0.1:4096", "--new"]).unwrap();
@@ -699,6 +788,20 @@ mod tests {
             vec!["--server", "http://127.0.0.1:4096"],
             vec!["--approval", "auto"],
             vec!["run", "--continue", "hi"],
+            vec![
+                "run",
+                "--attach",
+                "http://127.0.0.1:4096",
+                "--embedded",
+                "hi",
+            ],
+            vec![
+                "session",
+                "--attach",
+                "http://127.0.0.1:4096",
+                "--embedded",
+                "ls",
+            ],
             vec!["run", "--server", "http://127.0.0.1:4096", "hi"],
             vec!["run", "--approval", "full-access", "hi"],
             vec!["attach", "http://127.0.0.1:4096", "ses_01", "--new"],

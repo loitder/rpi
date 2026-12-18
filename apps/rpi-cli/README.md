@@ -1,35 +1,44 @@
 # rpi CLI
 
-`rpi` 是基于统一控制面（`rpi-client` + `rpi-protocol`）的极简命令行前端与服务入口，支持 **本地 Embedded（零端口单进程）**、**常驻控制面（`rpi serve`）** 与 **远程瘦客户端挂载（`rpi attach`）** 三种正交部署形态。
+`rpi` 是基于统一控制面（`rpi-client` + `rpi-protocol`）的极简命令行前端与服务入口，默认采用 **Daemon-First**（自动复用或拉起本机 `unix://$RPI_HOME/run/rpi.sock`），并正交支持 **单进程嵌入式（`--embedded`）**、**常驻控制面（`rpi serve`）** 与 **瘦客户端挂载（`rpi attach`）**。
 
 ## 正交命令入口
 
 ```sh
-# 1. 本地交互全屏 TUI（单进程零端口嵌入式）
+# 1. 交互全屏 TUI（默认 Daemon-First；传 `--embedded` 切入单进程零端口嵌入式）
 rpi                                                               # 新建会话进入 TUI
-rpi -c ./dev.toml -m anthropic/claude-sonnet-4-5                  # 指定配置与模型启动
+rpi --embedded -c ./dev.toml -m anthropic/claude-sonnet-4-5       # 显式嵌入式 + 指定配置覆盖
 rpi resume                                                        # 续接当前目录最近会话
 rpi resume ses_... -m anthropic/claude-sonnet-4-5 --reasoning medium
 
-# 2. 挂载远程常驻服务进入全屏 TUI（支持 http:// / https:// / unix://）
+# 2. 挂载本机 Daemon 或远程常驻服务进入全屏 TUI（支持 http:// / https:// / unix://）
+rpi attach                                                        # 省略 URL 默认附着 unix://$RPI_HOME/run/rpi.sock
 rpi attach http://127.0.0.1:4096                                  # 默认续接最近会话（无则新建）
 rpi attach unix:///tmp/rpi.sock ses_...                           # 直接挂载远程指定会话
 rpi attach http://127.0.0.1:4096 --new                            # 在远端强制新建会话
 
-# 3. 无头单次执行（CI / 脚本 / 管道；默认 --mode read-only，fail-closed）
+# 3. 本机共享 Daemon 生命周期管理
+rpi daemon status [--json]                                        # 查看状态、PID、协议版本、已加载会话与活跃 Run
+rpi daemon start [--json]                                         # 幂等预热本机 Daemon
+rpi daemon stop [--force] [--json]                                # 停止本机 Daemon（有活跃 Run 时需 --force）
+rpi daemon restart [--force] [--json]                             # 重启本机 Daemon
+rpi daemon logs [-n 50]                                           # 查看 $RPI_HOME/run/daemon.log 尾部日志
+
+# 4. 无头单次执行（CI / 脚本 / 管道；默认 --mode read-only，fail-closed）
 rpi run '总结当前仓库结构'
 git diff | rpi run '审查这次变更'                                  # 从 stdin 读取上下文或传 `-`
 rpi run --json '运行测试并汇报'                                    # 每行输出原生 rpi_protocol::ServerEvent
+rpi run --embedded -c ./ci.toml '隔离配置运行'
 rpi run --mode full-access -v '检查并修复单测'                      # -v 在 stderr 输出思考、工具与步用量
 rpi run --attach http://127.0.0.1:4096 --resume ses_... '继续排查'
 
-# 4. 启动统一控制面服务（HTTP REST + SSE + OpenAPI 3.1）与离线导出规范
+# 5. 启动统一控制面服务（HTTP REST + SSE + OpenAPI 3.1）与离线导出规范
 rpi serve                                                         # 默认 127.0.0.1:4096
-rpi serve --listen unix:///tmp/rpi.sock                           # 本机 Unix Socket（自动 0600 权限）
+rpi serve --listen unix:///tmp/rpi.sock --pid-file /tmp/rpi.pid   # 本机 Unix Socket（0600）+ PID 元数据文件
 rpi serve --listen 0.0.0.0:4096 --token "$RPI_SERVER_TOKEN" --allowed-roots "$(pwd)"
 rpi serve openapi --out openapi.json                              # 离线导出 OpenAPI 3.1 JSON
 
-# 5. 会话控制面管理（默认本地，传 --attach <URL> 连远端）
+# 6. 会话控制面管理（默认本机 Daemon，传 --embedded 单进程或 --attach <URL> 连远端）
 rpi session ls [-g|--global] [--all] [--json]                     # 列出当前工作区会话（-g 跨项目，--all 含归档）
 rpi session show <SESSION_ID> [--json]                            # 查看会话权威快照
 rpi session rename <SESSION_ID> <TITLE> [--json]                  # 重命名会话（支持未加载离线修改）
@@ -79,11 +88,12 @@ max_steps = 32
 
 | 参数组 | 适用入口 | 参数清单 |
 | --- | --- | --- |
-| **本地宿主** | `rpi`、`resume`、`run`、`session` | `-c, --config <FILE>`（`RPI_CONFIG`）、`-C, --cwd <DIR>`、`--session-dir <DIR>` |
-| **远程连接** | `attach`、`run`、`session` | `attach <URL> [SESSION_ID] [--new]`；`run`/`session` 使用 `--attach <URL>`（`RPI_SERVER`）；均支持 `--token <TOKEN>`（`RPI_SERVER_TOKEN`） |
+| **本地宿主** | `rpi`、`resume`、`run`、`session` | `--embedded`（切换单进程嵌入式）、`-C, --cwd <DIR>`；`-c, --config <FILE>`（`RPI_CONFIG`）与 `--session-dir <DIR>` 仅允许与 `--embedded` 配合使用（未传 `--embedded` 时 Fail-Closed 报错） |
+| **远程连接** | `attach`、`run`、`session` | `attach [URL] [SESSION_ID] [--new]`（省略 `URL` 默认连本机 Daemon Socket）；`run`/`session` 使用 `--attach <URL>`（`RPI_SERVER`，与 `--embedded` 互斥）；均支持 `--token <TOKEN>`（`RPI_SERVER_TOKEN`） |
 | **运行覆盖** | `rpi`、`resume`、`attach`、`run` | `-m, --model <PROVIDER/MODEL>`、`--mode <read-only\|auto\|full-access>`、`--reasoning <low\|medium\|high>`、`--max-steps <N>` |
 | **无头执行** | `run` | `[PROMPT]`（省略且 stdin 非 TTY 或传 `-` 时从 stdin 读取）、`--resume <SESSION_ID>`、`--json`（原生 `ServerEvent`）、`-v, --verbose` |
-| **服务端启动** | `serve` | `--listen <HOST:PORT\|unix:///PATH>`、`-c, --config <FILE>`、`-C, --cwd <DIR>`、`--session-dir <DIR>`、`--token <TOKEN>`、`--allowed-roots <DIR,...>`、`--allowed-origins <ORIGIN,...>`、`--idle-unload-seconds <N>`、`--allow-full-access` |
+| **服务端启动** | `serve` | `--listen <HOST:PORT\|unix:///PATH>`、`-c, --config <FILE>`、`-C, --cwd <DIR>`、`--session-dir <DIR>`、`--token <TOKEN>`、`--allowed-roots <DIR,...>`、`--allowed-origins <ORIGIN,...>`、`--idle-unload-seconds <N>`、`--allow-full-access`、`--pid-file <PATH>` |
+| **Daemon 管理** | `daemon` | `status [--json]`、`start [--json]`、`stop [--force] [--json]`、`restart [--force] [--json]`、`logs [-n 50]` |
 | **离线诊断** | `doctor`、`doctor check` | `-c, --config`、`-C, --cwd`、`--mode`、`--sandbox`、`--trust` / `--untrusted`、`--json`；`check` 额外支持 `--cmd`、`--tool`、`--path`、`--args`、`--sandbox-active` |
 
 - **环境变量**：`RPI_HOME`（默认 `~/.rpi`）、`RPI_CONFIG`、`RPI_SERVER`、`RPI_SERVER_TOKEN`。
@@ -130,6 +140,6 @@ TUI 完全由控制面 `ServerEvent` 驱动（支持 `stream.resync_required` �
 | `Ctrl+C` / `Ctrl+D` | 运行中取消并等待收尾；空闲时退出 |
 | **审批卡片中**：`↑`/`↓` + `Enter` 或 `1`/`2`/`3`、`e`、`Esc` | 选择 `allow_once` / `allow_session` / `deny`、`e` 填写拒绝理由、`Esc` 取消当前 Run |
 
-- **退出语义**：本地 Embedded 模式（`rpi` / `rpi resume`）退出时调用 `ServerHost::shutdown()` 优雅收尾本进程全部会话与 MCP 连接；远程 `rpi attach` 模式退出时仅断开客户端事件流，**不中断服务端上正在运行的 Run**（如需中止请先 `/cancel`）。
+- **退出语义**：显式 `--embedded` 模式退出时调用 `ServerHost::shutdown()` 优雅收尾本进程全部会话与 MCP 连接；默认本机 Daemon 与远程 `rpi attach` 模式退出时仅断开客户端事件流，**不中断后台正在运行的 Run**（如需中止请先 `/cancel`，如需停服执行 `rpi daemon stop`）。
 
 整体架构与权限审批契约见 [整体架构](../../docs/architecture.md)，完整 HTTP / SSE 与 `config.toml` 规范见 [控制面 API 与线协议规范](../../docs/api.md)。

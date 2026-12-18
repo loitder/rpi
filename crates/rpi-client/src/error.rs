@@ -1,6 +1,7 @@
 //! Centralized error types for `rpi-client`.
 
 use rpi_protocol::{ApiErrorBody, ErrorCode, ErrorType};
+use std::path::PathBuf;
 
 /// Unified client error returned by all [`crate::RpiClient`] implementations.
 ///
@@ -82,5 +83,68 @@ impl ClientError {
 impl From<ApiErrorBody> for ClientError {
     fn from(body: ApiErrorBody) -> Self {
         Self::Api(Box::new(body))
+    }
+}
+
+/// Errors produced while probing, spawning, or stopping a local `rpi serve` daemon.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum DaemonError {
+    /// A running daemon answered `/v1/info` with an incompatible wire protocol major version.
+    #[error(
+        "daemon protocol version mismatch: running `{running}`, expected `{expected}` (restart with `rpi daemon restart`)"
+    )]
+    VersionMismatch {
+        /// Protocol version advertised by the currently running daemon.
+        running: String,
+        /// Protocol major version expected by this client.
+        expected: String,
+    },
+    /// Filesystem failure while creating runtime directories, locking, or reading daemon state.
+    #[error("daemon filesystem error ({path}): {source}")]
+    Io {
+        /// Path involved in the failing filesystem operation.
+        path: PathBuf,
+        /// Underlying OS I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Failed to spawn the background `rpi serve` child process.
+    #[error("failed to spawn daemon binary `{binary}`: {source}")]
+    Spawn {
+        /// Executable path that failed to spawn.
+        binary: PathBuf,
+        /// Underlying OS spawn error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The spawned daemon exited before answering `/readyz`.
+    #[error("daemon exited before becoming ready ({status}){}", format_log_tail(.log_tail.as_deref()))]
+    ExitedEarly {
+        /// Human-readable child exit status.
+        status: String,
+        /// Tail lines captured from the daemon log file, if any.
+        log_tail: Option<String>,
+    },
+    /// Timed out waiting for the spawned daemon to answer `/readyz`.
+    #[error("timed out waiting for daemon at `{}` to become ready{}", .socket.display(), format_log_tail(.log_tail.as_deref()))]
+    StartupTimeout {
+        /// Unix domain socket path that never became ready.
+        socket: PathBuf,
+        /// Tail lines captured from the daemon log file, if any.
+        log_tail: Option<String>,
+    },
+    /// Failed to stop a running daemon cleanly.
+    #[error("failed to stop daemon: {0}")]
+    StopFailed(String),
+    /// Control-plane client error encountered while communicating with the daemon.
+    #[error(transparent)]
+    Client(#[from] ClientError),
+}
+
+fn format_log_tail(tail: Option<&str>) -> String {
+    match tail.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(text) => format!("\n--- daemon log ---\n{text}"),
+        None => String::new(),
     }
 }

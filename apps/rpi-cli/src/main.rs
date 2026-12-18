@@ -4,6 +4,7 @@ mod app;
 mod args;
 mod command;
 mod connect;
+mod daemon_cmd;
 mod doctor_cmd;
 mod error;
 mod output;

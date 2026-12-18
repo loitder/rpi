@@ -6,8 +6,45 @@ use crate::{
     doctor_cmd,
 };
 use anyhow::Context;
+use rpi_client::daemon::{DaemonPidFile, EXPECTED_PROTOCOL_VERSION};
 use rpi_server::{AuthToken, BootstrapOverrides, HttpServer, ServerHost, openapi_doc};
-use std::{fs, path::Path, process::ExitCode, sync::Arc};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+};
+
+struct PidFileGuard {
+    path: PathBuf,
+}
+
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn write_pid_file(path: &Path, listen: &str) -> anyhow::Result<PidFileGuard> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating pid directory {}", parent.display()))?;
+    }
+    let meta = DaemonPidFile {
+        pid: std::process::id(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        protocol_version: EXPECTED_PROTOCOL_VERSION.to_owned(),
+        listen: Some(listen.to_owned()),
+    };
+    let encoded = serde_json::to_string_pretty(&meta).context("serializing daemon pid metadata")?;
+    fs::write(path, format!("{encoded}\n"))
+        .with_context(|| format!("writing pid file {}", path.display()))?;
+    Ok(PidFileGuard {
+        path: path.to_path_buf(),
+    })
+}
 
 pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<ExitCode> {
     if let Some(ServeCommand::Openapi { out }) = args.command {
@@ -37,10 +74,21 @@ pub(crate) async fn run(args: ServeArgs) -> anyhow::Result<ExitCode> {
         .await
         .with_context(|| format!("starting server host in {}", cwd.display()))?;
     let server = HttpServer::bind(Arc::clone(host.core())).await?;
-    eprintln!("rpi-server listening on {}", server.local_addr());
+    let local_addr = server.local_addr().to_string();
+    let _pid_guard = match args.pid_file.as_deref() {
+        Some(path) => Some(write_pid_file(path, &local_addr)?),
+        None => None,
+    };
+
+    // Ignore SIGHUP so a backgrounded daemon survives parent terminal disconnects cleanly.
+    #[cfg(unix)]
+    let _sighup_guard = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+
+    eprintln!("rpi-server listening on {local_addr}");
 
     let serve_result = server.serve_with_shutdown(shutdown_signal()).await;
     let shutdown_result = host.shutdown().await;
+    drop(_pid_guard);
     serve_result?;
     shutdown_result?;
     Ok(ExitCode::SUCCESS)

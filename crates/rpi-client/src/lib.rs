@@ -9,6 +9,7 @@
 //! - [`LocalClient`] (behind the `embedded` feature): zero-network in-process adapter invoking
 //!   `Arc<rpi_server::ServerCore>` directly.
 
+pub mod daemon;
 pub mod endpoint;
 pub mod error;
 pub mod http;
@@ -17,8 +18,12 @@ pub mod local;
 pub mod sdk_approval;
 pub mod types;
 
+pub use daemon::{
+    DEFAULT_IDLE_UNLOAD_SECONDS, DaemonPidFile, DaemonSpec, DaemonStatus,
+    EXPECTED_PROTOCOL_VERSION, StopDaemonOutcome, connect_or_spawn, daemon_status, stop_daemon,
+};
 pub use endpoint::Endpoint;
-pub use error::ClientError;
+pub use error::{ClientError, DaemonError};
 pub use http::HttpClient;
 #[cfg(feature = "embedded")]
 pub use local::LocalClient;

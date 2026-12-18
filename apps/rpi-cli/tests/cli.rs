@@ -230,9 +230,15 @@ fn embedded_run_supports_arg_piped_stdin_dash_json_and_approval_policies() {
     let rpi_home = tempfile::tempdir().unwrap();
     write_host_config_toml(rpi_home.path(), &base_url);
 
-    // 1. Positional arg
+    // 1. Positional arg (`--embedded`)
     let out1 = binary_with_home(rpi_home.path())
-        .args(["run", "-C", root.path().to_str().unwrap(), "say arg ok"])
+        .args([
+            "run",
+            "--embedded",
+            "-C",
+            root.path().to_str().unwrap(),
+            "say arg ok",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -241,13 +247,15 @@ fn embedded_run_supports_arg_piped_stdin_dash_json_and_approval_policies() {
         String::from_utf8_lossy(&out1.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), "ARG_OK");
-    // Sessions must persist under `$RPI_HOME/sessions`, never inside the workspace `.rpi/sessions`.
+    // Sessions must persist under `$RPI_HOME/sessions`, never inside the workspace `.rpi/sessions`,
+    // and `--embedded` must not spawn a background daemon.
     assert!(!root.path().join(".rpi/sessions").exists());
     assert!(rpi_home.path().join("sessions").is_dir());
+    assert!(!rpi_home.path().join("run/rpi.sock").exists());
 
-    // 2. Piped stdin
+    // 2. Piped stdin (`--embedded`)
     let mut child2 = binary_with_home(rpi_home.path())
-        .args(["run", "-C", root.path().to_str().unwrap()])
+        .args(["run", "--embedded", "-C", root.path().to_str().unwrap()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -269,7 +277,14 @@ fn embedded_run_supports_arg_piped_stdin_dash_json_and_approval_policies() {
 
     // 3. Explicit `-` + `--json` (every line must deserialize directly as `rpi_protocol::ServerEvent`)
     let mut child3 = binary_with_home(rpi_home.path())
-        .args(["run", "-C", root.path().to_str().unwrap(), "--json", "-"])
+        .args([
+            "run",
+            "--embedded",
+            "-C",
+            root.path().to_str().unwrap(),
+            "--json",
+            "-",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -312,6 +327,7 @@ fn embedded_run_supports_arg_piped_stdin_dash_json_and_approval_policies() {
     let out4 = binary_with_home(rpi_home.path())
         .args([
             "run",
+            "--embedded",
             "-C",
             root.path().to_str().unwrap(),
             "-v",
@@ -332,6 +348,7 @@ fn embedded_run_supports_arg_piped_stdin_dash_json_and_approval_policies() {
     let out5 = binary_with_home(rpi_home.path())
         .args([
             "run",
+            "--embedded",
             "-C",
             root.path().to_str().unwrap(),
             "--mode",
@@ -714,7 +731,7 @@ env.pop('RPI_SERVER', None)
 env.pop('RPI_SERVER_TOKEN', None)
 env.pop('RPI_CONFIG', None)
 child = subprocess.Popen(
-    [sys.argv[1], '-C', sys.argv[2]],
+    [sys.argv[1], '--embedded', '-C', sys.argv[2]],
     stdin=slave,
     stdout=slave,
     stderr=slave,
@@ -1216,4 +1233,182 @@ command_prefix = [["cargo", "check"]]
     assert_eq!(check_json["matched_rule"]["tier"], "workspace_local");
     assert_eq!(check_json["matched_rule"]["rule_id"], "allow-ws-cargo");
     assert!(!clean_repo.join(".rpi").exists());
+}
+
+#[cfg(unix)]
+struct DaemonCleanupGuard {
+    rpi_home: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for DaemonCleanupGuard {
+    fn drop(&mut self) {
+        let _ = binary_with_home(&self.rpi_home)
+            .args(["daemon", "stop", "--force"])
+            .output();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_first_default_mode_concurrent_spawn_fail_closed_and_daemon_commands() {
+    let root = tempfile::tempdir().unwrap();
+    let rpi_home = tempfile::tempdir().unwrap();
+    let _cleanup = DaemonCleanupGuard {
+        rpi_home: rpi_home.path().to_path_buf(),
+    };
+    let (base_url, mock) = spawn_mock_llm(vec![
+        json!({"choices":[{"index":0,"delta":{"content":"DAEMON_FIRST_OK"},"finish_reason":"stop"}]}),
+    ]);
+    write_host_config_toml(rpi_home.path(), &base_url);
+
+    // 1. Fail-closed validation: `-c/--config` or `--session-dir` without `--embedded` exits 2.
+    let bad_cfg = binary_with_home(rpi_home.path())
+        .args([
+            "run",
+            "-C",
+            root.path().to_str().unwrap(),
+            "-c",
+            "other.toml",
+            "hello",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_cfg.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad_cfg.stderr).contains("--embedded"),
+        "{}",
+        String::from_utf8_lossy(&bad_cfg.stderr)
+    );
+
+    let bad_dir = binary_with_home(rpi_home.path())
+        .args([
+            "session",
+            "--session-dir",
+            root.path().to_str().unwrap(),
+            "ls",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_dir.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad_dir.stderr).contains("--embedded"),
+        "{}",
+        String::from_utf8_lossy(&bad_dir.stderr)
+    );
+
+    // 2. Initial daemon status is stopped before any command spawns it.
+    let status0 = binary_with_home(rpi_home.path())
+        .args(["daemon", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(status0.status.success());
+    let status0_json: Value = serde_json::from_slice(&status0.stdout).unwrap();
+    assert_eq!(status0_json["running"], false);
+
+    // 3. Concurrent `rpi session ls` launches only one shared daemon via `daemon.lock`.
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let home = rpi_home.path().to_path_buf();
+        let cwd = root.path().to_path_buf();
+        handles.push(thread::spawn(move || {
+            binary_with_home(&home)
+                .args(["session", "-C", cwd.to_str().unwrap(), "ls", "--json"])
+                .output()
+                .unwrap()
+        }));
+    }
+    for handle in handles {
+        let out = handle.join().unwrap();
+        assert!(
+            out.status.success(),
+            "concurrent session ls failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let status1 = binary_with_home(rpi_home.path())
+        .args(["daemon", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(status1.status.success());
+    let status1_json: Value = serde_json::from_slice(&status1.stdout).unwrap();
+    assert_eq!(status1_json["running"], true);
+    let initial_pid = status1_json["pid"].as_u64().expect("daemon pid");
+    assert_eq!(status1_json["protocolVersion"], "v1");
+
+    // 4. Default `rpi run` (without `--embedded`) reuses the exact same daemon PID.
+    let run_out = binary_with_home(rpi_home.path())
+        .args(["run", "-C", root.path().to_str().unwrap(), "hi daemon"])
+        .output()
+        .unwrap();
+    assert!(
+        run_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_out.stdout).trim(),
+        "DAEMON_FIRST_OK"
+    );
+
+    // 5. `rpi daemon start` is idempotent and preserves the running PID.
+    let start_out = binary_with_home(rpi_home.path())
+        .args(["daemon", "start", "--json"])
+        .output()
+        .unwrap();
+    assert!(start_out.status.success());
+    let start_json: Value = serde_json::from_slice(&start_out.stdout).unwrap();
+    assert_eq!(start_json["pid"].as_u64(), Some(initial_pid));
+
+    // 6. `rpi daemon logs -n 20` prints the daemon log file.
+    let logs_out = binary_with_home(rpi_home.path())
+        .args(["daemon", "logs", "-n", "20"])
+        .output()
+        .unwrap();
+    assert!(logs_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&logs_out.stdout).contains("rpi-server listening on unix://"),
+        "{}",
+        String::from_utf8_lossy(&logs_out.stdout)
+    );
+
+    // 7. `rpi daemon restart --json` spawns a new PID cleanly.
+    let restart_out = binary_with_home(rpi_home.path())
+        .args(["daemon", "restart", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        restart_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restart_out.stderr)
+    );
+    let restart_json: Value = serde_json::from_slice(&restart_out.stdout).unwrap();
+    assert_eq!(restart_json["running"], true);
+    let restarted_pid = restart_json["pid"].as_u64().expect("restarted pid");
+    assert_ne!(restarted_pid, initial_pid);
+
+    // 8. `rpi daemon stop --json` cleanly stops the daemon and removes runtime files.
+    let stop_out = binary_with_home(rpi_home.path())
+        .args(["daemon", "stop", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        stop_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let stop_json: Value = serde_json::from_slice(&stop_out.stdout).unwrap();
+    assert_eq!(stop_json["outcome"], "stopped");
+    assert_eq!(stop_json["pid"].as_u64(), Some(restarted_pid));
+
+    let status_after = binary_with_home(rpi_home.path())
+        .args(["daemon", "status", "--json"])
+        .output()
+        .unwrap();
+    let status_after_json: Value = serde_json::from_slice(&status_after.stdout).unwrap();
+    assert_eq!(status_after_json["running"], false);
+
+    let requests = mock.join().unwrap();
+    assert_eq!(requests.len(), 1);
 }

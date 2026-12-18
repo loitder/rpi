@@ -98,8 +98,8 @@ flowchart TB
 | `rpi-agent` | 内存态 `Run → Step` 四阶段循环、工具 Schema 校验与调度、Hooks、`steer`/`follow_up` 队列、提交屏障 | `Agent`、`AgentOptions`、`AgentLoopRequest`、`Tool`、`DynamicTool`、`AgentHooks`、`ExecutionSink`、`EventSink`、`AgentHandle` | [rpi-agent README](../crates/rpi-agent/README.md) |
 | `rpi-harness` | 纯注入 `Runtime` 多会话宿主、JSONL Schema v3 持久化与恢复、对话树、无锁只读 `SessionStore`（含 `fork`）、权限审批屏障、`AGENTS.md` + `Skill`、内置与 MCP 工具 | `Runtime`、`SessionHandle`、`SessionStore`、`SessionOptions`、`WorkspaceOptions`、`RulePersister`、`ApprovalChannel`、`Extension`、`Skill`、`McpConnection` | [rpi-harness README](../crates/rpi-harness/README.md) |
 | `rpi-server` | 纯注入传输无关 `ServerCore` + `bootstrap`（`HostConfig` → `ServerHost` 装配）+ `http`（REST / SSE / Unix Socket / OpenAPI 3.1） | `ServerCore`、`ServerHost`、`assemble_from_host_config`、`BootstrapOverrides`、`HttpServer`、`PolicyCeiling`、`ModelRegistry` | [rpi-server README](../crates/rpi-server/README.md) |
-| `rpi-client` | 官方 Rust SDK 与双传输客户端（TCP / Unix Socket / SSE 自动重连 / 嵌入式零网络直调） | `RpiClient`、`Client`、`HttpClient`、`LocalClient`、`Endpoint`、`ClientEventStream`、`ClientError` | [rpi-client README](../crates/rpi-client/README.md) |
-| `rpi-cli` | 极简纯客户端命令行入口（唯一主动触发配置发现的入口）：`rpi`（全屏 TUI）、`rpi resume`、`rpi attach`、`rpi run`、`rpi serve`、`rpi session`、`rpi doctor` | 依赖 `rpi-protocol`、`rpi-policy`、`rpi-config`、`rpi-client`、`rpi-server` | [apps/rpi-cli README](../apps/rpi-cli/README.md) |
+| `rpi-client` | 官方 Rust SDK、双传输客户端（TCP / Unix Socket / SSE 自动重连 / 嵌入式零网络直调）与纯注入本机 Daemon 引擎（`daemon::connect_or_spawn`） | `RpiClient`、`Client`、`HttpClient`、`LocalClient`、`Endpoint`、`DaemonSpec`、`DaemonStatus`、`connect_or_spawn`、`ClientError`、`DaemonError` | [rpi-client README](../crates/rpi-client/README.md) |
+| `rpi-cli` | 极简纯客户端命令行入口（默认 Daemon-First，显式 `--embedded`）：`rpi`（全屏 TUI）、`rpi resume`、`rpi attach`、`rpi run`、`rpi serve`、`rpi daemon`、`rpi session`、`rpi doctor` | 依赖 `rpi-protocol`、`rpi-policy`、`rpi-config`、`rpi-client`、`rpi-server` | [apps/rpi-cli README](../apps/rpi-cli/README.md) |
 
 ## 3. 核心系统不变量
 
