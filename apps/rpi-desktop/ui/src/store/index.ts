@@ -20,6 +20,7 @@ import type {
   SessionPermissionsView,
   SessionResources,
   SessionTreeView,
+  SettingsTab,
   StepSummary,
   UpdateSessionPermissionsRequest,
   UpsertProfileInput,
@@ -105,8 +106,8 @@ export interface DesktopStore {
   // Modals & Drawers
   commandPaletteOpen: boolean;
   approvalDrawerOpen: boolean;
-  connectionModalOpen: boolean;
   settingsModalOpen: boolean;
+  settingsTab: SettingsTab;
   toast: ToastNotice | null;
 
   // Lifecycle & Connection
@@ -172,8 +173,9 @@ export interface DesktopStore {
   // UI toggles
   setCommandPaletteOpen: (open: boolean) => void;
   setApprovalDrawerOpen: (open: boolean) => void;
-  setConnectionModalOpen: (open: boolean) => void;
+  openSettings: (tab?: SettingsTab) => void;
   setSettingsModalOpen: (open: boolean) => void;
+  setSettingsTab: (tab: SettingsTab) => void;
   toggleRightSurface: (tab?: "inspector" | "tree") => Promise<void>;
   setRightSurfaceWidth: (width: number) => Promise<void>;
   showToast: (level: ToastNotice["level"], message: string) => void;
@@ -308,8 +310,8 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
 
     commandPaletteOpen: false,
     approvalDrawerOpen: false,
-    connectionModalOpen: false,
     settingsModalOpen: false,
+    settingsTab: "appearance",
     toast: null,
 
     bootstrap: async () => {
@@ -1016,8 +1018,13 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
 
     setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
     setApprovalDrawerOpen: (open) => set({ approvalDrawerOpen: open }),
-    setConnectionModalOpen: (open) => set({ connectionModalOpen: open }),
+    openSettings: (tab) =>
+      set((state) => ({
+        settingsModalOpen: true,
+        settingsTab: tab ?? state.settingsTab,
+      })),
     setSettingsModalOpen: (open) => set({ settingsModalOpen: open }),
+    setSettingsTab: (tab) => set({ settingsTab: tab }),
 
     toggleRightSurface: async (tab) => {
       const prefs = get().prefs;
@@ -1277,7 +1284,8 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
           });
           if (event.type === "run.completed") {
             const session = get().sessions[sid];
-            if (isBackground) {
+            const notifyComplete = get().prefs?.notifyOnRunComplete ?? true;
+            if (isBackground && notifyComplete) {
               const title = session?.title || sid;
               void get().transport.notifyUser(
                 `Run ${run.status}: ${title}`,
@@ -1363,7 +1371,8 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
               },
             },
           }));
-          if (isBackground) {
+          const notifyApproval = get().prefs?.notifyOnApproval ?? true;
+          if (isBackground && notifyApproval) {
             const session = get().sessions[sid];
             void get().transport.notifyUser(
               `Approval required (${apr.toolName})`,

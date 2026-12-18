@@ -7,13 +7,14 @@ import {
   Terminal,
   XOctagon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import type { ApprovalDecision, ApprovalRequest, ApprovalScope } from "../protocol/types";
 import { useDesktopStore } from "../store";
 
 interface ApprovalCardProps {
   approval: ApprovalRequest;
   compact?: boolean;
+  contentWidthClass?: string;
   onJumpToSession?: () => void;
 }
 
@@ -50,20 +51,36 @@ function formatOrigin(approval: ApprovalRequest): string {
   }
 }
 
-function riskBadgeStyle(level?: string | null): string {
+function riskBadgeStyle(level?: string | null): CSSProperties {
   switch (level) {
     case "critical":
-      return "border-rose-500/50 bg-rose-500/20 text-rose-200";
     case "high":
-      return "border-orange-500/50 bg-orange-500/20 text-orange-200";
+      return {
+        borderColor: "var(--danger-border)",
+        backgroundColor: "var(--danger-bg)",
+        color: "var(--danger-text)",
+      };
     case "medium":
-      return "border-amber-500/40 bg-amber-500/15 text-amber-200";
+      return {
+        borderColor: "var(--warning-border)",
+        backgroundColor: "var(--warning-bg)",
+        color: "var(--warning-text)",
+      };
     default:
-      return "border-zinc-700 bg-zinc-800 text-zinc-300";
+      return {
+        borderColor: "var(--border-default)",
+        backgroundColor: "var(--bg-surface-subtle)",
+        color: "var(--text-secondary)",
+      };
   }
 }
 
-export function ApprovalCard({ approval, compact = false, onJumpToSession }: ApprovalCardProps) {
+export function ApprovalCard({
+  approval,
+  compact = false,
+  contentWidthClass = "max-w-3xl",
+  onJumpToSession,
+}: ApprovalCardProps) {
   const replyApproval = useDesktopStore((s) => s.replyApproval);
   const [submitting, setSubmitting] = useState(false);
   const [showDenyReason, setShowDenyReason] = useState(false);
@@ -112,37 +129,41 @@ export function ApprovalCard({ approval, compact = false, onJumpToSession }: App
 
   return (
     <div
-      className={`rounded-xl border border-amber-500/40 bg-zinc-900/95 shadow-lg ${
-        compact ? "p-3" : "mx-auto w-full max-w-3xl p-4"
+      className={`rounded-2xl border bg-[var(--bg-surface)] ${
+        compact ? "p-3.5" : `mx-auto w-full ${contentWidthClass} p-4`
       }`}
+      style={{
+        borderColor: "var(--warning-border)",
+        boxShadow: "var(--shadow-card)",
+      }}
     >
       {/* Header row */}
       <div className="flex flex-wrap items-center gap-2 text-xs">
-        <ShieldAlert className="h-4 w-4 shrink-0 text-amber-400" />
-        <span className="font-semibold text-zinc-100">{approval.toolName}</span>
-        <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-300">
+        <ShieldAlert className="h-4 w-4 shrink-0" style={{ color: "var(--warning-text)" }} />
+        <span className="font-semibold text-[var(--text-primary)]">{approval.toolName}</span>
+        <span className="rounded-md bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
           {formatOrigin(approval)}
         </span>
-        <span className="rounded bg-zinc-800/80 px-1.5 py-0.5 text-[10.5px] text-zinc-400">
+        <span className="rounded-md bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)]">
           {approval.kind.replace(/_/g, " ")}
         </span>
         {approval.riskLevel ? (
           <span
-            className={`rounded border px-1.5 py-0.5 text-[10.5px] font-medium uppercase ${riskBadgeStyle(
-              approval.riskLevel
-            )}`}
+            className="rounded-md border px-1.5 py-0.5 text-[10.5px] font-semibold uppercase"
+            style={riskBadgeStyle(approval.riskLevel)}
           >
             {approval.riskLevel}
           </span>
         ) : null}
         {approval.ruleId ? (
-          <span className="font-mono text-[10.5px] text-zinc-500">rule:{approval.ruleId}</span>
+          <span className="font-mono text-[10.5px] text-[var(--text-muted)]">
+            rule:{approval.ruleId}
+          </span>
         ) : null}
         {remainingSec !== null ? (
           <span
-            className={`ml-auto inline-flex items-center gap-1 font-mono text-[11px] ${
-              remainingSec <= 15 ? "text-rose-400" : "text-zinc-400"
-            }`}
+            className="ml-auto inline-flex items-center gap-1 font-mono text-[11px]"
+            style={{ color: remainingSec <= 15 ? "var(--danger-text)" : "var(--text-muted)" }}
           >
             <Clock className="h-3 w-3" />
             {remainingSec}s
@@ -156,7 +177,12 @@ export function ApprovalCard({ approval, compact = false, onJumpToSession }: App
           {approval.riskBadges.map((badge) => (
             <span
               key={badge}
-              className="inline-flex items-center gap-1 rounded bg-rose-950/60 px-1.5 py-0.5 text-[10.5px] text-rose-300"
+              className="inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px]"
+              style={{
+                borderColor: "var(--danger-border)",
+                backgroundColor: "var(--danger-bg)",
+                color: "var(--danger-text)",
+              }}
             >
               <AlertTriangle className="h-3 w-3" />
               {badge}
@@ -166,27 +192,30 @@ export function ApprovalCard({ approval, compact = false, onJumpToSession }: App
       ) : null}
 
       {/* Reason */}
-      <p className="mt-2 text-xs text-zinc-300">{approval.reason}</p>
+      <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">{approval.reason}</p>
 
       {/* Command / Path preview */}
       {command ? (
-        <div className="mt-2 flex items-start gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-200">
-          <Terminal className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-500" />
+        <div className="mt-2 flex items-start gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-code)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]">
+          <Terminal className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
           <code className="break-all whitespace-pre-wrap">{command}</code>
         </div>
       ) : target ? (
-        <div className="mt-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs text-zinc-200 break-all">
+        <div className="mt-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-code)] px-3 py-1.5 font-mono text-xs break-all text-[var(--text-primary)]">
           {target}
         </div>
       ) : Object.keys(args).length > 0 ? (
-        <pre className="mt-2 max-h-32 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-2 font-mono text-[11px] text-zinc-300">
+        <pre className="mt-2 max-h-32 overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-code)] p-2.5 font-mono text-[11px] text-[var(--text-secondary)]">
           {JSON.stringify(args, null, 2)}
         </pre>
       ) : null}
 
       {scopeText && allowed.has("allow_session") ? (
-        <div className="mt-2 text-[11px] text-zinc-400">
-          Session scope: <code className="font-mono text-zinc-200">{scopeText}</code>
+        <div className="mt-2 text-[11px] text-[var(--text-muted)]">
+          Session scope:{" "}
+          <code className="rounded bg-[var(--bg-surface-subtle)] px-1 py-0.5 font-mono text-[var(--text-primary)]">
+            {scopeText}
+          </code>
         </div>
       ) : null}
 
@@ -198,7 +227,7 @@ export function ApprovalCard({ approval, compact = false, onJumpToSession }: App
             value={denyReason}
             onChange={(e) => setDenyReason(e.target.value)}
             placeholder="Optional denial reason for the model..."
-            className="flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder-zinc-500 focus:border-sky-500 focus:outline-none"
+            className="flex-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none"
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 void handleDecision("deny");
@@ -209,7 +238,8 @@ export function ApprovalCard({ approval, compact = false, onJumpToSession }: App
             type="button"
             disabled={submitting}
             onClick={() => void handleDecision("deny")}
-            className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50"
+            className="rounded-lg px-3 py-1.5 text-xs font-medium text-white transition hover:brightness-110 disabled:opacity-50"
+            style={{ backgroundColor: "var(--danger-solid)" }}
           >
             Confirm Deny
           </button>
@@ -223,7 +253,8 @@ export function ApprovalCard({ approval, compact = false, onJumpToSession }: App
             type="button"
             disabled={submitting}
             onClick={() => void handleDecision("allow_once")}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-white transition hover:brightness-110 disabled:opacity-50"
+            style={{ backgroundColor: "var(--success-solid)" }}
           >
             <ShieldCheck className="h-3.5 w-3.5" />
             Allow Once
@@ -235,7 +266,12 @@ export function ApprovalCard({ approval, compact = false, onJumpToSession }: App
             type="button"
             disabled={submitting}
             onClick={() => void handleDecision("allow_session")}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition hover:brightness-95 disabled:opacity-50"
+            style={{
+              borderColor: "var(--success-border)",
+              backgroundColor: "var(--success-bg)",
+              color: "var(--success-text)",
+            }}
           >
             Allow for Session
           </button>
@@ -247,7 +283,12 @@ export function ApprovalCard({ approval, compact = false, onJumpToSession }: App
             disabled={submitting}
             onClick={() => void handleDecision("allow_always")}
             title="Persists rule to $RPI_HOME/workspaces.toml (zero repo pollution)"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 transition hover:bg-sky-500/25 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition hover:brightness-95 disabled:opacity-50"
+            style={{
+              borderColor: "var(--accent-border)",
+              backgroundColor: "var(--accent-soft)",
+              color: "var(--accent-text)",
+            }}
           >
             Always Allow
           </button>
@@ -264,9 +305,9 @@ export function ApprovalCard({ approval, compact = false, onJumpToSession }: App
                 setShowDenyReason(true);
               }
             }}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:bg-zinc-700 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface-subtle)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-surface-hover)] disabled:opacity-50"
           >
-            <ShieldOff className="h-3.5 w-3.5 text-zinc-400" />
+            <ShieldOff className="h-3.5 w-3.5 text-[var(--text-muted)]" />
             Deny
           </button>
         ) : null}
@@ -277,7 +318,12 @@ export function ApprovalCard({ approval, compact = false, onJumpToSession }: App
             disabled={submitting}
             onClick={() => void handleDecision("deny_always")}
             title="Persists deny rule to $RPI_HOME/workspaces.toml"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition hover:brightness-95 disabled:opacity-50"
+            style={{
+              borderColor: "var(--danger-border)",
+              backgroundColor: "var(--danger-bg)",
+              color: "var(--danger-text)",
+            }}
           >
             Always Deny
           </button>
@@ -288,7 +334,12 @@ export function ApprovalCard({ approval, compact = false, onJumpToSession }: App
             type="button"
             disabled={submitting}
             onClick={() => void handleDecision("cancel_run")}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-950/40 px-3 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-900/50 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition hover:brightness-95 disabled:opacity-50"
+            style={{
+              borderColor: "var(--danger-border)",
+              backgroundColor: "var(--danger-bg)",
+              color: "var(--danger-text)",
+            }}
           >
             <XOctagon className="h-3.5 w-3.5" />
             Cancel Run
@@ -299,7 +350,7 @@ export function ApprovalCard({ approval, compact = false, onJumpToSession }: App
           <button
             type="button"
             onClick={onJumpToSession}
-            className="ml-auto text-xs text-sky-400 hover:text-sky-300 hover:underline"
+            className="ml-auto text-xs font-medium text-[var(--accent-text)] hover:underline"
           >
             Open session →
           </button>

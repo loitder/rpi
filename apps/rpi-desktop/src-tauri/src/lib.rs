@@ -82,6 +82,7 @@ pub fn run() {
             commands::update_desktop_preferences,
             commands::get_host_settings,
             commands::update_host_settings,
+            commands::fetch_provider_models_cmd,
             commands::update_tray_summary,
             commands::focus_main_window,
             commands::subscribe_global_events,

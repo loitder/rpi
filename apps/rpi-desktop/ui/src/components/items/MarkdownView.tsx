@@ -36,19 +36,26 @@ function CodeBlock({ children, className }: { children?: ReactNode; className?: 
   };
 
   return (
-    <div className="group relative my-2.5 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950/90">
-      <div className="flex items-center justify-between border-b border-zinc-800/80 bg-zinc-900/70 px-3 py-1 text-[11px] text-zinc-400">
-        <span className="font-mono uppercase tracking-wider">{lang || "code"}</span>
+    <div className="group relative my-3 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-code)]">
+      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-code-header)] px-3.5 py-1.5 text-[11px] text-[var(--text-muted)]">
+        <span className="font-mono font-medium uppercase tracking-wider">{lang || "code"}</span>
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
+          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[var(--text-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
         >
-          {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+          {copied ? (
+            <Check className="h-3 w-3" style={{ color: "var(--success-text)" }} />
+          ) : (
+            <Copy className="h-3 w-3" />
+          )}
           <span>{copied ? "Copied" : "Copy"}</span>
         </button>
       </div>
-      <pre className="overflow-x-auto p-3 text-[12.5px] leading-relaxed">
+      <pre
+        className="overflow-x-auto p-3.5 leading-relaxed"
+        style={{ fontSize: "var(--code-size)" }}
+      >
         <code className={className}>{children}</code>
       </pre>
     </div>
@@ -57,7 +64,11 @@ function CodeBlock({ children, className }: { children?: ReactNode; className?: 
 
 export function MarkdownView({ text, muted = false }: MarkdownViewProps) {
   return (
-    <div className={`rpi-prose ${muted ? "text-zinc-400 text-[13px]" : "text-zinc-100"}`}>
+    <div
+      className={`rpi-prose ${
+        muted ? "text-[13px] text-[var(--text-secondary)]" : "text-[var(--text-primary)]"
+      }`}
+    >
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         rehypePlugins={[rehypeHighlight]}

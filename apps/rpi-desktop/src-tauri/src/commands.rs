@@ -2,13 +2,17 @@
 //! `$RPI_HOME/desktop.json` UI preferences, and redacted `$RPI_HOME/config.toml` settings.
 
 use crate::{
-    config_editor::{HostSettingsUpdate, HostSettingsView, read_host_settings, save_host_settings},
+    config_editor::{
+        FetchProviderModelsInput, HostSettingsUpdate, HostSettingsView, fetch_provider_models,
+        read_host_settings, save_host_settings,
+    },
     daemon,
     error::DesktopError,
     keychain,
     state::{
-        ConnectionProfile, ConnectionProfileView, ConnectionSnapshot, DesktopPreferences,
-        DesktopState, LOCAL_PROFILE_ID, ProfileKind,
+        AccentPreset, ConnectionProfile, ConnectionProfileView, ConnectionSnapshot,
+        ContentWidthPreset, DarkThemePreset, DesktopPreferences, DesktopState, FontSizePreset,
+        LOCAL_PROFILE_ID, LightThemePreset, ProfileKind, SendShortcut, ThemeMode,
     },
 };
 use futures_util::StreamExt;
@@ -284,6 +288,17 @@ pub struct DesktopPreferencesPatch {
     pub right_surface_tab: Option<String>,
     pub right_surface_width: Option<u32>,
     pub stop_idle_daemon_on_exit: Option<bool>,
+    pub theme_mode: Option<ThemeMode>,
+    pub light_theme: Option<LightThemePreset>,
+    pub dark_theme: Option<DarkThemePreset>,
+    pub accent: Option<AccentPreset>,
+    pub font_size: Option<FontSizePreset>,
+    pub content_width: Option<ContentWidthPreset>,
+    pub send_shortcut: Option<SendShortcut>,
+    pub default_expand_reasoning: Option<bool>,
+    pub default_expand_tools: Option<bool>,
+    pub notify_on_approval: Option<bool>,
+    pub notify_on_run_complete: Option<bool>,
 }
 
 #[tauri::command]
@@ -310,6 +325,39 @@ pub async fn update_desktop_preferences(
     if let Some(stop_on_exit) = patch.stop_idle_daemon_on_exit {
         prefs.stop_idle_daemon_on_exit = stop_on_exit;
     }
+    if let Some(theme_mode) = patch.theme_mode {
+        prefs.theme_mode = theme_mode;
+    }
+    if let Some(light_theme) = patch.light_theme {
+        prefs.light_theme = light_theme;
+    }
+    if let Some(dark_theme) = patch.dark_theme {
+        prefs.dark_theme = dark_theme;
+    }
+    if let Some(accent) = patch.accent {
+        prefs.accent = accent;
+    }
+    if let Some(font_size) = patch.font_size {
+        prefs.font_size = font_size;
+    }
+    if let Some(content_width) = patch.content_width {
+        prefs.content_width = content_width;
+    }
+    if let Some(send_shortcut) = patch.send_shortcut {
+        prefs.send_shortcut = send_shortcut;
+    }
+    if let Some(expand_reasoning) = patch.default_expand_reasoning {
+        prefs.default_expand_reasoning = expand_reasoning;
+    }
+    if let Some(expand_tools) = patch.default_expand_tools {
+        prefs.default_expand_tools = expand_tools;
+    }
+    if let Some(notify_approval) = patch.notify_on_approval {
+        prefs.notify_on_approval = notify_approval;
+    }
+    if let Some(notify_complete) = patch.notify_on_run_complete {
+        prefs.notify_on_run_complete = notify_complete;
+    }
     prefs.ensure_invariants();
     prefs.save(&state.home.desktop_state_file())?;
     Ok(prefs.clone())
@@ -328,6 +376,14 @@ pub async fn update_host_settings(
     update: HostSettingsUpdate,
 ) -> Result<HostSettingsView, DesktopError> {
     save_host_settings(&state.home, update)
+}
+
+#[tauri::command]
+pub async fn fetch_provider_models_cmd(
+    state: State<'_, DesktopState>,
+    input: FetchProviderModelsInput,
+) -> Result<Vec<String>, DesktopError> {
+    fetch_provider_models(&state.home, input).await
 }
 
 #[tauri::command]

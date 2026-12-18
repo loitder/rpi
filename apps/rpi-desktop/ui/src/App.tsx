@@ -4,13 +4,13 @@ import { ApprovalCard } from "./components/ApprovalCard";
 import { ApprovalDrawer } from "./components/ApprovalDrawer";
 import { CommandPalette } from "./components/CommandPalette";
 import { Composer } from "./components/Composer";
-import { ConnectionModal } from "./components/ConnectionModal";
 import { RightSurface } from "./components/RightSurface";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { Timeline } from "./components/Timeline";
 import { TopBar } from "./components/TopBar";
 import { useDesktopStore } from "./store";
+import { useThemeSync } from "./theme";
 
 export function App() {
   const bootstrap = useDesktopStore((s) => s.bootstrap);
@@ -18,6 +18,7 @@ export function App() {
   const connecting = useDesktopStore((s) => s.connecting);
   const connection = useDesktopStore((s) => s.connection);
   const connectionError = useDesktopStore((s) => s.connectionError);
+  const prefs = useDesktopStore((s) => s.prefs);
   const sessions = useDesktopStore((s) => s.sessions);
   const activeSessionId = useDesktopStore((s) => s.activeSessionId);
   const sessionData = useDesktopStore((s) => s.sessionData);
@@ -29,19 +30,36 @@ export function App() {
   const addWorkspace = useDesktopStore((s) => s.addWorkspace);
   const createSession = useDesktopStore((s) => s.createSession);
   const setCommandPaletteOpen = useDesktopStore((s) => s.setCommandPaletteOpen);
-  const setSettingsModalOpen = useDesktopStore((s) => s.setSettingsModalOpen);
+  const openSettings = useDesktopStore((s) => s.openSettings);
+  const updatePreferences = useDesktopStore((s) => s.updatePreferences);
+  const toggleRightSurface = useDesktopStore((s) => s.toggleRightSurface);
   const toggleSafePermissionMode = useDesktopStore((s) => s.toggleSafePermissionMode);
+
+  useThemeSync(prefs);
 
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
 
-  // Global keyboard shortcuts: Cmd/Ctrl+K (command palette), Shift+Tab (safe auto <-> read_only).
+  // Global keyboard shortcuts:
+  // Cmd/Ctrl+K (Command Palette), Cmd/Ctrl+, (Settings), Cmd/Ctrl+B (Sidebar),
+  // Cmd/Ctrl+. (Right Surface), Shift+Tab (safe Auto <-> Read-only cycle).
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setCommandPaletteOpen(true);
+      } else if (mod && e.key === ",") {
+        e.preventDefault();
+        openSettings();
+      } else if (mod && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        const collapsed = useDesktopStore.getState().prefs?.sidebarCollapsed ?? false;
+        void updatePreferences({ sidebarCollapsed: !collapsed });
+      } else if (mod && e.key === ".") {
+        e.preventDefault();
+        void toggleRightSurface();
       } else if (e.shiftKey && e.key === "Tab") {
         // Guard against accidental full_access toggle: Shift+Tab cycles ONLY auto <-> read_only.
         e.preventDefault();
@@ -50,7 +68,13 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [setCommandPaletteOpen, toggleSafePermissionMode]);
+  }, [
+    setCommandPaletteOpen,
+    openSettings,
+    updatePreferences,
+    toggleRightSurface,
+    toggleSafePermissionMode,
+  ]);
 
   const activeSession = activeSessionId ? sessions[activeSessionId] ?? null : null;
   const activeView = activeSessionId ? sessionData[activeSessionId] ?? null : null;
@@ -68,13 +92,15 @@ export function App() {
       activeSession.status === "requires_action" ||
       activeSession.status === "cancelling");
 
+  const contentWidthClass = prefs?.contentWidth === "wide" ? "max-w-5xl" : "max-w-3xl";
+
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100">
+    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       {/* Left Pane: Workspaces & Sessions */}
       <Sidebar />
 
       {/* Center Stage: TopBar + Timeline + Pinned Approvals + Composer */}
-      <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-zinc-950">
+      <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
         <TopBar
           session={activeSession}
           permissions={activeView?.permissions ?? null}
@@ -82,62 +108,93 @@ export function App() {
         />
 
         {!initialized || (connecting && !connection) ? (
-          <div className="flex flex-1 flex-col items-center justify-center gap-3 text-sm text-zinc-400">
-            <Loader2 className="h-6 w-6 animate-spin text-sky-400" />
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 text-sm text-[var(--text-secondary)]">
+            <Loader2 className="h-5 w-5 animate-spin text-[var(--accent)]" />
             <span>Connecting to local rpi daemon...</span>
           </div>
         ) : connectionError && !connection ? (
           <div className="flex flex-1 items-center justify-center p-6">
-            <div className="w-full max-w-lg rounded-2xl border border-rose-500/30 bg-zinc-900/70 p-6 shadow-xl">
-              <div className="flex items-center gap-2.5 text-sm font-semibold text-rose-300">
+            <div
+              className="w-full max-w-lg rounded-2xl border p-6"
+              style={{
+                borderColor: "var(--danger-border)",
+                backgroundColor: "var(--bg-surface)",
+                boxShadow: "var(--shadow-card)",
+              }}
+            >
+              <div
+                className="flex items-center gap-2.5 text-sm font-semibold"
+                style={{ color: "var(--danger-text)" }}
+              >
                 <AlertCircle className="h-5 w-5 shrink-0" />
                 <span>Could not connect to rpi daemon</span>
               </div>
-              <pre className="mt-3 max-h-56 overflow-auto rounded-lg border border-zinc-800 bg-zinc-950 p-3 font-mono text-xs whitespace-pre-wrap text-zinc-300">
+              <pre className="mt-3 max-h-56 overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-code)] p-3 font-mono text-xs whitespace-pre-wrap text-[var(--text-secondary)]">
                 {connectionError.message}
               </pre>
               <div className="mt-4 flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   onClick={() => void bootstrap()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-100 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-white"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--btn-primary-bg)] px-3.5 py-2 text-xs font-semibold text-[var(--btn-primary-text)] transition hover:bg-[var(--btn-primary-hover)]"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
                   Retry Connection
                 </button>
                 <button
                   type="button"
-                  onClick={() => setSettingsModalOpen(true)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-zinc-700"
+                  onClick={() => openSettings("models")}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface-subtle)] px-3.5 py-2 text-xs font-medium text-[var(--text-primary)] transition hover:bg-[var(--bg-surface-hover)]"
                 >
                   <Settings className="h-3.5 w-3.5" />
-                  Configure $RPI_HOME/config.toml
+                  Configure Models &amp; Providers
                 </button>
               </div>
             </div>
           </div>
         ) : !activeSession ? (
           <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
-            <div className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-zinc-800 bg-zinc-900">
-              <Terminal className="h-6 w-6 text-sky-400" />
-            </div>
-            <h2 className="text-base font-semibold text-zinc-100">rpi Desktop</h2>
-            <p className="mt-1.5 max-w-md text-xs text-zinc-400">
-              Connected to <code className="font-mono text-zinc-200">{connection?.profileName}</code>.
-              Add a workspace folder or select a session from the sidebar to start.
-            </p>
-            <button
-              type="button"
-              onClick={() =>
-                void addWorkspace().then((cwd) => {
-                  if (cwd) void createSession(cwd);
-                })
-              }
-              className="mt-5 inline-flex items-center gap-2 rounded-xl bg-zinc-100 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-white"
+            <div
+              className="mb-4 flex h-12 w-12 items-center justify-center rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+              style={{ boxShadow: "var(--shadow-card)" }}
             >
-              <FolderPlus className="h-4 w-4" />
-              Open Workspace &amp; Start Session
-            </button>
+              <Terminal className="h-5 w-5 text-[var(--accent)]" />
+            </div>
+            <h2 className="text-base font-semibold tracking-tight text-[var(--text-primary)]">
+              Welcome to rpi
+            </h2>
+            <p className="mt-1.5 max-w-md text-xs leading-relaxed text-[var(--text-secondary)]">
+              Connected to{" "}
+              <code className="rounded bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
+                {connection?.profileName}
+              </code>
+              . Open a workspace folder or select a session from the sidebar to begin.
+            </p>
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={() =>
+                  void addWorkspace().then((cwd) => {
+                    if (cwd) void createSession(cwd);
+                  })
+                }
+                className="inline-flex items-center gap-2 rounded-xl bg-[var(--btn-primary-bg)] px-4 py-2 text-xs font-semibold text-[var(--btn-primary-text)] transition hover:bg-[var(--btn-primary-hover)]"
+              >
+                <FolderPlus className="h-4 w-4" />
+                Open Workspace &amp; Start Session
+              </button>
+              <button
+                type="button"
+                onClick={() => openSettings("appearance")}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-3.5 py-2 text-xs font-medium text-[var(--text-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+              >
+                <Settings className="h-3.5 w-3.5" />
+                Settings
+                <kbd className="ml-0.5 rounded bg-[var(--bg-surface-subtle)] px-1 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                  ⌘,
+                </kbd>
+              </button>
+            </div>
           </div>
         ) : (
           <>
@@ -148,13 +205,26 @@ export function App() {
               streamingToolOutput={activeView?.streamingToolOutput ?? {}}
               loading={activeView?.loading ?? false}
               isBusy={isBusy}
+              contentWidthClass={contentWidthClass}
+              defaultExpandReasoning={prefs?.defaultExpandReasoning ?? false}
+              defaultExpandTools={prefs?.defaultExpandTools ?? false}
             />
 
             {/* Inline Pinned Bottom Approval Card(s) for Active Session */}
             {activeSessionApprovals.length > 0 ? (
-              <div className="space-y-2 border-t border-amber-500/20 bg-zinc-950/95 px-6 py-3">
+              <div
+                className="space-y-2 border-t px-6 py-3"
+                style={{
+                  borderColor: "var(--warning-border)",
+                  backgroundColor: "var(--bg-canvas)",
+                }}
+              >
                 {activeSessionApprovals.map((apr) => (
-                  <ApprovalCard key={apr.id} approval={apr} />
+                  <ApprovalCard
+                    key={apr.id}
+                    approval={apr}
+                    contentWidthClass={contentWidthClass}
+                  />
                 ))}
               </div>
             ) : null}
@@ -165,6 +235,8 @@ export function App() {
               permissions={activeView?.permissions ?? null}
               skills={activeView?.resources?.skills ?? []}
               lockedReadOnly={activeView?.lockedReadOnly ?? false}
+              contentWidthClass={contentWidthClass}
+              sendShortcut={prefs?.sendShortcut ?? "enter"}
             />
           </>
         )}
@@ -176,25 +248,39 @@ export function App() {
       {/* Overlays & Modals */}
       <ApprovalDrawer />
       <CommandPalette />
-      <ConnectionModal />
       <SettingsModal />
 
       {/* Ephemeral Toast */}
       {toast ? (
         <div
-          className={`fixed right-5 bottom-5 z-50 flex max-w-sm items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs shadow-2xl ${
-            toast.level === "error"
-              ? "border-rose-500/40 bg-rose-950/95 text-rose-100"
-              : toast.level === "warning"
-              ? "border-amber-500/40 bg-amber-950/95 text-amber-100"
-              : "border-zinc-700 bg-zinc-900/95 text-zinc-100"
-          }`}
+          className="fixed right-5 bottom-5 z-50 flex max-w-sm items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs backdrop-blur-md"
+          style={{
+            backgroundColor:
+              toast.level === "error"
+                ? "var(--bg-surface)"
+                : toast.level === "warning"
+                ? "var(--bg-surface)"
+                : "var(--bg-surface)",
+            borderColor:
+              toast.level === "error"
+                ? "var(--danger-border)"
+                : toast.level === "warning"
+                ? "var(--warning-border)"
+                : "var(--border-default)",
+            color:
+              toast.level === "error"
+                ? "var(--danger-text)"
+                : toast.level === "warning"
+                ? "var(--warning-text)"
+                : "var(--text-primary)",
+            boxShadow: "var(--shadow-modal)",
+          }}
         >
-          <span className="flex-1">{toast.message}</span>
+          <span className="flex-1 leading-relaxed">{toast.message}</span>
           <button
             type="button"
             onClick={clearToast}
-            className="rounded p-0.5 opacity-70 hover:opacity-100"
+            className="rounded-md p-0.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-3.5 w-3.5" />
           </button>

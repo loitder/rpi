@@ -20,6 +20,7 @@ import type {
   EnqueueInputResponse,
   ExpandSkillRequest,
   ExpandSkillResponse,
+  FetchProviderModelsInput,
   ForkSessionRequest,
   HostSettingsUpdate,
   HostSettingsView,
@@ -99,6 +100,7 @@ export interface RpiTransport {
   updateDesktopPreferences(patch: DesktopPreferencesPatch): Promise<DesktopPreferences>;
   getHostSettings(): Promise<HostSettingsView>;
   updateHostSettings(update: HostSettingsUpdate): Promise<HostSettingsView>;
+  fetchProviderModels(input: FetchProviderModelsInput): Promise<string[]>;
 
   // OS Integrations
   pickWorkspaceDirectory(): Promise<string | null>;

@@ -11,22 +11,28 @@ export function ApprovalDrawer() {
 
   if (!open) return null;
 
-  const list = Object.values(approvals).sort((a, b) =>
-    a.createdAt.localeCompare(b.createdAt)
-  );
+  const list = Object.values(approvals).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 
   return (
-    <div className="fixed inset-0 z-40 flex justify-end bg-black/50 backdrop-blur-xs">
-      <div className="flex h-full w-full max-w-lg flex-col border-l border-zinc-800 bg-zinc-950 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3">
-          <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
-            <ShieldAlert className="h-4 w-4 text-amber-400" />
+    <div
+      onClick={() => setOpen(false)}
+      className="fixed inset-0 z-40 flex justify-end backdrop-blur-xs"
+      style={{ backgroundColor: "var(--bg-overlay)" }}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="flex h-full w-full max-w-lg flex-col border-l border-[var(--border-default)] bg-[var(--bg-canvas)]"
+        style={{ boxShadow: "var(--shadow-modal)" }}
+      >
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+          <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+            <ShieldAlert className="h-4 w-4" style={{ color: "var(--warning-text)" }} />
             <span>Global Pending Approvals ({list.length})</span>
           </div>
           <button
             type="button"
             onClick={() => setOpen(false)}
-            className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            className="rounded-lg p-1 text-[var(--text-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-4 w-4" />
           </button>
@@ -34,21 +40,19 @@ export function ApprovalDrawer() {
 
         <div className="flex-1 space-y-3 overflow-y-auto p-4">
           {list.length === 0 ? (
-            <div className="py-12 text-center text-xs text-zinc-500">
+            <div className="py-12 text-center text-xs text-[var(--text-muted)]">
               All clear — no pending tool approvals across any session.
             </div>
           ) : (
             list.map((approval) => {
               const session = sessions[approval.sessionId];
               return (
-                <div key={approval.id} className="space-y-1">
-                  <div className="flex items-center justify-between px-1 text-[11px] text-zinc-400">
-                    <span className="truncate font-medium text-zinc-300">
+                <div key={approval.id} className="space-y-1.5">
+                  <div className="flex items-center justify-between px-1 text-[11px] text-[var(--text-muted)]">
+                    <span className="truncate font-medium text-[var(--text-secondary)]">
                       {session?.title || approval.sessionId}
                     </span>
-                    <span className="truncate font-mono text-[10.5px] text-zinc-500">
-                      {approval.cwd}
-                    </span>
+                    <span className="truncate font-mono text-[10.5px]">{approval.cwd}</span>
                   </div>
                   <ApprovalCard
                     approval={approval}

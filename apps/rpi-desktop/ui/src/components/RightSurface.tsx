@@ -80,16 +80,16 @@ export function RightSurface({ session, view }: RightSurfaceProps) {
   return (
     <aside
       style={{ width: `${width}px` }}
-      className="relative flex h-full shrink-0 flex-col border-l border-zinc-800/80 bg-zinc-950"
+      className="relative flex h-full shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--bg-sidebar)]"
     >
       {/* Drag Resize Handle */}
       <div
         onMouseDown={(e) => startResize(e.clientX)}
-        className="absolute top-0 bottom-0 left-0 z-10 w-1 cursor-col-resize transition hover:bg-sky-500/50"
+        className="absolute top-0 bottom-0 left-0 z-10 w-1 cursor-col-resize transition hover:bg-[var(--accent)]/50"
       />
 
       {/* Surface Tabs Header */}
-      <div className="flex h-11 shrink-0 items-center justify-between border-b border-zinc-800/80 px-3">
+      <div className="flex h-[52px] shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3">
         <div className="flex items-center gap-1">
           {SURFACE_TABS.map((tab) => {
             const selected = tab.id === activeTab.id;
@@ -108,9 +108,10 @@ export function RightSurface({ session, view }: RightSurfaceProps) {
                 }}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
                   selected
-                    ? "bg-zinc-800 text-zinc-100"
-                    : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+                    ? "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
                 }`}
+                style={selected ? { boxShadow: "var(--shadow-xs)" } : undefined}
               >
                 {tab.icon}
                 <span>{tab.label}</span>
@@ -121,7 +122,7 @@ export function RightSurface({ session, view }: RightSurfaceProps) {
         <button
           type="button"
           onClick={() => void toggleRightSurface()}
-          className="rounded-lg p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+          className="rounded-lg p-1 text-[var(--text-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
         >
           <X className="h-3.5 w-3.5" />
         </button>

@@ -18,9 +18,14 @@ interface ToolCallCardProps {
   item: ToolCallItem;
   streamingArgs?: string;
   streamingOutput?: unknown[];
+  defaultExpanded?: boolean;
 }
 
-function summarizeArgs(toolName: string, args: Record<string, unknown>, rawDelta?: string): string {
+function summarizeArgs(
+  toolName: string,
+  args: Record<string, unknown>,
+  rawDelta?: string
+): string {
   const command = typeof args.command === "string" ? args.command : null;
   const path =
     typeof args.path === "string"
@@ -54,7 +59,9 @@ function renderOutputParts(parts?: ContentPart[] | null): string {
   return parts
     .map((part) => {
       if (part.type === "text") return part.text;
-      if (part.type === "file") return `[file: ${part.path ?? part.uri ?? part.name ?? "attachment"}]`;
+      if (part.type === "file") {
+        return `[file: ${part.path ?? part.uri ?? part.name ?? "attachment"}]`;
+      }
       if (part.type === "image") return `[image: ${part.mediaType}]`;
       return JSON.stringify(part.data);
     })
@@ -65,16 +72,24 @@ function LightweightEditDiff({ oldText, newText }: { oldText: string; newText: s
   const removed = oldText.split("\n");
   const added = newText.split("\n");
   return (
-    <div className="overflow-x-auto rounded border border-zinc-800 bg-zinc-950 font-mono text-[11.5px] leading-relaxed">
+    <div className="overflow-x-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-code)] font-mono text-[11.5px] leading-relaxed">
       {removed.map((line, idx) => (
-        <div key={`r-${idx}`} className="bg-rose-950/35 px-2.5 py-0.5 text-rose-300 whitespace-pre">
-          <span className="mr-2 select-none text-rose-500">-</span>
+        <div
+          key={`r-${idx}`}
+          className="px-2.5 py-0.5 whitespace-pre"
+          style={{ backgroundColor: "var(--diff-del-bg)", color: "var(--diff-del-text)" }}
+        >
+          <span className="mr-2 select-none opacity-65">-</span>
           {line}
         </div>
       ))}
       {added.map((line, idx) => (
-        <div key={`a-${idx}`} className="bg-emerald-950/35 px-2.5 py-0.5 text-emerald-300 whitespace-pre">
-          <span className="mr-2 select-none text-emerald-500">+</span>
+        <div
+          key={`a-${idx}`}
+          className="px-2.5 py-0.5 whitespace-pre"
+          style={{ backgroundColor: "var(--diff-add-bg)", color: "var(--diff-add-text)" }}
+        >
+          <span className="mr-2 select-none opacity-65">+</span>
           {line}
         </div>
       ))}
@@ -82,8 +97,13 @@ function LightweightEditDiff({ oldText, newText }: { oldText: string; newText: s
   );
 }
 
-export function ToolCallCard({ item, streamingArgs, streamingOutput }: ToolCallCardProps) {
-  const [expanded, setExpanded] = useState(false);
+export function ToolCallCard({
+  item,
+  streamingArgs,
+  streamingOutput,
+  defaultExpanded = false,
+}: ToolCallCardProps) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
 
   const summary = summarizeArgs(
     item.toolName,
@@ -95,23 +115,38 @@ export function ToolCallCard({ item, streamingArgs, streamingOutput }: ToolCallC
   const statusIcon = (() => {
     switch (item.status) {
       case "in_progress":
-        return <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />;
+        return <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />;
       case "awaiting_approval":
-        return <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-400" />;
+        return (
+          <ShieldAlert
+            className="h-3.5 w-3.5 shrink-0"
+            style={{ color: "var(--warning-text)" }}
+          />
+        );
       case "completed":
         return item.isError ? (
-          <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+          <AlertCircle
+            className="h-3.5 w-3.5 shrink-0"
+            style={{ color: "var(--danger-text)" }}
+          />
         ) : (
-          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400/80" />
+          <CheckCircle2
+            className="h-3.5 w-3.5 shrink-0"
+            style={{ color: "var(--success-text)" }}
+          />
         );
       case "denied":
-        return <XCircle className="h-3.5 w-3.5 shrink-0 text-amber-400" />;
+        return (
+          <XCircle className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--warning-text)" }} />
+        );
       case "failed":
-        return <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />;
+        return (
+          <XCircle className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--danger-text)" }} />
+        );
       case "cancelled":
-        return <XCircle className="h-3.5 w-3.5 shrink-0 text-zinc-500" />;
+        return <XCircle className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />;
       default:
-        return <Wrench className="h-3.5 w-3.5 shrink-0 text-zinc-500" />;
+        return <Wrench className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />;
     }
   })();
 
@@ -141,48 +176,59 @@ export function ToolCallCard({ item, streamingArgs, streamingOutput }: ToolCallC
   const settledOutput = renderOutputParts(item.output);
   const displayOutput = settledOutput || liveStreamText;
 
+  const containerStyle =
+    item.status === "awaiting_approval"
+      ? {
+          borderColor: "var(--warning-border)",
+          backgroundColor: "var(--warning-bg)",
+        }
+      : item.isError || item.status === "failed"
+      ? {
+          borderColor: "var(--danger-border)",
+          backgroundColor: "var(--danger-bg)",
+        }
+      : {
+          borderColor: "var(--border-subtle)",
+          backgroundColor: "var(--bg-surface-subtle)",
+        };
+
   return (
     <div
-      className={`my-1.5 rounded-lg border transition-colors ${
-        item.status === "awaiting_approval"
-          ? "border-amber-500/40 bg-amber-950/15"
-          : item.isError || item.status === "failed"
-          ? "border-rose-500/30 bg-rose-950/10"
-          : "border-zinc-800/80 bg-zinc-900/50"
-      }`}
+      className="my-1.5 overflow-hidden rounded-xl border transition-colors"
+      style={containerStyle}
     >
       <button
         type="button"
         onClick={() => setExpanded((prev) => !prev)}
-        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-zinc-800/30"
+        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs transition hover:bg-[var(--bg-surface-hover)]/60"
       >
         {expanded ? (
-          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
         ) : (
-          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
         )}
         {statusIcon}
         {item.toolName === "bash" ? (
-          <Terminal className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+          <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
         ) : null}
-        <span className="font-mono font-semibold text-zinc-200">{item.toolName}</span>
+        <span className="font-mono font-semibold text-[var(--text-primary)]">{item.toolName}</span>
         {badge ? (
-          <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+          <span className="rounded-md bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
             {badge}
           </span>
         ) : null}
-        <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-zinc-400">
+        <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-[var(--text-secondary)]">
           {summary}
         </span>
         {item.approvalOutcome ? (
-          <span className="rounded bg-zinc-800/80 px-1.5 py-0.5 text-[10px] text-zinc-400">
+          <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
             {item.approvalOutcome}
           </span>
         ) : null}
       </button>
 
       {expanded ? (
-        <div className="space-y-2.5 border-t border-zinc-800/70 px-3 py-2.5 text-xs">
+        <div className="space-y-2.5 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-3.5 py-3 text-xs">
           {isEditWithStrings ? (
             <LightweightEditDiff
               oldText={argsRecord.old_text as string}
@@ -195,10 +241,10 @@ export function ToolCallCard({ item, streamingArgs, streamingOutput }: ToolCallC
             />
           ) : (
             <div>
-              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+              <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                 Arguments
               </div>
-              <pre className="max-h-56 overflow-auto rounded border border-zinc-800/80 bg-zinc-950 p-2 font-mono text-[11.5px] text-zinc-300">
+              <pre className="max-h-56 overflow-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-code)] p-2.5 font-mono text-[11.5px] text-[var(--text-secondary)]">
                 {Object.keys(argsRecord).length > 0
                   ? JSON.stringify(argsRecord, null, 2)
                   : streamingArgs || "{}"}
@@ -208,16 +254,27 @@ export function ToolCallCard({ item, streamingArgs, streamingOutput }: ToolCallC
 
           {displayOutput ? (
             <div>
-              <div className="mb-1 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+              <div className="mb-1 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                 <span>{settledOutput ? "Output" : "Live Output"}</span>
-                {item.isError ? <span className="text-rose-400">error</span> : null}
+                {item.isError ? (
+                  <span style={{ color: "var(--danger-text)" }}>error</span>
+                ) : null}
               </div>
               <pre
-                className={`max-h-80 overflow-auto rounded border p-2 font-mono text-[11.5px] whitespace-pre-wrap break-words ${
+                className="max-h-80 overflow-auto rounded-lg border p-2.5 font-mono text-[11.5px] whitespace-pre-wrap break-words"
+                style={
                   item.isError
-                    ? "border-rose-500/30 bg-rose-950/20 text-rose-200"
-                    : "border-zinc-800/80 bg-zinc-950 text-zinc-300"
-                }`}
+                    ? {
+                        borderColor: "var(--danger-border)",
+                        backgroundColor: "var(--danger-bg)",
+                        color: "var(--danger-text)",
+                      }
+                    : {
+                        borderColor: "var(--border-subtle)",
+                        backgroundColor: "var(--bg-code)",
+                        color: "var(--text-secondary)",
+                      }
+                }
               >
                 {displayOutput}
               </pre>

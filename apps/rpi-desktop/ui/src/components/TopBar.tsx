@@ -1,11 +1,12 @@
 import {
   AlertTriangle,
+  Check,
+  Copy,
   GitBranch,
   Lock,
   PanelLeft,
   PanelRight,
   RefreshCw,
-  Server,
   Settings,
   ShieldAlert,
   SlidersHorizontal,
@@ -21,7 +22,6 @@ interface TopBarProps {
 }
 
 export function TopBar({ session, permissions, lockedReadOnly }: TopBarProps) {
-  const connection = useDesktopStore((s) => s.connection);
   const versionMismatch = useDesktopStore((s) => s.versionMismatch);
   const prefs = useDesktopStore((s) => s.prefs);
   const restartLocalDaemon = useDesktopStore((s) => s.restartLocalDaemon);
@@ -30,11 +30,11 @@ export function TopBar({ session, permissions, lockedReadOnly }: TopBarProps) {
   const updateSessionPermissions = useDesktopStore((s) => s.updateSessionPermissions);
   const updatePreferences = useDesktopStore((s) => s.updatePreferences);
   const toggleRightSurface = useDesktopStore((s) => s.toggleRightSurface);
-  const setConnectionModalOpen = useDesktopStore((s) => s.setConnectionModalOpen);
-  const setSettingsModalOpen = useDesktopStore((s) => s.setSettingsModalOpen);
+  const openSettings = useDesktopStore((s) => s.openSettings);
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [draftTitle, setDraftTitle] = useState("");
+  const [copiedPath, setCopiedPath] = useState(false);
 
   const hasUntrustedRepoPolicy =
     session !== null &&
@@ -47,6 +47,7 @@ export function TopBar({ session, permissions, lockedReadOnly }: TopBarProps) {
             (permissions.repoPolicySummary.modeRelaxations?.length ?? 0) > 0)
       ));
 
+  const sidebarCollapsed = prefs?.sidebarCollapsed ?? false;
   const rightOpen = prefs?.rightSurfaceOpen ?? false;
   const rightTab = prefs?.rightSurfaceTab ?? "inspector";
 
@@ -59,43 +60,30 @@ export function TopBar({ session, permissions, lockedReadOnly }: TopBarProps) {
     }
   };
 
+  const handleCopyCwd = async (cwd: string) => {
+    try {
+      await navigator.clipboard.writeText(cwd);
+      setCopiedPath(true);
+      window.setTimeout(() => setCopiedPath(false), 1500);
+    } catch {
+      // Clipboard may be unavailable.
+    }
+  };
+
   return (
-    <header className="shrink-0 border-b border-zinc-800/80 bg-zinc-950/90">
-      <div className="flex h-12 items-center gap-3 px-4">
-        {/* Sidebar Toggle */}
-        <button
-          type="button"
-          onClick={() =>
-            void updatePreferences({ sidebarCollapsed: !(prefs?.sidebarCollapsed ?? false) })
-          }
-          title="Toggle sidebar"
-          className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-800/80 hover:text-zinc-100"
-        >
-          <PanelLeft className="h-4 w-4" />
-        </button>
-
-        {/* Connection Pill */}
-        <button
-          type="button"
-          onClick={() => setConnectionModalOpen(true)}
-          className="inline-flex items-center gap-2 rounded-full border border-zinc-800 bg-zinc-900/90 px-2.5 py-1 text-xs text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
-        >
-          <span
-            className={`h-2 w-2 rounded-full ${
-              connection?.connected
-                ? versionMismatch
-                  ? "bg-amber-400"
-                  : "bg-emerald-400"
-                : "bg-rose-500"
-            }`}
-          />
-          <Server className="h-3 w-3 text-zinc-500" />
-          <span className="max-w-[140px] truncate font-medium">
-            {connection?.profileName ?? "Disconnected"}
-          </span>
-        </button>
-
-        <div className="h-4 w-px bg-zinc-800" />
+    <header className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/90 backdrop-blur-sm">
+      <div className="flex h-[52px] items-center gap-3 px-4">
+        {/* Sidebar Expand Button (shown when sidebar is collapsed) */}
+        {sidebarCollapsed ? (
+          <button
+            type="button"
+            onClick={() => void updatePreferences({ sidebarCollapsed: false })}
+            title="Expand sidebar (⌘B)"
+            className="rounded-lg p-1.5 text-[var(--text-secondary)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+          >
+            <PanelLeft className="h-4 w-4" />
+          </button>
+        ) : null}
 
         {/* Session Title & Workspace CWD */}
         {session ? (
@@ -111,7 +99,7 @@ export function TopBar({ session, permissions, lockedReadOnly }: TopBarProps) {
                     if (e.key === "Enter") void commitTitle();
                     if (e.key === "Escape") setEditingTitle(false);
                   }}
-                  className="w-64 rounded border border-sky-500 bg-zinc-900 px-2 py-0.5 text-sm font-medium text-zinc-100 focus:outline-none"
+                  className="w-72 rounded-lg border border-[var(--accent)] bg-[var(--bg-input)] px-2 py-0.5 text-sm font-medium text-[var(--text-primary)] focus:outline-none"
                 />
               ) : (
                 <button
@@ -121,88 +109,133 @@ export function TopBar({ session, permissions, lockedReadOnly }: TopBarProps) {
                     setEditingTitle(true);
                   }}
                   title="Click to rename session"
-                  className="truncate text-sm font-medium text-zinc-100 hover:text-sky-300"
+                  className="truncate text-[13.5px] font-semibold tracking-tight text-[var(--text-primary)] transition hover:text-[var(--accent-text)]"
                 >
                   {session.title || session.id}
                 </button>
               )}
               {!session.loaded ? (
-                <span className="rounded bg-zinc-800/80 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                <span className="shrink-0 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-muted)]">
                   disk · read-only until send
                 </span>
               ) : null}
             </div>
-            <div className="truncate font-mono text-[11px] text-zinc-500">{session.cwd}</div>
+            <button
+              type="button"
+              onClick={() => void handleCopyCwd(session.cwd)}
+              title="Click to copy workspace path"
+              className="group inline-flex max-w-full items-center gap-1 font-mono text-[11px] text-[var(--text-muted)] transition hover:text-[var(--text-secondary)]"
+            >
+              <span className="truncate">{session.cwd}</span>
+              {copiedPath ? (
+                <Check
+                  className="h-3 w-3 shrink-0"
+                  style={{ color: "var(--success-text)" }}
+                />
+              ) : (
+                <Copy className="h-2.5 w-2.5 shrink-0 opacity-0 transition group-hover:opacity-100" />
+              )}
+            </button>
           </div>
         ) : (
-          <div className="flex-1 text-xs text-zinc-500">Select or create a session</div>
+          <div className="flex-1 text-xs text-[var(--text-muted)]">
+            Select or create a session
+          </div>
         )}
 
-        {/* Right Surface Switchers & Settings */}
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            disabled={!session}
-            onClick={() => void toggleRightSurface("inspector")}
-            title="Toggle Inspector panel"
-            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition disabled:opacity-40 ${
-              rightOpen && rightTab === "inspector"
-                ? "bg-zinc-800 text-zinc-100"
-                : "text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200"
-            }`}
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Inspector</span>
-          </button>
-          <button
-            type="button"
-            disabled={!session}
-            onClick={() => void toggleRightSurface("tree")}
-            title="Toggle Conversation Tree panel"
-            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition disabled:opacity-40 ${
-              rightOpen && rightTab === "tree"
-                ? "bg-zinc-800 text-zinc-100"
-                : "text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200"
-            }`}
-          >
-            <GitBranch className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Tree</span>
-          </button>
+        {/* Right Surface Segmented Switcher & Quick Settings */}
+        <div className="flex items-center gap-1.5">
+          {session ? (
+            <div className="flex items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-0.5">
+              <button
+                type="button"
+                onClick={() => void toggleRightSurface("inspector")}
+                title="Toggle Inspector panel"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                  rightOpen && rightTab === "inspector"
+                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+                style={
+                  rightOpen && rightTab === "inspector"
+                    ? { boxShadow: "var(--shadow-xs)" }
+                    : undefined
+                }
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Inspector</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void toggleRightSurface("tree")}
+                title="Toggle Conversation Tree panel"
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                  rightOpen && rightTab === "tree"
+                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+                style={
+                  rightOpen && rightTab === "tree"
+                    ? { boxShadow: "var(--shadow-xs)" }
+                    : undefined
+                }
+              >
+                <GitBranch className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Tree</span>
+              </button>
+            </div>
+          ) : null}
+
           <button
             type="button"
             disabled={!session}
             onClick={() => void toggleRightSurface()}
-            title="Collapse/Expand right panel"
-            className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-800/80 hover:text-zinc-100 disabled:opacity-40"
+            title="Toggle right panel (⌘.)"
+            className="rounded-lg p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
           >
             <PanelRight className="h-4 w-4" />
           </button>
-          <button
-            type="button"
-            onClick={() => setSettingsModalOpen(true)}
-            title="Host Configuration ($RPI_HOME/config.toml)"
-            className="rounded-lg p-1.5 text-zinc-400 transition hover:bg-zinc-800/80 hover:text-zinc-100"
-          >
-            <Settings className="h-4 w-4" />
-          </button>
+
+          {sidebarCollapsed ? (
+            <button
+              type="button"
+              onClick={() => openSettings("appearance")}
+              title="Settings (⌘,)"
+              className="rounded-lg p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)]"
+            >
+              <Settings className="h-4 w-4" />
+            </button>
+          ) : null}
         </div>
       </div>
 
       {/* Exception Banner 1: Daemon Protocol Version Mismatch */}
       {versionMismatch ? (
-        <div className="flex items-center justify-between gap-3 border-t border-amber-500/30 bg-amber-950/35 px-4 py-2 text-xs text-amber-200">
+        <div
+          className="flex items-center justify-between gap-3 border-t px-4 py-2 text-xs"
+          style={{
+            borderColor: "var(--warning-border)",
+            backgroundColor: "var(--warning-bg)",
+            color: "var(--warning-text)",
+          }}
+        >
           <div className="flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+            <AlertTriangle className="h-4 w-4 shrink-0" />
             <span>
               Local daemon protocol version mismatch (running{" "}
-              <code className="font-mono">{versionMismatch.running}</code>, expected{" "}
-              <code className="font-mono">{versionMismatch.expected}</code>).
+              <code className="font-mono font-semibold">{versionMismatch.running}</code>, expected{" "}
+              <code className="font-mono font-semibold">{versionMismatch.expected}</code>).
             </span>
           </div>
           <button
             type="button"
             onClick={() => void restartLocalDaemon(false)}
-            className="inline-flex items-center gap-1.5 rounded-md bg-amber-500/20 px-2.5 py-1 font-medium text-amber-100 hover:bg-amber-500/30"
+            className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-medium transition hover:brightness-95"
+            style={{
+              borderColor: "var(--warning-border)",
+              backgroundColor: "var(--bg-surface)",
+              color: "var(--warning-text)",
+            }}
           >
             <RefreshCw className="h-3.5 w-3.5" />
             Restart Local Daemon
@@ -212,9 +245,16 @@ export function TopBar({ session, permissions, lockedReadOnly }: TopBarProps) {
 
       {/* Exception Banner 2: 423 session_locked Read-Only Degradation */}
       {lockedReadOnly && session ? (
-        <div className="flex items-center justify-between gap-3 border-t border-amber-500/30 bg-amber-950/30 px-4 py-2 text-xs text-amber-200">
+        <div
+          className="flex items-center justify-between gap-3 border-t px-4 py-2 text-xs"
+          style={{
+            borderColor: "var(--warning-border)",
+            backgroundColor: "var(--warning-bg)",
+            color: "var(--warning-text)",
+          }}
+        >
           <div className="flex items-center gap-2">
-            <Lock className="h-4 w-4 shrink-0 text-amber-400" />
+            <Lock className="h-4 w-4 shrink-0" />
             <span>
               This session is locked by another process (for example{" "}
               <code className="font-mono">rpi --embedded</code>). Viewing in read-only mode.
@@ -223,7 +263,12 @@ export function TopBar({ session, permissions, lockedReadOnly }: TopBarProps) {
           <button
             type="button"
             onClick={() => void ensureSessionOpen(session.id)}
-            className="rounded-md border border-amber-500/40 px-2.5 py-1 font-medium text-amber-100 hover:bg-amber-500/20"
+            className="rounded-lg border px-2.5 py-1 font-medium transition hover:brightness-95"
+            style={{
+              borderColor: "var(--warning-border)",
+              backgroundColor: "var(--bg-surface)",
+              color: "var(--warning-text)",
+            }}
           >
             Retry Open
           </button>
@@ -232,9 +277,16 @@ export function TopBar({ session, permissions, lockedReadOnly }: TopBarProps) {
 
       {/* Exception Banner 3: Untrusted Repository `.rpi/config.toml` (Zero popup on normal dirs) */}
       {hasUntrustedRepoPolicy && session ? (
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-sky-500/25 bg-sky-950/30 px-4 py-2 text-xs text-sky-100">
+        <div
+          className="flex flex-wrap items-center justify-between gap-3 border-t px-4 py-2 text-xs"
+          style={{
+            borderColor: "var(--accent-border)",
+            backgroundColor: "var(--accent-soft)",
+            color: "var(--accent-text)",
+          }}
+        >
           <div className="flex items-center gap-2">
-            <ShieldAlert className="h-4 w-4 shrink-0 text-sky-400" />
+            <ShieldAlert className="h-4 w-4 shrink-0" />
             <span>
               Repo config <code className="font-mono">.rpi/config.toml</code> is ignored because
               this workspace is untrusted
@@ -250,7 +302,7 @@ export function TopBar({ session, permissions, lockedReadOnly }: TopBarProps) {
               onClick={() =>
                 void updateSessionPermissions(session.id, { workspaceTrust: "trust" })
               }
-              className="rounded-md bg-sky-600 px-2.5 py-1 font-medium text-white hover:bg-sky-500"
+              className="rounded-lg bg-[var(--accent)] px-2.5 py-1 font-medium text-[var(--accent-fg)] transition hover:bg-[var(--accent-hover)]"
             >
               Trust
             </button>
@@ -259,7 +311,7 @@ export function TopBar({ session, permissions, lockedReadOnly }: TopBarProps) {
               onClick={() =>
                 void updateSessionPermissions(session.id, { workspaceTrust: "trust_parent" })
               }
-              className="rounded-md border border-sky-500/40 px-2.5 py-1 font-medium text-sky-200 hover:bg-sky-500/20"
+              className="rounded-lg border border-[var(--accent-border)] bg-[var(--bg-surface)] px-2.5 py-1 font-medium text-[var(--accent-text)] transition hover:bg-[var(--bg-surface-hover)]"
             >
               Trust Parent
             </button>
@@ -268,7 +320,7 @@ export function TopBar({ session, permissions, lockedReadOnly }: TopBarProps) {
               onClick={() =>
                 void updateSessionPermissions(session.id, { workspaceTrust: "untrust" })
               }
-              className="rounded-md border border-zinc-700 px-2.5 py-1 text-zinc-300 hover:bg-zinc-800"
+              className="rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1 text-[var(--text-secondary)] transition hover:bg-[var(--bg-surface-hover)]"
             >
               Keep Ignored
             </button>

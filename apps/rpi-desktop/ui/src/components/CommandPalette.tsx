@@ -1,4 +1,12 @@
-import { FolderPlus, MessageSquare, Plus, Search, Server, Settings } from "lucide-react";
+import {
+  FolderPlus,
+  MessageSquare,
+  Palette,
+  Plus,
+  Search,
+  Server,
+  Settings,
+} from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useDesktopStore } from "../store";
 
@@ -11,8 +19,7 @@ export function CommandPalette() {
   const selectSession = useDesktopStore((s) => s.selectSession);
   const createSession = useDesktopStore((s) => s.createSession);
   const addWorkspace = useDesktopStore((s) => s.addWorkspace);
-  const setConnectionModalOpen = useDesktopStore((s) => s.setConnectionModalOpen);
-  const setSettingsModalOpen = useDesktopStore((s) => s.setSettingsModalOpen);
+  const openSettings = useDesktopStore((s) => s.openSettings);
 
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -63,23 +70,43 @@ export function CommandPalette() {
         },
       },
       {
-        id: "action:connections",
-        label: "Manage Daemon & Remote Connections",
-        sublabel: "Switch profiles, view daemon logs, restart daemon",
+        id: "action:appearance",
+        label: "Appearance & Theme Settings",
+        sublabel: "Switch light/dark palettes, accent color, font size, reading width",
         kind: "action",
         run: () => {
           setOpen(false);
-          setConnectionModalOpen(true);
+          openSettings("appearance");
         },
       },
       {
-        id: "action:settings",
-        label: "Open Host Settings",
-        sublabel: "Edit $RPI_HOME/config.toml providers, defaults, sandbox",
+        id: "action:models",
+        label: "Models & Providers",
+        sublabel: "Configure providers, fetch models, choose default model",
         kind: "action",
         run: () => {
           setOpen(false);
-          setSettingsModalOpen(true);
+          openSettings("models");
+        },
+      },
+      {
+        id: "action:runtime",
+        label: "Runtime & Safety Defaults",
+        sublabel: "Default permission mode, OS sandbox, max steps & idle unload",
+        kind: "action",
+        run: () => {
+          setOpen(false);
+          openSettings("runtime");
+        },
+      },
+      {
+        id: "action:connections",
+        label: "Daemon & Remote Connections",
+        sublabel: "Switch profiles, view daemon logs, restart local daemon",
+        kind: "action",
+        run: () => {
+          setOpen(false);
+          openSettings("connections");
         },
       }
     );
@@ -115,8 +142,7 @@ export function CommandPalette() {
     createSession,
     addWorkspace,
     selectSession,
-    setConnectionModalOpen,
-    setSettingsModalOpen,
+    openSettings,
   ]);
 
   if (!open) return null;
@@ -124,14 +150,16 @@ export function CommandPalette() {
   return (
     <div
       onClick={() => setOpen(false)}
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/65 pt-[14vh] backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-start justify-center pt-[14vh] backdrop-blur-xs"
+      style={{ backgroundColor: "var(--bg-overlay)" }}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-xl overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900 shadow-2xl"
+        className="w-full max-w-xl overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)]"
+        style={{ boxShadow: "var(--shadow-modal)" }}
       >
-        <div className="flex items-center gap-2.5 border-b border-zinc-800 px-4 py-3">
-          <Search className="h-4 w-4 text-zinc-500" />
+        <div className="flex items-center gap-2.5 border-b border-[var(--border-subtle)] px-4 py-3">
+          <Search className="h-4 w-4 text-[var(--text-muted)]" />
           <input
             autoFocus
             value={query}
@@ -154,16 +182,18 @@ export function CommandPalette() {
               }
             }}
             placeholder="Jump to session or run a command..."
-            className="flex-1 bg-transparent text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none"
+            className="flex-1 bg-transparent text-sm text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:outline-none"
           />
-          <kbd className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+          <kbd className="rounded-md bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
             ESC
           </kbd>
         </div>
 
         <div className="max-h-80 overflow-y-auto p-1.5">
           {items.length === 0 ? (
-            <div className="py-8 text-center text-xs text-zinc-500">No matches found.</div>
+            <div className="py-8 text-center text-xs text-[var(--text-muted)]">
+              No matches found.
+            </div>
           ) : (
             items.map((item, idx) => (
               <button
@@ -171,26 +201,30 @@ export function CommandPalette() {
                 type="button"
                 onClick={item.run}
                 onMouseEnter={() => setSelectedIdx(idx)}
-                className={`flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-xs ${
+                className={`flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-xs transition ${
                   idx === selectedIdx
-                    ? "bg-zinc-800 text-zinc-100"
-                    : "text-zinc-300 hover:bg-zinc-800/50"
+                    ? "bg-[var(--bg-surface-hover)] text-[var(--text-primary)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-surface-subtle)]"
                 }`}
               >
                 {item.id === "action:new-session" ? (
-                  <Plus className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                  <Plus className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
                 ) : item.id === "action:add-workspace" ? (
-                  <FolderPlus className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                  <FolderPlus className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                ) : item.id === "action:appearance" ? (
+                  <Palette className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
                 ) : item.id === "action:connections" ? (
-                  <Server className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
-                ) : item.id === "action:settings" ? (
-                  <Settings className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                  <Server className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                ) : item.id === "action:models" || item.id === "action:runtime" ? (
+                  <Settings className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                 ) : (
-                  <MessageSquare className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
+                  <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                 )}
                 <div className="min-w-0 flex-1">
-                  <div className="truncate font-medium">{item.label}</div>
-                  <div className="truncate font-mono text-[10.5px] text-zinc-500">
+                  <div className="truncate font-medium text-[var(--text-primary)]">
+                    {item.label}
+                  </div>
+                  <div className="truncate font-mono text-[10.5px] text-[var(--text-muted)]">
                     {item.sublabel}
                   </div>
                 </div>

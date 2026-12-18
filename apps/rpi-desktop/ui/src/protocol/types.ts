@@ -142,6 +142,15 @@ export type StopDaemonOutcome =
   | { outcome: "not_running" }
   | { outcome: "busy"; activeRuns: number; sessionIds: string[] };
 
+export type ThemeMode = "system" | "light" | "dark";
+export type LightThemePreset = "paper" | "clean";
+export type DarkThemePreset = "graphite" | "slate";
+export type AccentPreset = "blue" | "indigo" | "emerald" | "amber" | "rose" | "neutral";
+export type FontSizePreset = "compact" | "default" | "comfortable";
+export type ContentWidthPreset = "standard" | "wide";
+export type SendShortcut = "enter" | "mod_enter";
+export type SettingsTab = "appearance" | "general" | "models" | "runtime" | "connections";
+
 export interface DesktopPreferences {
   pinnedWorkspaces: string[];
   sidebarCollapsed: boolean;
@@ -156,6 +165,17 @@ export interface DesktopPreferences {
     kind: ProfileKind;
     endpoint?: string | null;
   }>;
+  themeMode: ThemeMode;
+  lightTheme: LightThemePreset;
+  darkTheme: DarkThemePreset;
+  accent: AccentPreset;
+  fontSize: FontSizePreset;
+  contentWidth: ContentWidthPreset;
+  sendShortcut: SendShortcut;
+  defaultExpandReasoning: boolean;
+  defaultExpandTools: boolean;
+  notifyOnApproval: boolean;
+  notifyOnRunComplete: boolean;
 }
 
 export interface DesktopPreferencesPatch {
@@ -165,6 +185,17 @@ export interface DesktopPreferencesPatch {
   rightSurfaceTab?: string;
   rightSurfaceWidth?: number;
   stopIdleDaemonOnExit?: boolean;
+  themeMode?: ThemeMode;
+  lightTheme?: LightThemePreset;
+  darkTheme?: DarkThemePreset;
+  accent?: AccentPreset;
+  fontSize?: FontSizePreset;
+  contentWidth?: ContentWidthPreset;
+  sendShortcut?: SendShortcut;
+  defaultExpandReasoning?: boolean;
+  defaultExpandTools?: boolean;
+  notifyOnApproval?: boolean;
+  notifyOnRunComplete?: boolean;
 }
 
 export type ProviderApi = "openai-chat" | "anthropic-messages";
@@ -201,6 +232,13 @@ export interface ProviderSettingsPatch {
   maxTokens?: number | null;
   contextWindow?: number | null;
   imageInput: boolean;
+  apiKeyOverride?: string | null;
+}
+
+export interface FetchProviderModelsInput {
+  providerName?: string | null;
+  api: ProviderApi;
+  baseUrl: string;
   apiKeyOverride?: string | null;
 }
 

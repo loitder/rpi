@@ -4,11 +4,16 @@
 //! returned to the frontend and are preserved intact when saving edits unless explicitly replaced.
 
 use crate::error::DesktopError;
-use rpi_config::{HostConfigFile, ProviderApi, RpiHome};
+use rpi_config::{HostConfigFile, ProviderApi, RpiHome, expand_env_vars};
 use rpi_policy::{PermissionMode, SandboxModeName};
 use rpi_protocol::ReasoningEffort;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+    time::Duration,
+};
 
 /// Redacted editable host configuration DTO surfaced to the Desktop Settings page.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,6 +174,186 @@ pub fn read_host_settings(home: &RpiHome) -> Result<HostSettingsView, DesktopErr
         max_steps: parsed.defaults.max_steps,
         providers,
     })
+}
+
+/// Input for probing a provider's `/models` discovery endpoint.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchProviderModelsInput {
+    /// Existing provider key in `config.toml` (used to reuse stored literal keys/headers safely).
+    #[serde(default)]
+    pub provider_name: Option<String>,
+    /// Wire protocol (`"openai-chat"` or `"anthropic-messages"`).
+    pub api: ProviderApi,
+    /// Upstream provider base URL.
+    pub base_url: String,
+    /// Optional unsaved API key or `${ENV_VAR}` entered in the UI.
+    #[serde(default)]
+    pub api_key_override: Option<String>,
+}
+
+/// Queries the provider's `/models` endpoint from Rust (keeping stored secrets out of the WebView)
+/// and returns deduplicated, sorted model IDs.
+pub async fn fetch_provider_models(
+    home: &RpiHome,
+    input: FetchProviderModelsInput,
+) -> Result<Vec<String>, DesktopError> {
+    let base = input.base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err(DesktopError::InvalidInput(
+            "provider base URL is required to fetch models".into(),
+        ));
+    }
+
+    let existing_entry = input
+        .provider_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|name| {
+            let path = home.config_file();
+            HostConfigFile::load(&path)
+                .ok()
+                .and_then(|cfg| cfg.providers.get(name).cloned())
+        });
+
+    // Resolve API key without ever sending literal secrets to the frontend.
+    let raw_key = match input.api_key_override.as_deref().map(str::trim) {
+        Some(k) if !k.is_empty() && k != "[configured]" => Some(k.to_owned()),
+        Some("") => None,
+        _ => existing_entry
+            .as_ref()
+            .and_then(|e| e.api_key.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    };
+
+    let resolved_key = match raw_key {
+        Some(raw) => Some(
+            expand_env_vars(&raw, "provider.api_key")
+                .map_err(|err| DesktopError::InvalidInput(err.to_string()))?,
+        ),
+        None => None,
+    };
+
+    // Resolve any extra custom headers from existing `config.toml` entry.
+    let mut extra_headers: Vec<(String, String)> = Vec::new();
+    if let Some(entry) = &existing_entry {
+        for (k, v) in &entry.headers {
+            if let Ok(expanded) = expand_env_vars(v, &format!("provider.headers.{k}")) {
+                extra_headers.push((k.clone(), expanded));
+            }
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|err| DesktopError::Runtime(format!("building HTTP client: {err}")))?;
+
+    let candidate_urls = build_models_urls(base, input.api);
+    let mut last_error: Option<String> = None;
+
+    for url in &candidate_urls {
+        let mut req = client.get(url).header("accept", "application/json");
+        for (k, v) in &extra_headers {
+            req = req.header(k, v);
+        }
+        if let Some(key) = &resolved_key {
+            match input.api {
+                ProviderApi::AnthropicMessages => {
+                    req = req
+                        .header("x-api-key", key)
+                        .header("anthropic-version", "2023-06-01")
+                        .bearer_auth(key);
+                }
+                ProviderApi::OpenAiChat => {
+                    req = req.bearer_auth(key);
+                }
+            }
+        } else if input.api == ProviderApi::AnthropicMessages {
+            req = req.header("anthropic-version", "2023-06-01");
+        }
+
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let body: serde_json::Value = resp.json().await.map_err(|err| {
+                    DesktopError::Runtime(format!("invalid JSON from {url}: {err}"))
+                })?;
+                let models = extract_model_ids(&body);
+                if !models.is_empty() {
+                    return Ok(models);
+                }
+                last_error = Some(format!("{url} returned no models"));
+            }
+            Ok(resp) => {
+                let status = resp.status();
+                let snippet = resp.text().await.unwrap_or_default();
+                let short = snippet.trim().chars().take(160).collect::<String>();
+                last_error = Some(if short.is_empty() {
+                    format!("{url} returned HTTP {status}")
+                } else {
+                    format!("{url} returned HTTP {status}: {short}")
+                });
+            }
+            Err(err) => {
+                last_error = Some(format!("request to {url} failed: {err}"));
+            }
+        }
+    }
+
+    Err(DesktopError::Runtime(last_error.unwrap_or_else(|| {
+        "could not discover models from provider endpoint".into()
+    })))
+}
+
+fn build_models_urls(base: &str, api: ProviderApi) -> Vec<String> {
+    let trimmed = base.trim_end_matches('/');
+    if trimmed.ends_with("/models") {
+        return vec![trimmed.to_owned()];
+    }
+    let has_v1 = trimmed.ends_with("/v1");
+    match (api, has_v1) {
+        (_, true) => vec![format!("{trimmed}/models")],
+        (ProviderApi::AnthropicMessages, false) => {
+            vec![format!("{trimmed}/v1/models"), format!("{trimmed}/models")]
+        }
+        (ProviderApi::OpenAiChat, false) => {
+            vec![format!("{trimmed}/models"), format!("{trimmed}/v1/models")]
+        }
+    }
+}
+
+fn extract_model_ids(body: &serde_json::Value) -> Vec<String> {
+    let mut ids = BTreeSet::new();
+    let arrays = [
+        body.get("data").and_then(serde_json::Value::as_array),
+        body.get("models").and_then(serde_json::Value::as_array),
+        body.as_array(),
+    ];
+    for arr in arrays.into_iter().flatten() {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let t = s.trim();
+                if !t.is_empty() {
+                    ids.insert(t.to_owned());
+                }
+            } else if let Some(obj) = item.as_object() {
+                let candidate = obj
+                    .get("id")
+                    .or_else(|| obj.get("name"))
+                    .or_else(|| obj.get("model"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(id) = candidate {
+                    ids.insert(id.to_owned());
+                }
+            }
+        }
+    }
+    ids.into_iter().collect()
 }
 
 /// Applies `patch` to `$RPI_HOME/config.toml` while preserving existing untouched sections and secrets,
@@ -450,5 +635,38 @@ models = ["gpt-4.1"]
 
         let on_disk = fs::read_to_string(home.config_file()).unwrap();
         assert!(on_disk.contains("literal-secret-must-never-leak"));
+    }
+
+    #[test]
+    fn extract_model_ids_supports_openai_anthropic_and_bare_array_shapes() {
+        let openai = serde_json::json!({
+            "object": "list",
+            "data": [
+                { "id": "gateway/vendor/model-v4" },
+                { "id": "claude-sonnet-4-5" },
+                { "id": "claude-sonnet-4-5" }
+            ]
+        });
+        assert_eq!(
+            extract_model_ids(&openai),
+            vec!["claude-sonnet-4-5", "gateway/vendor/model-v4"]
+        );
+
+        let ollama = serde_json::json!({
+            "models": [{ "name": "qwen2.5-coder:32b" }]
+        });
+        assert_eq!(extract_model_ids(&ollama), vec!["qwen2.5-coder:32b"]);
+
+        assert_eq!(
+            build_models_urls("http://127.0.0.1:3425/v1", ProviderApi::AnthropicMessages),
+            vec!["http://127.0.0.1:3425/v1/models"]
+        );
+        assert_eq!(
+            build_models_urls("https://api.anthropic.com", ProviderApi::AnthropicMessages),
+            vec![
+                "https://api.anthropic.com/v1/models",
+                "https://api.anthropic.com/models"
+            ]
+        );
     }
 }

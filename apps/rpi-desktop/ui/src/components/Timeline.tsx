@@ -11,6 +11,9 @@ interface TimelineProps {
   streamingToolOutput: Record<string, unknown[]>;
   loading: boolean;
   isBusy: boolean;
+  contentWidthClass: string;
+  defaultExpandReasoning: boolean;
+  defaultExpandTools: boolean;
 }
 
 export function Timeline({
@@ -20,6 +23,9 @@ export function Timeline({
   streamingToolOutput,
   loading,
   isBusy,
+  contentWidthClass,
+  defaultExpandReasoning,
+  defaultExpandTools,
 }: TimelineProps) {
   const parentRef = useRef<HTMLDivElement>(null);
   const [stickToBottom, setStickToBottom] = useState(true);
@@ -56,8 +62,8 @@ export function Timeline({
 
   if (loading && items.length === 0) {
     return (
-      <div className="flex flex-1 items-center justify-center text-sm text-zinc-500">
-        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+      <div className="flex flex-1 items-center justify-center text-sm text-[var(--text-muted)]">
+        <Loader2 className="mr-2 h-4 w-4 animate-spin text-[var(--accent)]" />
         Loading session history...
       </div>
     );
@@ -66,26 +72,43 @@ export function Timeline({
   if (items.length === 0) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
-        <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900/70">
-          <MessageSquarePlus className="h-5 w-5 text-zinc-400" />
+        <div
+          className="mb-3.5 flex h-11 w-11 items-center justify-center rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+          style={{ boxShadow: "var(--shadow-card)" }}
+        >
+          <MessageSquarePlus className="h-5 w-5 text-[var(--accent)]" />
         </div>
-        <h3 className="text-sm font-medium text-zinc-200">Ready when you are</h3>
-        <p className="mt-1 max-w-sm text-xs text-zinc-500">
-          Type a prompt below, paste a screenshot, or type <code className="font-mono text-zinc-300">/</code> to invoke a workspace skill.
+        <h3 className="text-sm font-semibold text-[var(--text-primary)]">Ready when you are</h3>
+        <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-[var(--text-secondary)]">
+          Type a prompt below, paste a screenshot, or type{" "}
+          <code className="rounded bg-[var(--bg-surface-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
+            /
+          </code>{" "}
+          to invoke a workspace skill.
         </p>
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-2 text-[11px] text-[var(--text-muted)]">
+          <span className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1">
+            <kbd className="font-mono text-[10px] text-[var(--text-secondary)]">⌘K</kbd>
+            Palette
+          </span>
+          <span className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1">
+            <kbd className="font-mono text-[10px] text-[var(--text-secondary)]">⇧Tab</kbd>
+            Auto / Read-only
+          </span>
+          <span className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1">
+            <kbd className="font-mono text-[10px] text-[var(--text-secondary)]">⌘,</kbd>
+            Settings
+          </span>
+        </div>
       </div>
     );
   }
 
   return (
     <div className="relative flex-1 overflow-hidden">
-      <div
-        ref={parentRef}
-        onScroll={handleScroll}
-        className="h-full overflow-y-auto px-6 py-4"
-      >
+      <div ref={parentRef} onScroll={handleScroll} className="h-full overflow-y-auto px-6 py-5">
         <div
-          className="relative mx-auto max-w-3xl"
+          className={`relative mx-auto ${contentWidthClass}`}
           style={{ height: `${virtualizer.getTotalSize()}px` }}
         >
           {virtualizer.getVirtualItems().map((vItem) => {
@@ -107,6 +130,8 @@ export function Timeline({
                 {renderTimelineItem(item, {
                   streamingArgs: streamingToolArgs[item.id],
                   streamingOutput: streamingToolOutput[item.id],
+                  defaultExpandReasoning,
+                  defaultExpandTools,
                 })}
               </div>
             );
@@ -114,8 +139,10 @@ export function Timeline({
         </div>
 
         {isBusy ? (
-          <div className="mx-auto mt-3 flex max-w-3xl items-center gap-2 text-xs text-zinc-500">
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+          <div
+            className={`mx-auto mt-3 flex ${contentWidthClass} items-center gap-2 text-xs text-[var(--text-muted)]`}
+          >
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
             <span>Working...</span>
           </div>
         ) : null}
@@ -129,7 +156,8 @@ export function Timeline({
             const el = parentRef.current;
             if (el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
           }}
-          className="absolute right-6 bottom-4 inline-flex items-center gap-1.5 rounded-full border border-zinc-700 bg-zinc-900/95 px-3 py-1.5 text-xs text-zinc-200 shadow-lg backdrop-blur transition hover:bg-zinc-800"
+          className="absolute right-6 bottom-4 inline-flex items-center gap-1.5 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)]/95 px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] backdrop-blur transition hover:bg-[var(--bg-surface-hover)]"
+          style={{ boxShadow: "var(--shadow-card)" }}
         >
           <ArrowDown className="h-3.5 w-3.5" />
           <span>Latest</span>

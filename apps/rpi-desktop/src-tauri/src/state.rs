@@ -85,6 +85,75 @@ impl ConnectionProfile {
     }
 }
 
+/// Color scheme preference for the desktop UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// Curated light palette preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LightThemePreset {
+    #[default]
+    Paper,
+    Clean,
+}
+
+/// Curated dark palette preset (low-glare soft charcoal/slate, never pure black).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DarkThemePreset {
+    #[default]
+    Graphite,
+    Slate,
+}
+
+/// Accent color preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentPreset {
+    #[default]
+    Blue,
+    Indigo,
+    Emerald,
+    Amber,
+    Rose,
+    Neutral,
+}
+
+/// Typography scale for prose and UI density.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontSizePreset {
+    Compact,
+    #[default]
+    Default,
+    Comfortable,
+}
+
+/// Maximum horizontal reading width for the conversation timeline and composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentWidthPreset {
+    #[default]
+    Standard,
+    Wide,
+}
+
+/// Composer submit keybinding preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendShortcut {
+    #[default]
+    Enter,
+    ModEnter,
+}
+
 /// Pure UI state persisted exclusively to `$RPI_HOME/desktop.json` (never mixed with `config.toml`
 /// or `workspaces.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +183,39 @@ pub struct DesktopPreferences {
     /// Saved connection profiles (always includes the built-in `"local"` profile).
     #[serde(default = "default_profiles")]
     pub profiles: Vec<ConnectionProfile>,
+    /// Theme color mode (`system` / `light` / `dark`).
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
+    /// Light theme palette preset (`paper` / `clean`).
+    #[serde(default)]
+    pub light_theme: LightThemePreset,
+    /// Dark theme palette preset (`graphite` / `slate`).
+    #[serde(default)]
+    pub dark_theme: DarkThemePreset,
+    /// Accent color preset.
+    #[serde(default)]
+    pub accent: AccentPreset,
+    /// Reading typography scale (`compact` / `default` / `comfortable`).
+    #[serde(default)]
+    pub font_size: FontSizePreset,
+    /// Conversation column max-width (`standard` / `wide`).
+    #[serde(default)]
+    pub content_width: ContentWidthPreset,
+    /// Composer submit shortcut (`enter` / `mod_enter`).
+    #[serde(default)]
+    pub send_shortcut: SendShortcut,
+    /// Whether reasoning items expand automatically by default.
+    #[serde(default)]
+    pub default_expand_reasoning: bool,
+    /// Whether tool call cards expand automatically by default.
+    #[serde(default)]
+    pub default_expand_tools: bool,
+    /// Send native OS notification when a background session requests approval.
+    #[serde(default = "default_true")]
+    pub notify_on_approval: bool,
+    /// Send native OS notification when a background run finishes.
+    #[serde(default = "default_true")]
+    pub notify_on_run_complete: bool,
 }
 
 fn default_surface_tab() -> String {
@@ -122,6 +224,10 @@ fn default_surface_tab() -> String {
 
 const fn default_surface_width() -> u32 {
     360
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 fn default_profile_id() -> String {
@@ -143,6 +249,17 @@ impl Default for DesktopPreferences {
             stop_idle_daemon_on_exit: false,
             active_profile_id: default_profile_id(),
             profiles: default_profiles(),
+            theme_mode: ThemeMode::default(),
+            light_theme: LightThemePreset::default(),
+            dark_theme: DarkThemePreset::default(),
+            accent: AccentPreset::default(),
+            font_size: FontSizePreset::default(),
+            content_width: ContentWidthPreset::default(),
+            send_shortcut: SendShortcut::default(),
+            default_expand_reasoning: false,
+            default_expand_tools: false,
+            notify_on_approval: true,
+            notify_on_run_complete: true,
         }
     }
 }
@@ -349,5 +466,29 @@ mod tests {
         assert!(loaded.right_surface_open);
         assert_eq!(loaded.profiles.len(), 2);
         assert_eq!(loaded.profiles[0].id, LOCAL_PROFILE_ID);
+        assert_eq!(loaded.theme_mode, ThemeMode::System);
+        assert_eq!(loaded.light_theme, LightThemePreset::Paper);
+        assert_eq!(loaded.dark_theme, DarkThemePreset::Graphite);
+        assert!(loaded.notify_on_approval);
+        assert!(loaded.notify_on_run_complete);
+    }
+
+    #[test]
+    fn desktop_preferences_deserializes_legacy_json_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop.json");
+        fs::write(
+            &path,
+            r#"{"sidebarCollapsed":true,"rightSurfaceWidth":400}"#,
+        )
+        .unwrap();
+
+        let loaded = DesktopPreferences::load_or_default(&path);
+        assert!(loaded.sidebar_collapsed);
+        assert_eq!(loaded.right_surface_width, 400);
+        assert_eq!(loaded.theme_mode, ThemeMode::System);
+        assert_eq!(loaded.dark_theme, DarkThemePreset::Graphite);
+        assert_eq!(loaded.send_shortcut, SendShortcut::Enter);
+        assert!(loaded.notify_on_approval);
     }
 }

@@ -8,6 +8,8 @@ import { ToolCallCard } from "./ToolCallCard";
 export interface ItemRenderContext {
   streamingArgs?: string;
   streamingOutput?: unknown[];
+  defaultExpandReasoning?: boolean;
+  defaultExpandTools?: boolean;
 }
 
 export type CustomItemRenderer = (
@@ -41,17 +43,21 @@ function UserMessageView({ item }: { item: Extract<Item, { type: "user_message" 
   const files = item.content.filter((p) => p.type === "file");
 
   return (
-    <div className="my-3 flex justify-end">
-      <div className="max-w-[82%] rounded-2xl border border-zinc-800 bg-zinc-900/90 px-4 py-2.5 shadow-sm">
+    <div className="my-3.5 flex justify-end">
+      <div
+        className="max-w-[82%] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-user-bubble)] px-4 py-2.5"
+        style={{ boxShadow: "var(--shadow-xs)" }}
+      >
         {item.delivery !== "prompt" ? (
-          <div className="mb-1 inline-flex items-center rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wider text-sky-300">
+          <div className="mb-1 inline-flex items-center rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--accent-text)]">
             {item.delivery === "steer" ? "Steer" : "Follow-up"}
           </div>
         ) : null}
         {texts.map((part, idx) => (
           <div
             key={`t-${idx}`}
-            className="whitespace-pre-wrap text-[14px] leading-relaxed text-zinc-100"
+            className="whitespace-pre-wrap text-[var(--text-primary)]"
+            style={{ fontSize: "var(--prose-size)", lineHeight: "var(--prose-leading)" }}
           >
             {part.text}
           </div>
@@ -65,7 +71,7 @@ function UserMessageView({ item }: { item: Extract<Item, { type: "user_message" 
                   key={`img-${idx}`}
                   src={src}
                   alt="Attachment"
-                  className="max-h-40 rounded-lg border border-zinc-700/80 object-contain"
+                  className="max-h-44 rounded-xl border border-[var(--border-default)] object-contain"
                 />
               ) : null;
             })}
@@ -76,7 +82,7 @@ function UserMessageView({ item }: { item: Extract<Item, { type: "user_message" 
             {files.map((f, idx) => (
               <span
                 key={`f-${idx}`}
-                className="rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 font-mono text-[11px] text-zinc-300"
+                className="rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]"
               >
                 {f.name ?? f.path ?? f.uri ?? "file"}
               </span>
@@ -97,15 +103,15 @@ function AssistantMessageView({ item }: { item: Extract<Item, { type: "assistant
 
   if (!text.trim() && item.status === "in_progress") {
     return (
-      <div className="my-2 flex items-center gap-2 text-xs text-zinc-500">
-        <Sparkles className="h-3.5 w-3.5 animate-pulse text-sky-400" />
+      <div className="my-2 flex items-center gap-2 text-xs text-[var(--text-muted)]">
+        <Sparkles className="h-3.5 w-3.5 animate-pulse text-[var(--accent)]" />
         <span>Generating...</span>
       </div>
     );
   }
 
   return (
-    <div className={isCommentary ? "my-1.5 pl-1" : "my-3 pl-1"}>
+    <div className={isCommentary ? "my-1.5 pl-1" : "my-3.5 pl-1"}>
       <MarkdownView text={text} muted={isCommentary} />
     </div>
   );
@@ -115,21 +121,22 @@ function CompactionCard({ item }: { item: Extract<Item, { type: "compaction" }> 
   const [expanded, setExpanded] = useState(false);
   return (
     <div className="my-4">
-      <div className="flex items-center gap-2">
-        <div className="h-px flex-1 bg-zinc-800" />
+      <div className="flex items-center gap-2.5">
+        <div className="h-px flex-1 bg-[var(--border-subtle)]" />
         <button
           type="button"
           onClick={() => setExpanded((prev) => !prev)}
-          className="inline-flex items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900 px-3 py-1 text-[11px] text-zinc-400 transition hover:border-zinc-700 hover:text-zinc-200"
+          className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-[11px] font-medium text-[var(--text-secondary)] transition hover:border-[var(--border-default)] hover:text-[var(--text-primary)]"
+          style={{ boxShadow: "var(--shadow-xs)" }}
         >
-          <Layers className="h-3 w-3 text-sky-400" />
+          <Layers className="h-3 w-3 text-[var(--accent)]" />
           <span>Context compacted</span>
           {expanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
         </button>
-        <div className="h-px flex-1 bg-zinc-800" />
+        <div className="h-px flex-1 bg-[var(--border-subtle)]" />
       </div>
       {expanded ? (
-        <div className="mt-2 rounded-lg border border-zinc-800 bg-zinc-900/60 p-3 text-xs leading-relaxed whitespace-pre-wrap text-zinc-300">
+        <div className="mt-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3.5 text-xs leading-relaxed whitespace-pre-wrap text-[var(--text-secondary)]">
           {item.summary}
         </div>
       ) : null}
@@ -139,9 +146,9 @@ function CompactionCard({ item }: { item: Extract<Item, { type: "compaction" }> 
 
 function DefaultCustomCard({ item }: { item: Extract<Item, { type: "custom" }> }) {
   return (
-    <div className="my-2 rounded-lg border border-zinc-800 bg-zinc-900/40 p-2.5 text-xs">
-      <div className="mb-1 font-mono text-[11px] text-zinc-400">custom:{item.kind}</div>
-      <pre className="overflow-auto font-mono text-[11px] text-zinc-300">
+    <div className="my-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-3 text-xs">
+      <div className="mb-1 font-mono text-[11px] text-[var(--text-muted)]">custom:{item.kind}</div>
+      <pre className="overflow-auto font-mono text-[11px] text-[var(--text-secondary)]">
         {JSON.stringify(item.data, null, 2)}
       </pre>
     </div>
@@ -155,13 +162,16 @@ export function renderTimelineItem(item: Item, ctx: ItemRenderContext): ReactNod
     case "assistant_message":
       return <AssistantMessageView item={item} />;
     case "reasoning":
-      return <ReasoningCard item={item} />;
+      return (
+        <ReasoningCard item={item} defaultExpanded={ctx.defaultExpandReasoning ?? false} />
+      );
     case "tool_call":
       return (
         <ToolCallCard
           item={item}
           streamingArgs={ctx.streamingArgs}
           streamingOutput={ctx.streamingOutput}
+          defaultExpanded={ctx.defaultExpandTools ?? false}
         />
       );
     case "compaction":

@@ -25,6 +25,7 @@ import type {
   EnqueueInputResponse,
   ExpandSkillRequest,
   ExpandSkillResponse,
+  FetchProviderModelsInput,
   ForkSessionRequest,
   HostSettingsUpdate,
   HostSettingsView,
@@ -118,6 +119,10 @@ export class TauriIpcTransport implements RpiTransport {
 
   updateHostSettings(update: HostSettingsUpdate): Promise<HostSettingsView> {
     return invoke("update_host_settings", { update });
+  }
+
+  fetchProviderModels(input: FetchProviderModelsInput): Promise<string[]> {
+    return invoke("fetch_provider_models_cmd", { input });
   }
 
   async pickWorkspaceDirectory(): Promise<string | null> {
