@@ -1,0 +1,253 @@
+import type { components } from "./schema";
+
+type Schemas = components["schemas"];
+
+// =============================================================================
+// Authoritative Wire Types (Derived Directly from `rpi serve openapi`)
+// =============================================================================
+
+export type ApiErrorBody = Schemas["ApiErrorBody"];
+export type ApprovalDecision = Schemas["ApprovalDecision"];
+export type ApprovalId = Schemas["ApprovalId"];
+export type ApprovalKind = Schemas["ApprovalKind"];
+export type ApprovalOutcome = Schemas["ApprovalOutcome"];
+export type ApprovalReply = Schemas["ApprovalReply"];
+export type ApprovalRequest = Schemas["ApprovalRequest"];
+export type ApprovalScope = Schemas["ApprovalScope"];
+export type ApprovalStatus = Schemas["ApprovalStatus"];
+export type ApprovalStatusFilter = Schemas["ApprovalStatusFilter"];
+export type ArchivedFilter = Schemas["ArchivedFilter"];
+export type CheckoutRequest = Schemas["CheckoutRequest"];
+export type CheckoutResponse = Schemas["CheckoutResponse"];
+export type ClearInputsResponse = Schemas["ClearInputsResponse"];
+export type CloseSessionResponse = Schemas["CloseSessionResponse"];
+export type CompactSessionRequest = Schemas["CompactSessionRequest"];
+export type CompactSessionResponse = Schemas["CompactSessionResponse"];
+export type ContentPart = Schemas["ContentPart"];
+export type CreateSessionRequest = Schemas["CreateSessionRequest"];
+export type DeleteSessionResponse = Schemas["DeleteSessionResponse"];
+export type EffectiveRuleDto = Schemas["EffectiveRuleDto"];
+export type EnqueueInputRequest = Schemas["EnqueueInputRequest"];
+export type EnqueueInputResponse = Schemas["EnqueueInputResponse"];
+export type ErrorCode = Schemas["ErrorCode"];
+export type ExpandSkillRequest = Schemas["ExpandSkillRequest"];
+export type ExpandSkillResponse = Schemas["ExpandSkillResponse"];
+export type ForkSessionRequest = Schemas["ForkSessionRequest"];
+export type Input = Schemas["Input"];
+export type InputDelivery = Schemas["InputDelivery"];
+export type Item = Schemas["Item"];
+export type ItemDelta = Schemas["ItemDelta"];
+export type ItemId = Schemas["ItemId"];
+export type ItemStatus = Schemas["ItemStatus"];
+export type ListMeta = Schemas["ListMeta"];
+export type MessagePhase = Schemas["MessagePhase"];
+export type ModelCapabilitiesDto = Schemas["ModelCapabilitiesDto"];
+export type ModelInfo = Schemas["ModelInfo"];
+export type ModelOptionsPatch = Schemas["ModelOptionsPatch"];
+export type OpenSessionRequest = Schemas["OpenSessionRequest"];
+export type OpenSessionResponse = Schemas["OpenSessionResponse"];
+export type PermissionEffectDto = Schemas["PermissionEffectDto"];
+export type PermissionModeDto = Schemas["PermissionModeDto"];
+export type PermissionsConfigDto = Schemas["PermissionsConfigDto"];
+export type PublicConfig = Schemas["PublicConfig"];
+export type ReasoningEffort = Schemas["ReasoningEffort"];
+export type RepoPolicySummaryDto = Schemas["RepoPolicySummaryDto"];
+export type ResourceEntry = Schemas["ResourceEntry"];
+export type ResyncReason = Schemas["ResyncReason"];
+export type RevokeGrantResponse = Schemas["RevokeGrantResponse"];
+export type RiskLevelDto = Schemas["RiskLevelDto"];
+export type Run = Schemas["Run"];
+export type RunId = Schemas["RunId"];
+export type RunStatus = Schemas["RunStatus"];
+export type Sequence = Schemas["Sequence"];
+export type ServerEvent = Schemas["ServerEvent"];
+export type ServerEventPayload = Schemas["ServerEventPayload"];
+export type ServerInfo = Schemas["ServerInfo"];
+export type Session = Schemas["Session"];
+export type SessionCloseReason = Schemas["SessionCloseReason"];
+export type SessionGrantDto = Schemas["SessionGrantDto"];
+export type SessionId = Schemas["SessionId"];
+export type SessionModelRef = Schemas["SessionModelRef"];
+export type SessionPermissionsView = Schemas["SessionPermissionsView"];
+export type SessionResources = Schemas["SessionResources"];
+export type SessionScopeFilter = Schemas["SessionScopeFilter"];
+export type SessionStatus = Schemas["SessionStatus"];
+export type SessionTreeNode = Schemas["SessionTreeNode"];
+export type SessionTreeView = Schemas["SessionTreeView"];
+export type SortOrder = Schemas["SortOrder"];
+export type StartRunRequest = Schemas["StartRunRequest"];
+export type StepFinishReason = Schemas["StepFinishReason"];
+export type StepStatus = Schemas["StepStatus"];
+export type StepSummary = Schemas["StepSummary"];
+export type ToolDeclaration = Schemas["ToolDeclaration"];
+export type ToolOrigin = Schemas["ToolOrigin"];
+export type UpdateSessionPermissionsRequest = Schemas["UpdateSessionPermissionsRequest"];
+export type UpdateSessionRequest = Schemas["UpdateSessionRequest"];
+export type Usage = Schemas["Usage"];
+export type WorkspaceTrustActionDto = Schemas["WorkspaceTrustActionDto"];
+
+export interface ListPage<T> {
+  data: T[];
+  hasMore: boolean;
+  nextCursor?: string | null;
+  meta?: ListMeta | null;
+}
+
+// =============================================================================
+// Desktop Host IPC Types (Tauri Host <-> UI Boundary)
+// =============================================================================
+
+export type ProfileKind = "local_daemon" | "unix" | "http";
+
+export interface ConnectionProfileView {
+  id: string;
+  name: string;
+  kind: ProfileKind;
+  endpoint?: string | null;
+  hasToken: boolean;
+}
+
+export interface UpsertProfileInput {
+  id: string;
+  name: string;
+  kind: ProfileKind;
+  endpoint?: string | null;
+  token?: string | null;
+}
+
+export interface ConnectionSnapshot {
+  connected: boolean;
+  profileId: string;
+  profileName: string;
+  kind: ProfileKind;
+  endpoint: string;
+  serverVersion?: string | null;
+  protocolVersion?: string | null;
+  loadedSessions: number;
+}
+
+export interface DaemonStatus {
+  running: boolean;
+  socket: string;
+  pid?: number | null;
+  version?: string | null;
+  protocolVersion?: string | null;
+  loadedSessions: number;
+  activeRuns: number;
+  versionMismatch: boolean;
+}
+
+export type StopDaemonOutcome =
+  | { outcome: "stopped"; pid: number }
+  | { outcome: "not_running" }
+  | { outcome: "busy"; activeRuns: number; sessionIds: string[] };
+
+export interface DesktopPreferences {
+  pinnedWorkspaces: string[];
+  sidebarCollapsed: boolean;
+  rightSurfaceOpen: boolean;
+  rightSurfaceTab: string;
+  rightSurfaceWidth: number;
+  stopIdleDaemonOnExit: boolean;
+  activeProfileId: string;
+  profiles: Array<{
+    id: string;
+    name: string;
+    kind: ProfileKind;
+    endpoint?: string | null;
+  }>;
+}
+
+export interface DesktopPreferencesPatch {
+  pinnedWorkspaces?: string[];
+  sidebarCollapsed?: boolean;
+  rightSurfaceOpen?: boolean;
+  rightSurfaceTab?: string;
+  rightSurfaceWidth?: number;
+  stopIdleDaemonOnExit?: boolean;
+}
+
+export type ProviderApi = "openai-chat" | "anthropic-messages";
+
+export interface ProviderSettingsItem {
+  name: string;
+  api: ProviderApi;
+  baseUrl: string;
+  models: string[];
+  maxTokens?: number | null;
+  contextWindow?: number | null;
+  imageInput: boolean;
+  hasApiKey: boolean;
+  apiKeyDisplay: string;
+}
+
+export interface HostSettingsView {
+  configPath: string;
+  exists: boolean;
+  model?: string | null;
+  reasoning?: ReasoningEffort | null;
+  permissionMode: "read_only" | "auto" | "full_access";
+  sandboxMode: "read-only" | "workspace-write" | "unrestricted";
+  idleUnloadSeconds?: number | null;
+  maxSteps?: number | null;
+  providers: ProviderSettingsItem[];
+}
+
+export interface ProviderSettingsPatch {
+  name: string;
+  api: ProviderApi;
+  baseUrl: string;
+  models: string[];
+  maxTokens?: number | null;
+  contextWindow?: number | null;
+  imageInput: boolean;
+  apiKeyOverride?: string | null;
+}
+
+export interface HostSettingsUpdate {
+  model?: string | null;
+  reasoning?: ReasoningEffort | null;
+  permissionMode: "read_only" | "auto" | "full_access";
+  sandboxMode: "read-only" | "workspace-write" | "unrestricted";
+  idleUnloadSeconds?: number | null;
+  maxSteps?: number | null;
+  providers: ProviderSettingsPatch[];
+}
+
+export interface IpcErrorPayload {
+  code: string;
+  message: string;
+  errorType?: string | null;
+  retryable: boolean;
+  details?: Record<string, unknown> | null;
+}
+
+export type StreamMessage =
+  | { kind: "event"; event: ServerEvent }
+  | { kind: "error"; message: string }
+  | { kind: "closed" };
+
+export function parseIpcError(err: unknown): IpcErrorPayload {
+  if (err && typeof err === "object" && "code" in err && "message" in err) {
+    const e = err as Partial<IpcErrorPayload>;
+    return {
+      code: String(e.code ?? "unknown_error"),
+      message: String(e.message ?? "Unknown error"),
+      errorType: e.errorType ?? null,
+      retryable: Boolean(e.retryable),
+      details: e.details ?? null,
+    };
+  }
+  if (err instanceof Error) {
+    return {
+      code: "client_error",
+      message: err.message,
+      retryable: false,
+    };
+  }
+  return {
+    code: "client_error",
+    message: String(err),
+    retryable: false,
+  };
+}

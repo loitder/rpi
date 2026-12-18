@@ -2,6 +2,20 @@
 /reference/
 /fixtures/
 
+# Frontend & Tauri desktop build artifacts
+**/node_modules/
+**/dist/
+**/dist-ssr/
+**/.vite/
+*.tsbuildinfo
+*.local
+/apps/rpi-desktop/src-tauri/target/
+/apps/rpi-desktop/src-tauri/binaries/
+/apps/rpi-desktop/src-tauri/gen/
+*.dmg
+*.app/
+*.AppImage
+
 # Local credentials and configuration
 .env
 .env.*
