@@ -86,11 +86,13 @@ allowed_roots = []
 allowed_origins = []
 allow_full_access = false
 idle_unload_seconds = 3600
+# session_dir = "~/.rpi/sessions"   # 可选；默认 $RPI_HOME/sessions，相对路径相对 $RPI_HOME
 ```
 
 - `providers.<name>.api` 支持 `openai-chat` 与 `anthropic-messages`；无需认证时省略 `api_key`；所有模型统一以 `<provider>/<model>` 注册。
 - `providers.*.api_key`、`providers.*.headers.*`、`mcp_servers.*.env.*` 与 `server.token` 均支持 `${ENV_VAR}` 占位符展开（未设置或为空时启动阶段报错），并在所有 API、`Debug` 与日志中严格脱敏。
-- 会话日志默认保存在 `<cwd>/.rpi/sessions/<SessionId>.jsonl`（仅读写 Schema v3），可通过 `--session-dir <DIR>` 覆盖。
+- 会话日志默认全局保存在 `$RPI_HOME/sessions/<SessionId>.jsonl`（默认 `~/.rpi/sessions/`，Unix 目录 `0o700`、文件 `0o600`，仅读写 Schema v3），优先级为 `--session-dir` > `[server].session_dir` > `$RPI_HOME/sessions`（缺失时 Fail-Closed，不再写入工作区 `.rpi/sessions`）。
+- 首次提交用户输入时若会话尚无 `title`，将确定性截取首条用户文本（单行 ≤60 字符）作为默认标题，用户手动设置或重命名后永不覆盖。
 
 ## 3. 监听、鉴权与安全边界
 
@@ -120,7 +122,8 @@ idle_unload_seconds = 3600
 | `GET /v1/sessions` | 分页列出会话（未加载走只读 `SessionStore`） | `scope=all\|loaded\|persisted`, `cwd?`, `archived=false\|true\|all`, `cursor?`, `limit?` | `200`: `ListPage<Session>` |
 | `POST /v1/sessions` | 创建并加载新会话 | `title?`, `cwd?`, `modelId?`, `persistence?`, `options?`, `permissions?`, `approvalTimeoutMs?`, `builtinTools?`, `maxSteps?`, `contextBudget?`, `autoCompact?`, `metadata?` | `201`: `Session` |
 | `GET /v1/sessions/{sessionId}` | 只读获取会话详情（不强制加载） | — | `200`: `Session` |
-| `PATCH /v1/sessions/{sessionId}` | 更新 `title` / `metadata` / `archived`，或空闲时原子切换 `modelId` / `options` | `{ title?, metadata?, archived?, modelId?, options? }` | `200`: `Session` |
+| `PATCH /v1/sessions/{sessionId}` | 更新 `title` / `metadata` / `archived`（支持未加载会话离线更新），或空闲时原子切换 `modelId` / `options` | `{ title?, metadata?, archived?, modelId?, options? }` | `200`: `Session` |
+| `DELETE /v1/sessions/{sessionId}` | 永久删除会话及其 JSONL 日志（校验文件锁防跨进程误删） | `force=false\|true` | `200`: `DeleteSessionResponse` |
 | `POST /v1/sessions/{sessionId}/open` | 加载/恢复已有会话（已加载幂等） | `{ modelId?, options?, permissions?, maxSteps?, approvalTimeoutMs? }` | `200`: `OpenSessionResponse` |
 | `POST /v1/sessions/{sessionId}/close` | 关闭并卸载会话，释放文件写锁 | `{ force?: boolean }`（默认 `false`） | `200`: `CloseSessionResponse` |
 | `POST /v1/sessions/{sessionId}/fork` | 从指定 `fromItemId`（默认末尾）分叉新会话 | `{ fromItemId?, title?, metadata? }` | `201`: `Session` |

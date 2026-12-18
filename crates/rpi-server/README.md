@@ -61,7 +61,7 @@ async fn run_embedded_server() -> Result<(), Box<dyn std::error::Error>> {
 | 分类 | 端点 |
 | --- | --- |
 | 系统与模型 | `GET /healthz`、`GET /readyz`、`GET /openapi.json`、`GET /v1/info`、`GET /v1/config`、`GET /v1/models` |
-| 会话与资源 | `GET/POST /v1/sessions`、`GET/PATCH /v1/sessions/{sessionId}`（含空闲切模型 `modelId`）、`POST .../open`、`POST .../close`、`POST .../fork`、`GET .../resources`、`POST .../skills/{name}/expand` |
+| 会话与资源 | `GET/POST /v1/sessions`、`GET/PATCH/DELETE /v1/sessions/{sessionId}`（含离线元数据更新、空闲切模型 `modelId` 与安全删除）、`POST .../open`、`POST .../close`、`POST .../fork`、`GET .../resources`、`POST .../skills/{name}/expand` |
 | 历史与对话树 | `GET .../items`、`POST .../compact`、`GET .../tree`、`POST .../checkout` |
 | 任务与控制 | `GET/POST .../runs`（`Idempotency-Key`）、`GET .../runs/{runId}`、`GET .../wait`、`GET .../steps`、`POST/DELETE .../inputs`（`steer` / `follow_up`）、`POST .../cancel` |
 | 审批与 SSE | `GET /v1/approvals`、`GET /v1/approvals/{approvalId}`、`POST /v1/approvals/{approvalId}/reply`、`GET /v1/sessions/{sessionId}/events`、`GET /v1/events` |

@@ -46,7 +46,9 @@ pub fn build_router(core: Arc<ServerCore>) -> Router {
         )
         .route(
             "/v1/sessions/{sessionId}",
-            get(routes::sessions::get_session).patch(routes::sessions::update_session),
+            get(routes::sessions::get_session)
+                .patch(routes::sessions::update_session)
+                .delete(routes::sessions::delete_session),
         )
         .route(
             "/v1/sessions/{sessionId}/open",

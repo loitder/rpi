@@ -22,12 +22,12 @@ use rpi_protocol::{
     ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ArchivedFilter,
     CheckoutRequest, CheckoutResponse, ClearInputsResponse, CloseSessionRequest,
     CloseSessionResponse, CompactSessionRequest, CompactSessionResponse, CreateSessionRequest,
-    EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest, ExpandSkillResponse,
-    ForkSessionRequest, HealthResponse, Item, ListPage, ModelInfo, OpenSessionRequest,
-    OpenSessionResponse, PublicConfig, ReadyResponse, RevokeGrantResponse, Run, RunId, ServerInfo,
-    Session, SessionId, SessionPermissionsView, SessionResources, SessionScopeFilter,
-    SessionTreeView, SortOrder, StartRunRequest, StepSummary, UpdateSessionPermissionsRequest,
-    UpdateSessionRequest,
+    DeleteSessionResponse, EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest,
+    ExpandSkillResponse, ForkSessionRequest, HealthResponse, Item, ListPage, ModelInfo,
+    OpenSessionRequest, OpenSessionResponse, PublicConfig, ReadyResponse, RevokeGrantResponse, Run,
+    RunId, ServerInfo, Session, SessionId, SessionPermissionsView, SessionResources,
+    SessionScopeFilter, SessionTreeView, SortOrder, StartRunRequest, StepSummary,
+    UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{fmt, sync::Arc};
@@ -265,6 +265,23 @@ impl RpiClient for HttpClient {
                 force: mode.is_force(),
             })?;
             self.request_json(Method::POST, &path, &[], &[], Some(body))
+                .await
+        })
+    }
+
+    fn delete_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        mode: CloseMode,
+    ) -> BoxFuture<'a, Result<DeleteSessionResponse, ClientError>> {
+        Box::pin(async move {
+            let path = format!("/v1/sessions/{session_id}");
+            let params: Vec<(String, String)> = if mode.is_force() {
+                vec![("force".into(), "true".into())]
+            } else {
+                Vec::new()
+            };
+            self.request_json(Method::DELETE, &path, &params, &[], None)
                 .await
         })
     }

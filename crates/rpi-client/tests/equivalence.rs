@@ -519,11 +519,58 @@ async fn run_contract_suite(client: Client, workspace: &Path, expected_local: bo
         .expect("get_session after close");
     assert!(!unloaded.loaded);
 
+    // Offline metadata PATCH works on unloaded persisted sessions (rename + archive + unarchive).
+    let renamed_offline = client
+        .update_session(
+            &session.id,
+            UpdateSessionRequest {
+                title: Some("Offline Renamed".into()),
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("offline update_session");
+    assert!(!renamed_offline.loaded);
+    assert_eq!(renamed_offline.title.as_deref(), Some("Offline Renamed"));
+    assert!(renamed_offline.archived_at.is_some());
+
+    let unarchived_offline = client
+        .update_session(
+            &session.id,
+            UpdateSessionRequest {
+                archived: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("offline unarchive");
+    assert!(unarchived_offline.archived_at.is_none());
+
     let reopened = client
         .open_session(&session.id, OpenSessionRequest::default())
         .await
         .expect("open_session");
     assert!(reopened.session.loaded);
+    assert_eq!(reopened.session.title.as_deref(), Some("Offline Renamed"));
+
+    // Delete both unloaded (forked) and loaded (session) sessions.
+    let deleted_fork = client
+        .delete_session(&forked.id, CloseMode::Graceful)
+        .await
+        .expect("delete unloaded forked session");
+    assert!(deleted_fork.deleted);
+    assert_eq!(deleted_fork.id, forked.id);
+
+    let deleted_live = client
+        .delete_session(&session.id, CloseMode::Graceful)
+        .await
+        .expect("delete loaded session");
+    assert!(deleted_live.deleted);
+    assert_eq!(deleted_live.id, session.id);
+
+    let err = client.get_session(&session.id).await.unwrap_err();
+    assert_eq!(err.known_code(), Some(ErrorCode::SessionNotFound));
 }
 
 #[cfg(feature = "embedded")]

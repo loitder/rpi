@@ -104,9 +104,11 @@ rpi serve --listen unix:///tmp/rpi.sock            # Unix Socket（自动 0600 �
 rpi attach http://127.0.0.1:4096                   # 挂载远程最近会话（无则新建；退出不中断后台 Run）
 rpi attach unix:///tmp/rpi.sock ses_...            # 直接挂载远程指定会话
 
-# 会话管理（本地或 --attach 远程通用）
-rpi session ls
+# 会话管理（默认存于 ~/.rpi/sessions；本地或 --attach 远程通用）
+rpi session ls                                     # 当前项目会话（-g 跨项目，--all 含归档）
+rpi session rename ses_... 'Auth refactor'
 rpi session fork ses_... --title 'experiment'
+rpi session archive ses_... && rpi session rm ses_...
 ```
 
 ### 4. 无需 API Key，即刻离线体验核心能力

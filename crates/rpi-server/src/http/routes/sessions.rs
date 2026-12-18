@@ -10,10 +10,10 @@ use rpi_harness::ItemQuery;
 use rpi_protocol::{
     ApiErrorEnvelope, ArchivedFilter, CheckoutRequest, CheckoutResponse, CloseSessionRequest,
     CloseSessionResponse, CompactSessionRequest, CompactSessionResponse, CreateSessionRequest,
-    ExpandSkillRequest, ExpandSkillResponse, ForkSessionRequest, Item, ListPage,
-    OpenSessionRequest, OpenSessionResponse, RevokeGrantResponse, RunId, Session, SessionId,
-    SessionPermissionsView, SessionResources, SessionScopeFilter, SessionTreeView, SortOrder,
-    UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    DeleteSessionResponse, ExpandSkillRequest, ExpandSkillResponse, ForkSessionRequest, Item,
+    ListPage, OpenSessionRequest, OpenSessionResponse, RevokeGrantResponse, RunId, Session,
+    SessionId, SessionPermissionsView, SessionResources, SessionScopeFilter, SessionTreeView,
+    SortOrder, UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -35,6 +35,15 @@ pub(crate) struct ListSessionsQuery {
     pub cursor: Option<String>,
     /// Page size limit (1..=200).
     pub limit: Option<usize>,
+}
+
+/// Query parameters for `DELETE /v1/sessions/{sessionId}`.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DeleteSessionQuery {
+    /// Whether to force cancellation and closure if a run is currently active (defaults to `false`).
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// Query parameters for `GET /v1/sessions/{sessionId}/items`.
@@ -148,10 +157,11 @@ pub(crate) async fn get_session(
     request_body = UpdateSessionRequest,
     responses(
         (status = 200, description = "Updated session snapshot", body = Session),
-        (status = 400, description = "Invalid request or session not loaded", body = ApiErrorEnvelope),
+        (status = 400, description = "Invalid request or session not loaded when switching model/options", body = ApiErrorEnvelope),
         (status = 401, description = "Authentication failed", body = ApiErrorEnvelope),
         (status = 404, description = "Session or model not found", body = ApiErrorEnvelope),
-        (status = 409, description = "Session is busy while patching model or options", body = ApiErrorEnvelope)
+        (status = 409, description = "Session is busy while patching model or options", body = ApiErrorEnvelope),
+        (status = 423, description = "Session JSONL log is locked by another owner", body = ApiErrorEnvelope)
     )
 )]
 pub(crate) async fn update_session(
@@ -160,6 +170,32 @@ pub(crate) async fn update_session(
     ApiJson(req): ApiJson<UpdateSessionRequest>,
 ) -> Result<Json<Session>, ServerError> {
     Ok(Json(core.update_session(&session_id, req).await?))
+}
+
+/// Permanently deletes a persisted or loaded session (`DELETE /v1/sessions/{sessionId}`).
+#[utoipa::path(
+    delete,
+    path = "/v1/sessions/{sessionId}",
+    tag = "sessions",
+    params(
+        ("sessionId" = SessionId, Path, description = "Session identifier (`ses_*`)"),
+        DeleteSessionQuery
+    ),
+    responses(
+        (status = 200, description = "Session permanently deleted", body = DeleteSessionResponse),
+        (status = 400, description = "Invalid query parameter", body = ApiErrorEnvelope),
+        (status = 401, description = "Authentication failed", body = ApiErrorEnvelope),
+        (status = 404, description = "Session not found", body = ApiErrorEnvelope),
+        (status = 409, description = "Session is busy and force=false", body = ApiErrorEnvelope),
+        (status = 423, description = "Session JSONL log is locked by another owner", body = ApiErrorEnvelope)
+    )
+)]
+pub(crate) async fn delete_session(
+    State(core): State<Arc<ServerCore>>,
+    ApiPath(session_id): ApiPath<SessionId>,
+    ApiQuery(query): ApiQuery<DeleteSessionQuery>,
+) -> Result<Json<DeleteSessionResponse>, ServerError> {
+    Ok(Json(core.delete_session(&session_id, query.force).await?))
 }
 
 /// Loads or recovers a persisted session into memory (`POST /v1/sessions/{sessionId}/open`).

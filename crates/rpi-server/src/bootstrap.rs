@@ -106,6 +106,7 @@ fn assemble_from_loaded_with_env(
     overrides: &BootstrapOverrides,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<(ServerConfig, ModelRegistry, Vec<McpServerOptions>), StartupError> {
+    let resolved_session_dir = loaded.resolve_session_dir(overrides.session_dir.as_deref());
     let host_permissions = derive_host_permissions(&loaded);
     let workspace_config = loaded.to_workspace_config(overrides.trust_store_path.clone());
     let loaded_files: Vec<String> = loaded
@@ -245,10 +246,12 @@ fn assemble_from_loaded_with_env(
         Some(path) => path.clone(),
         None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };
-    let session_dir = overrides
-        .session_dir
-        .clone()
-        .unwrap_or_else(|| cwd.join(".rpi/sessions"));
+    let session_dir = resolved_session_dir.ok_or_else(|| {
+        StartupError::InvalidConfig(
+            "cannot resolve default session_dir: neither $RPI_HOME nor $HOME is set; pass `--session-dir` or configure `[server].session_dir`"
+                .into(),
+        )
+    })?;
 
     let server_section = cfg.server.unwrap_or_default();
 
@@ -585,6 +588,7 @@ idle_unload_seconds = 300
         assert_eq!(server_cfg.default_bash_timeout, Duration::from_secs(90));
         assert_eq!(mcp_servers.len(), 1);
         assert_eq!(mcp_servers[0].name, "repo-tool");
+        assert_eq!(server_cfg.session_dir, tmp.path().join("rpi-home/sessions"));
         assert!(server_cfg.auth.has_valid_token());
         assert!(server_cfg.workspace_config.is_some());
         assert!(!format!("{server_cfg:?}").contains("tok-top-secret"));
@@ -709,5 +713,45 @@ command_prefix = [["cargo", "test"]]
         );
 
         host.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn assemble_fails_closed_when_session_dir_cannot_be_resolved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("repo");
+        fs::create_dir_all(&ws).unwrap();
+        let explicit_cfg = tmp.path().join("explicit.toml");
+        fs::write(
+            &explicit_cfg,
+            r#"
+[providers.local]
+api = "openai-chat"
+base_url = "http://127.0.0.1:8000/v1"
+models = ["m1"]
+"#,
+        )
+        .unwrap();
+        let paths = ConfigPaths {
+            explicit: Some(explicit_cfg),
+            ..ConfigPaths::default()
+        };
+        let loaded = LoadedConfig::load(
+            &paths,
+            &ws,
+            WorkspaceTrust::Untrusted,
+            &CliPolicyArgs::default(),
+        )
+        .unwrap();
+
+        let err = assemble_from_loaded_with_env(
+            loaded,
+            &BootstrapOverrides {
+                cwd: Some(ws),
+                ..Default::default()
+            },
+            |_| None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, StartupError::InvalidConfig(msg) if msg.contains("session_dir")));
     }
 }

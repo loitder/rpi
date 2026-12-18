@@ -16,6 +16,20 @@ pub(super) enum Action {
     Exit,
     NewSession,
     NextSession,
+    ResumeSession(rpi_protocol::SessionId),
+    RefreshSessions {
+        global: bool,
+        include_archived: bool,
+    },
+    RenameSession {
+        session_id: rpi_protocol::SessionId,
+        title: String,
+    },
+    ArchiveSession {
+        session_id: rpi_protocol::SessionId,
+        archived: bool,
+    },
+    DeleteSession(rpi_protocol::SessionId),
     ScrollUp,
     ScrollDown,
     ScrollLines(i16),

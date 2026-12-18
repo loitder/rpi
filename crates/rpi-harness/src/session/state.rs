@@ -20,6 +20,40 @@ use std::{
     path::PathBuf,
 };
 
+const AUTO_TITLE_MAX_CHARS: usize = 60;
+
+fn derive_auto_title(input: &Input) -> Option<String> {
+    let mut normalized = String::new();
+    for part in input.parts() {
+        if let ContentPart::Text { text } = part {
+            for word in text.split_whitespace() {
+                if !normalized.is_empty() {
+                    normalized.push(' ');
+                }
+                normalized.push_str(word);
+                if normalized.chars().count() > AUTO_TITLE_MAX_CHARS {
+                    break;
+                }
+            }
+            if normalized.chars().count() > AUTO_TITLE_MAX_CHARS {
+                break;
+            }
+        }
+    }
+    if normalized.is_empty() {
+        return None;
+    }
+    if normalized.chars().count() > AUTO_TITLE_MAX_CHARS {
+        let mut truncated: String = normalized.chars().take(AUTO_TITLE_MAX_CHARS - 1).collect();
+        let trimmed_len = truncated.trim_end().len();
+        truncated.truncate(trimmed_len);
+        truncated.push('…');
+        Some(truncated)
+    } else {
+        Some(normalized)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct InputState {
     pub(super) run_id: RunId,
@@ -1254,6 +1288,11 @@ impl SessionState {
                 max_steps,
                 created_at,
             } => {
+                // Deterministically derive a single-line title from the first prompt when no
+                // explicit title has been set, avoiding extra log records or LLM calls.
+                if self.title.is_none() {
+                    self.title = derive_auto_title(&input);
+                }
                 self.observe_run_id(&run_id);
                 self.active = Some(run_id.clone());
                 self.latest_run_id = Some(run_id.clone());

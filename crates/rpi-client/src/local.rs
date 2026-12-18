@@ -12,11 +12,11 @@ use futures::StreamExt;
 use rpi_protocol::{
     ApprovalId, ApprovalReply, ApprovalRequest, CheckoutRequest, CheckoutResponse,
     ClearInputsResponse, CloseSessionRequest, CloseSessionResponse, CompactSessionRequest,
-    CompactSessionResponse, CreateSessionRequest, EnqueueInputRequest, EnqueueInputResponse,
-    ExpandSkillRequest, ExpandSkillResponse, ForkSessionRequest, HealthResponse, Item, ListPage,
-    ModelInfo, OpenSessionRequest, OpenSessionResponse, PublicConfig, ReadyResponse,
-    RevokeGrantResponse, Run, RunId, ServerInfo, Session, SessionId, SessionPermissionsView,
-    SessionResources, SessionTreeView, StartRunRequest, StepSummary,
+    CompactSessionResponse, CreateSessionRequest, DeleteSessionResponse, EnqueueInputRequest,
+    EnqueueInputResponse, ExpandSkillRequest, ExpandSkillResponse, ForkSessionRequest,
+    HealthResponse, Item, ListPage, ModelInfo, OpenSessionRequest, OpenSessionResponse,
+    PublicConfig, ReadyResponse, RevokeGrantResponse, Run, RunId, ServerInfo, Session, SessionId,
+    SessionPermissionsView, SessionResources, SessionTreeView, StartRunRequest, StepSummary,
     UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 use rpi_server::{ItemQuery, RunQuery, ServerCore, ServerError};
@@ -163,6 +163,19 @@ impl RpiClient for LocalClient {
                         force: mode.is_force(),
                     },
                 )
+                .await
+                .map_err(map_server_error)
+        })
+    }
+
+    fn delete_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        mode: CloseMode,
+    ) -> BoxFuture<'a, Result<DeleteSessionResponse, ClientError>> {
+        Box::pin(async move {
+            self.core
+                .delete_session(session_id, mode.is_force())
                 .await
                 .map_err(map_server_error)
         })

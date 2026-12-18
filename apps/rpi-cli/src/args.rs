@@ -48,7 +48,7 @@ pub(crate) struct LocalHostArgs {
     /// Working directory for sessions (default: current directory)
     #[arg(short = 'C', long)]
     pub cwd: Option<PathBuf>,
-    /// Persisted session log directory (local embedded mode only; default: `<cwd>/.rpi/sessions`)
+    /// Persisted session log directory (local embedded mode only; default: `$RPI_HOME/sessions`, i.e. `~/.rpi/sessions`)
     #[arg(long)]
     pub session_dir: Option<PathBuf>,
 }
@@ -158,7 +158,7 @@ pub(crate) struct ServeArgs {
     /// Default workspace directory (default: current directory)
     #[arg(short = 'C', long)]
     pub cwd: Option<PathBuf>,
-    /// Session logs directory (default: `<cwd>/.rpi/sessions`)
+    /// Session logs directory (default: `$RPI_HOME/sessions`, i.e. `~/.rpi/sessions`)
     #[arg(long)]
     pub session_dir: Option<PathBuf>,
     /// Bearer token for `/v1/*` and `/openapi.json` (mandatory on non-loopback TCP)
@@ -201,8 +201,11 @@ pub(crate) struct SessionSubcommand {
 /// Control-plane session management actions under `rpi session`.
 #[derive(Debug, Subcommand)]
 pub(crate) enum SessionAction {
-    /// List sessions (excludes archived sessions by default)
+    /// List sessions (defaults to current working directory, excludes archived)
     Ls {
+        /// List sessions across all working directories instead of only the current cwd
+        #[arg(short = 'g', long)]
+        global: bool,
         /// Include archived sessions
         #[arg(long)]
         all: bool,
@@ -212,6 +215,33 @@ pub(crate) enum SessionAction {
     },
     /// Show the authoritative snapshot of a session
     Show {
+        /// Session identifier (`ses_*`)
+        session_id: SessionId,
+        /// Emit raw `Session` JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename a session's display title (works for both loaded and unloaded sessions)
+    Rename {
+        /// Session identifier (`ses_*`)
+        session_id: SessionId,
+        /// New non-empty session title
+        #[arg(value_parser = nonblank)]
+        title: String,
+        /// Emit raw `Session` JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Archive a session so it is hidden from default listings and `rpi resume`
+    Archive {
+        /// Session identifier (`ses_*`)
+        session_id: SessionId,
+        /// Emit raw `Session` JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore an archived session back into active listings
+    Unarchive {
         /// Session identifier (`ses_*`)
         session_id: SessionId,
         /// Emit raw `Session` JSON
@@ -240,6 +270,17 @@ pub(crate) enum SessionAction {
         #[arg(long)]
         force: bool,
         /// Emit raw `CloseSessionResponse` JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Permanently delete a session and its persisted JSONL log
+    Rm {
+        /// Session identifier (`ses_*`)
+        session_id: SessionId,
+        /// Force cancellation if the session currently has an active run
+        #[arg(long)]
+        force: bool,
+        /// Emit raw `DeleteSessionResponse` JSON
         #[arg(long)]
         json: bool,
     },
@@ -568,6 +609,53 @@ mod tests {
             }
             other => panic!("unexpected session action: {other:?}"),
         }
+
+        // 6b. New session lifecycle subcommands (`ls -g --all`, `rename`, `archive`, `unarchive`, `rm`)
+        let ls = Args::try_parse_from(["rpi", "session", "ls", "-g", "--all", "--json"]).unwrap();
+        assert!(matches!(
+            ls.command,
+            Some(SubCommand::Session(SessionSubcommand {
+                action: SessionAction::Ls {
+                    global: true,
+                    all: true,
+                    json: true
+                },
+                ..
+            }))
+        ));
+        let rename =
+            Args::try_parse_from(["rpi", "session", "rename", "ses_01", "Fix auth"]).unwrap();
+        assert!(matches!(
+            rename.command,
+            Some(SubCommand::Session(SessionSubcommand {
+                action: SessionAction::Rename { ref title, .. },
+                ..
+            })) if title == "Fix auth"
+        ));
+        let archive = Args::try_parse_from(["rpi", "session", "archive", "ses_01"]).unwrap();
+        assert!(matches!(
+            archive.command,
+            Some(SubCommand::Session(SessionSubcommand {
+                action: SessionAction::Archive { .. },
+                ..
+            }))
+        ));
+        let unarchive = Args::try_parse_from(["rpi", "session", "unarchive", "ses_01"]).unwrap();
+        assert!(matches!(
+            unarchive.command,
+            Some(SubCommand::Session(SessionSubcommand {
+                action: SessionAction::Unarchive { .. },
+                ..
+            }))
+        ));
+        let rm = Args::try_parse_from(["rpi", "session", "rm", "ses_01", "--force"]).unwrap();
+        assert!(matches!(
+            rm.command,
+            Some(SubCommand::Session(SessionSubcommand {
+                action: SessionAction::Rm { force: true, .. },
+                ..
+            }))
+        ));
 
         // 7. Doctor + doctor check
         let doctor =

@@ -6,6 +6,7 @@ mod input;
 mod markdown;
 mod notify;
 mod permissions;
+mod sessions;
 mod skills;
 mod terminal;
 mod tool_block;

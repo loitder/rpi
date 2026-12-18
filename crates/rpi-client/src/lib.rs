@@ -35,12 +35,12 @@ use futures::Stream;
 use rpi_protocol::{
     ApprovalId, ApprovalReply, ApprovalRequest, CheckoutRequest, CheckoutResponse,
     ClearInputsResponse, CloseSessionResponse, CompactSessionRequest, CompactSessionResponse,
-    CreateSessionRequest, EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest,
-    ExpandSkillResponse, ForkSessionRequest, HealthResponse, Item, ListPage, ModelInfo,
-    OpenSessionRequest, OpenSessionResponse, PublicConfig, ReadyResponse, RevokeGrantResponse, Run,
-    RunId, ServerEvent, ServerInfo, Session, SessionId, SessionPermissionsView, SessionResources,
-    SessionTreeView, StartRunRequest, StepSummary, UpdateSessionPermissionsRequest,
-    UpdateSessionRequest,
+    CreateSessionRequest, DeleteSessionResponse, EnqueueInputRequest, EnqueueInputResponse,
+    ExpandSkillRequest, ExpandSkillResponse, ForkSessionRequest, HealthResponse, Item, ListPage,
+    ModelInfo, OpenSessionRequest, OpenSessionResponse, PublicConfig, ReadyResponse,
+    RevokeGrantResponse, Run, RunId, ServerEvent, ServerInfo, Session, SessionId,
+    SessionPermissionsView, SessionResources, SessionTreeView, StartRunRequest, StepSummary,
+    UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 use std::{fmt, future::Future, pin::Pin, sync::Arc};
 
@@ -125,6 +125,13 @@ pub trait RpiClient: Send + Sync {
         session_id: &'a SessionId,
         mode: CloseMode,
     ) -> BoxFuture<'a, Result<CloseSessionResponse, ClientError>>;
+
+    /// Permanently deletes a session and its persisted JSONL log (`DELETE /v1/sessions/{sessionId}`).
+    fn delete_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        mode: CloseMode,
+    ) -> BoxFuture<'a, Result<DeleteSessionResponse, ClientError>>;
 
     /// Forks a persisted session into a new independent child session (`POST /v1/sessions/{sessionId}/fork`).
     fn fork_session<'a>(
@@ -481,6 +488,19 @@ impl Client {
         mode: CloseMode,
     ) -> Result<CloseSessionResponse, ClientError> {
         self.inner.close_session(session_id, mode).await
+    }
+
+    /// Permanently deletes a session and its persisted JSONL log (`DELETE /v1/sessions/{sessionId}`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on `session_busy` (for [`CloseMode::Graceful`]), `session_locked`,
+    /// missing session, or transport failure.
+    pub async fn delete_session(
+        &self,
+        session_id: &SessionId,
+        mode: CloseMode,
+    ) -> Result<DeleteSessionResponse, ClientError> {
+        self.inner.delete_session(session_id, mode).await
     }
 
     /// Forks a persisted session into a new independent child session (`POST /v1/sessions/{sessionId}/fork`).
@@ -864,6 +884,14 @@ impl RpiClient for Client {
         mode: CloseMode,
     ) -> BoxFuture<'a, Result<CloseSessionResponse, ClientError>> {
         self.inner.close_session(session_id, mode)
+    }
+
+    fn delete_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        mode: CloseMode,
+    ) -> BoxFuture<'a, Result<DeleteSessionResponse, ClientError>> {
+        self.inner.delete_session(session_id, mode)
     }
 
     fn fork_session<'a>(

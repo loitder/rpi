@@ -285,6 +285,9 @@ pub struct ServerSectionConfig {
     /// Idle session auto-unload timeout in seconds (`None` disables).
     #[serde(default)]
     pub idle_unload_seconds: Option<u64>,
+    /// Persisted session log directory override (supports `~/`; relative paths resolve against `$RPI_HOME`).
+    #[serde(default)]
+    pub session_dir: Option<PathBuf>,
 }
 
 impl fmt::Debug for ServerSectionConfig {
@@ -296,6 +299,7 @@ impl fmt::Debug for ServerSectionConfig {
             .field("allowed_origins", &self.allowed_origins)
             .field("allow_full_access", &self.allow_full_access)
             .field("idle_unload_seconds", &self.idle_unload_seconds)
+            .field("session_dir", &self.session_dir)
             .finish()
     }
 }
@@ -330,6 +334,8 @@ pub struct RedactedConfigView {
     pub server_token_configured: bool,
     /// Whether `full_access` mode is allowed by server policy.
     pub allow_full_access: bool,
+    /// Resolved session log directory (`[server].session_dir` or `$RPI_HOME/sessions`), if resolvable.
+    pub session_dir: Option<String>,
 }
 
 /// Sanitized provider entry inside [`RedactedConfigView`].
@@ -483,6 +489,9 @@ pub(crate) fn merge_config_file(base: &mut ConfigFile, overlay: ConfigFile) {
         }
         if incoming_server.idle_unload_seconds.is_some() {
             target.idle_unload_seconds = incoming_server.idle_unload_seconds;
+        }
+        if incoming_server.session_dir.is_some() {
+            target.session_dir = incoming_server.session_dir;
         }
     }
 }

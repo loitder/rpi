@@ -344,7 +344,48 @@ impl LoadedConfig {
                 .unwrap_or_else(|| DEFAULT_LISTEN_ADDR.to_owned()),
             server_token_configured: server.and_then(|s| s.token.as_ref()).is_some(),
             allow_full_access: server.and_then(|s| s.allow_full_access).unwrap_or(false),
+            session_dir: self
+                .resolve_session_dir(None)
+                .map(|p| p.display().to_string()),
         }
+    }
+
+    /// Returns the default global session log directory (`$RPI_HOME/sessions`), if `$RPI_HOME`
+    /// (or `$HOME`) was resolved during config discovery.
+    #[must_use]
+    pub fn default_session_dir(&self) -> Option<PathBuf> {
+        self.rpi_home.as_ref().map(|home| home.join("sessions"))
+    }
+
+    /// Resolves the effective persisted session log directory following strict precedence:
+    ///
+    /// 1. Explicit runtime/CLI override (`--session-dir`)
+    /// 2. Host-level `[server].session_dir` (expands leading `~/`; relative paths resolve
+    ///    against `$RPI_HOME` when available so behavior is independent of invocation `cwd`)
+    /// 3. Default `$RPI_HOME/sessions`
+    ///
+    /// Returns `None` when none of the above can be resolved (fail-closed; never falls back to
+    /// `<cwd>/.rpi/sessions`).
+    #[must_use]
+    pub fn resolve_session_dir(&self, explicit_override: Option<&Path>) -> Option<PathBuf> {
+        if let Some(dir) = explicit_override {
+            return Some(expand_tilde(dir, self.home_dir.as_deref()));
+        }
+        if let Some(configured) = self
+            .merged
+            .server
+            .as_ref()
+            .and_then(|s| s.session_dir.as_deref())
+        {
+            let expanded = expand_tilde(configured, self.home_dir.as_deref());
+            if expanded.is_relative()
+                && let Some(rpi_home) = self.rpi_home.as_deref()
+            {
+                return Some(rpi_home.join(expanded));
+            }
+            return Some(expanded);
+        }
+        self.default_session_dir()
     }
 
     /// Extracts a long-lived [`WorkspaceConfig`] for per-session policy resolution, trust updates,
@@ -529,6 +570,22 @@ impl WorkspaceConfig {
     ) -> Result<PathBuf, ConfigError> {
         persist_rule_for_scope(cwd, self.rpi_home.as_deref(), scope, draft)
     }
+}
+
+fn expand_tilde(path: &Path, home_dir: Option<&Path>) -> PathBuf {
+    let Some(home) = home_dir else {
+        return path.to_path_buf();
+    };
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if raw == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    path.to_path_buf()
 }
 
 #[cfg(test)]
@@ -753,5 +810,137 @@ bash_timeout_seconds = 90
         )
         .unwrap_err();
         assert!(matches!(err, ConfigError::DisallowedServerSection { .. }));
+    }
+
+    #[test]
+    fn resolve_session_dir_precedence_tilde_relative_and_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let rpi_home = tmp.path().join("rpi-home");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&rpi_home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+
+        let global = rpi_home.join("config.toml");
+        fs::write(
+            &global,
+            r#"
+[providers.demo]
+api = "openai-chat"
+base_url = "http://localhost:8080/v1"
+models = ["m1"]
+"#,
+        )
+        .unwrap();
+
+        let paths = ConfigPaths {
+            home_dir: Some(home.clone()),
+            rpi_home: Some(rpi_home.clone()),
+            user_global: Some(global.clone()),
+            explicit: None,
+            project_shared: None,
+            project_local: None,
+            trust_store: None,
+        };
+
+        // 1. Default falls back to `$RPI_HOME/sessions`.
+        let loaded = LoadedConfig::load(
+            &paths,
+            &ws,
+            WorkspaceTrust::Untrusted,
+            &CliPolicyArgs::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            loaded.resolve_session_dir(None),
+            Some(rpi_home.join("sessions"))
+        );
+        assert_eq!(
+            loaded.redacted_view().session_dir.as_deref(),
+            Some(rpi_home.join("sessions").to_string_lossy().as_ref())
+        );
+
+        // 2. CLI override beats default and expands `~/`.
+        assert_eq!(
+            loaded.resolve_session_dir(Some(Path::new("~/custom-cli-sessions"))),
+            Some(home.join("custom-cli-sessions"))
+        );
+
+        // 3. `[server].session_dir` with relative path resolves against `$RPI_HOME`.
+        fs::write(
+            &global,
+            r#"
+[providers.demo]
+api = "openai-chat"
+base_url = "http://localhost:8080/v1"
+models = ["m1"]
+
+[server]
+session_dir = "custom/sessions"
+"#,
+        )
+        .unwrap();
+        let loaded_rel = LoadedConfig::load(
+            &paths,
+            &ws,
+            WorkspaceTrust::Untrusted,
+            &CliPolicyArgs::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            loaded_rel.resolve_session_dir(None),
+            Some(rpi_home.join("custom/sessions"))
+        );
+
+        // 4. `[server].session_dir` with `~/` expands against `$HOME`.
+        fs::write(
+            &global,
+            r#"
+[providers.demo]
+api = "openai-chat"
+base_url = "http://localhost:8080/v1"
+models = ["m1"]
+
+[server]
+session_dir = "~/shared-sessions"
+"#,
+        )
+        .unwrap();
+        let loaded_tilde = LoadedConfig::load(
+            &paths,
+            &ws,
+            WorkspaceTrust::Untrusted,
+            &CliPolicyArgs::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            loaded_tilde.resolve_session_dir(None),
+            Some(home.join("shared-sessions"))
+        );
+        // Explicit CLI override still wins over `[server].session_dir`.
+        assert_eq!(
+            loaded_tilde.resolve_session_dir(Some(Path::new("/tmp/explicit-sessions"))),
+            Some(PathBuf::from("/tmp/explicit-sessions"))
+        );
+
+        // 5. Missing `$RPI_HOME` and `$HOME` fails closed (`None`) when no override is configured.
+        let headless_paths = ConfigPaths {
+            home_dir: None,
+            rpi_home: None,
+            user_global: None,
+            explicit: None,
+            project_shared: None,
+            project_local: None,
+            trust_store: None,
+        };
+        let loaded_none = LoadedConfig::load(
+            &headless_paths,
+            &ws,
+            WorkspaceTrust::Untrusted,
+            &CliPolicyArgs::default(),
+        )
+        .unwrap();
+        assert_eq!(loaded_none.resolve_session_dir(None), None);
     }
 }

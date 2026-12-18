@@ -13,9 +13,11 @@ use rpi_protocol::{
     SessionModelRef, SessionTreeView, SortOrder, StepSummary,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, RwLock},
+    time::SystemTime,
 };
 
 const DEFAULT_PAGE_LIMIT: usize = 50;
@@ -75,20 +77,34 @@ pub struct ForkOptions {
     pub metadata: Option<BTreeMap<String, String>>,
 }
 
-/// Lock-free read-only directory store for persisted `*.jsonl` sessions plus `fork_session`.
+#[derive(Debug, Clone)]
+struct CachedSessionSummary {
+    modified: SystemTime,
+    len: u64,
+    session: Session,
+}
+
+/// Lock-free read-only directory store for persisted `*.jsonl` sessions plus `fork_session`,
+/// offline metadata updates, and lock-checked session deletion.
 ///
 /// Read operations never acquire write locks, never modify log files, never trigger tail repair,
-/// and never spawn a Session Owner.
+/// and never spawn a Session Owner. An in-process `(mtime, len)` summary cache avoids replaying
+/// unchanged session transcripts on repeated `list_persisted` calls; JSONL logs remain the sole
+/// source of truth.
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     root: PathBuf,
+    summary_cache: Arc<RwLock<HashMap<SessionId, CachedSessionSummary>>>,
 }
 
 impl SessionStore {
     /// Creates a store rooted at `root`.
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            summary_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
     }
 
     /// Returns the root directory storing `ses_*.jsonl` logs.
@@ -124,6 +140,7 @@ impl SessionStore {
         let canonical_filter_cwd = filter.cwd.as_deref().map(|c| {
             fs::canonicalize(c).map_or_else(|_| c.to_owned(), |p| p.display().to_string())
         });
+        let mut seen_ids = HashSet::new();
         for entry in entries {
             let entry = entry.map_err(|source| crate::error::io(&self.root, source))?;
             let path = entry.path();
@@ -136,17 +153,71 @@ impl SessionStore {
             let Ok(id) = stem.parse::<SessionId>() else {
                 continue;
             };
-            let state = match load_state_readonly(&path, &id) {
-                Ok(Some(state)) => state,
-                Ok(None) => continue, // empty file mid-creation
-                Err(SessionError::NotFound(_)) => continue,
-                Err(err) => return Err(err),
+            seen_ids.insert(id.clone());
+
+            let stamp = match entry.metadata() {
+                Ok(meta) => meta.modified().ok().map(|modified| (modified, meta.len())),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(source) => return Err(crate::error::io(&path, source)),
             };
-            let session =
-                state.session_snapshot(false, state.inferred_persisted_status(), None, None);
+
+            let cached = stamp.and_then(|(modified, len)| {
+                self.summary_cache
+                    .read()
+                    .ok()
+                    .and_then(|guard| guard.get(&id).cloned())
+                    .filter(|entry| entry.modified == modified && entry.len == len)
+                    .map(|entry| entry.session)
+            });
+
+            let session = if let Some(session) = cached {
+                session
+            } else {
+                // When filtering by `cwd`, read only the first line (`Fact::Header`, whose `cwd` is
+                // immutable) so unrelated projects in a shared `$RPI_HOME/sessions` directory are
+                // skipped without replaying their full transcripts.
+                if let Some(expected_cwd) = &canonical_filter_cwd {
+                    match read_header_cwd_readonly(&path) {
+                        Ok(Some(header_cwd)) => {
+                            if !cwd_matches(&header_cwd, expected_cwd, filter.cwd.as_deref()) {
+                                continue;
+                            }
+                        }
+                        Ok(None) | Err(SessionError::Corrupt { .. }) => continue,
+                        Err(SessionError::Io { source, .. })
+                            if source.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                let state = match load_state_readonly(&path, &id) {
+                    Ok(Some(state)) => state,
+                    Ok(None)
+                    | Err(SessionError::NotFound(_))
+                    | Err(SessionError::Corrupt { .. }) => continue,
+                    Err(err) => return Err(err),
+                };
+                let session =
+                    state.session_snapshot(false, state.inferred_persisted_status(), None, None);
+                if let Some((modified, len)) = stamp
+                    && let Ok(mut guard) = self.summary_cache.write()
+                {
+                    guard.insert(
+                        id.clone(),
+                        CachedSessionSummary {
+                            modified,
+                            len,
+                            session: session.clone(),
+                        },
+                    );
+                }
+                session
+            };
+
             if let Some(expected_cwd) = &canonical_filter_cwd
-                && &session.cwd != expected_cwd
-                && filter.cwd.as_deref() != Some(session.cwd.as_str())
+                && !cwd_matches(&session.cwd, expected_cwd, filter.cwd.as_deref())
             {
                 continue;
             }
@@ -156,6 +227,9 @@ impl SessionStore {
                 _ => {}
             }
             sessions.push(session);
+        }
+        if let Ok(mut guard) = self.summary_cache.write() {
+            guard.retain(|id, _| seen_ids.contains(id));
         }
         // Newest updated first, tie-breaking deterministically by session ID descending.
         sessions.sort_by(|a, b| {
@@ -303,6 +377,109 @@ impl SessionStore {
         )
     }
 
+    /// Updates persisted metadata (`title`, `metadata`, and/or `archived`) for an unloaded session
+    /// without starting a full Session Owner, MCP connections, or model clients.
+    ///
+    /// Acquires a non-blocking exclusive file lock before appending `SessionMetadataUpdated`,
+    /// failing with [`SessionError::Locked`] if another process holds the session open.
+    ///
+    /// # Errors
+    /// Fails with [`SessionError::NotFound`] if the session does not exist, [`SessionError::Locked`]
+    /// if locked by another owner, or [`SessionError::Corrupt`] if the log fails Schema v3 checks.
+    pub fn update_persisted_metadata(
+        &self,
+        id: &SessionId,
+        title: Option<String>,
+        metadata: Option<BTreeMap<String, String>>,
+        archived: Option<bool>,
+    ) -> Result<Session, SessionError> {
+        let path = self.session_path(id);
+        let (mut storage, loaded) = match Storage::open(&path) {
+            Ok(pair) => pair,
+            Err(SessionError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Err(SessionError::NotFound(id.clone()));
+            }
+            Err(err) => return Err(err),
+        };
+        if loaded.records.is_empty() {
+            return Err(SessionError::Corrupt {
+                record_seq: 1,
+                reason: "missing complete session header".into(),
+            });
+        }
+        // Repair any trailing partial line while we hold the exclusive write lock so the appended
+        // metadata record starts cleanly on a newline boundary.
+        storage.repair_tail(loaded.tail)?;
+        let mut state = replay_records(id, loaded.records)?;
+        if title.is_some() || metadata.is_some() || archived.is_some() {
+            let new_title = title.or_else(|| state.title.clone());
+            let new_metadata = metadata.unwrap_or_else(|| state.metadata.clone());
+            let updated_at = now_utc();
+            let new_archived_at = match archived {
+                Some(true) => Some(
+                    state
+                        .archived_at
+                        .clone()
+                        .unwrap_or_else(|| updated_at.clone()),
+                ),
+                Some(false) => None,
+                None => state.archived_at.clone(),
+            };
+            let fact = Fact::SessionMetadataUpdated {
+                title: new_title,
+                metadata: new_metadata,
+                archived_at: new_archived_at,
+                model: None,
+                updated_at: updated_at.clone(),
+            };
+            state.validate(&fact)?;
+            let next_seq = state
+                .record_seq
+                .checked_next()
+                .ok_or_else(|| SessionError::Invalid("record sequence exhausted".into()))?;
+            let record = Record {
+                schema_version: SCHEMA_VERSION,
+                record_seq: next_seq,
+                timestamp: updated_at.clone(),
+                body: fact.clone(),
+            };
+            storage.append(&record)?;
+            state.record_seq = next_seq;
+            state.apply(fact, updated_at);
+        }
+        drop(storage);
+        if let Ok(mut guard) = self.summary_cache.write() {
+            guard.remove(id);
+        }
+        Ok(state.session_snapshot(false, state.inferred_persisted_status(), None, None))
+    }
+
+    /// Permanently removes a persisted session log from disk after verifying no live owner holds
+    /// its exclusive file lock.
+    ///
+    /// # Errors
+    /// Fails with [`SessionError::NotFound`] if the log does not exist, or [`SessionError::Locked`]
+    /// if another active owner currently holds the log lock.
+    pub fn delete_session(&self, id: &SessionId) -> Result<(), SessionError> {
+        let path = self.session_path(id);
+        match Storage::delete_locked(&path) {
+            Ok(()) => {
+                if let Ok(mut guard) = self.summary_cache.write() {
+                    guard.remove(id);
+                }
+                Ok(())
+            }
+            Err(SessionError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Err(SessionError::NotFound(id.clone()))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn load_required(&self, id: &SessionId) -> Result<SessionState, SessionError> {
         let path = self.session_path(id);
         match load_state_readonly(&path, id)? {
@@ -312,6 +489,37 @@ impl SessionStore {
                 reason: "missing complete session header".into(),
             }),
         }
+    }
+}
+
+fn cwd_matches(session_cwd: &str, canonical_filter: &str, raw_filter: Option<&str>) -> bool {
+    if session_cwd == canonical_filter || raw_filter == Some(session_cwd) {
+        return true;
+    }
+    if let Ok(canon_session) = fs::canonicalize(session_cwd)
+        && canon_session.display().to_string() == canonical_filter
+    {
+        return true;
+    }
+    false
+}
+
+fn read_header_cwd_readonly(path: &Path) -> Result<Option<String>, SessionError> {
+    let Some(record) = Storage::read_first_record_readonly(path)? else {
+        return Ok(None);
+    };
+    if record.record_seq.value() != 1 {
+        return Err(SessionError::Corrupt {
+            record_seq: record.record_seq.value(),
+            reason: "missing session header".into(),
+        });
+    }
+    match record.body {
+        Fact::Header { cwd, .. } => Ok(Some(cwd.display().to_string())),
+        _ => Err(SessionError::Corrupt {
+            record_seq: 1,
+            reason: "missing session header".into(),
+        }),
     }
 }
 
@@ -326,6 +534,10 @@ fn load_state_readonly(path: &Path, id: &SessionId) -> Result<Option<SessionStat
     if records.is_empty() {
         return Ok(None);
     }
+    replay_records(id, records).map(Some)
+}
+
+fn replay_records(id: &SessionId, records: Vec<Record>) -> Result<SessionState, SessionError> {
     let mut state = SessionState::new(
         id.clone(),
         PathBuf::new(),
@@ -350,7 +562,7 @@ fn load_state_readonly(path: &Path, id: &SessionId) -> Result<Option<SessionStat
         state.record_seq = record.record_seq;
         state.apply(record.body, record.timestamp);
     }
-    Ok(Some(state))
+    Ok(state)
 }
 
 fn resolve_limit(limit: Option<usize>) -> Result<usize, SessionError> {

@@ -177,6 +177,11 @@ fn write_doctor_report(
     writeln!(out, "Server Listen:    {}", config.server_listen)?;
     writeln!(
         out,
+        "Session Dir:      {}",
+        config.session_dir.as_deref().unwrap_or("<unresolved>")
+    )?;
+    writeln!(
+        out,
         "Server Token:     {}",
         if config.server_token_configured {
             "[configured]"

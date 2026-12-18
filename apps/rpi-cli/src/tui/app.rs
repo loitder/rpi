@@ -5,6 +5,7 @@ use super::{
     input::{Action, Editor},
     notify,
     permissions::PermissionsPanel,
+    sessions::SessionsPanel,
     skills::Skills,
     terminal::Terminal,
     transcript::Transcript,
@@ -18,11 +19,13 @@ use crate::{
 };
 use crossterm::event::EventStream;
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
-use rpi_client::{Client, ClientEventStream, ListApprovalsQuery, ListItemsQuery};
+use rpi_client::{
+    Client, ClientEventStream, CloseMode, ListApprovalsQuery, ListItemsQuery, ListSessionsQuery,
+};
 use rpi_protocol::{
-    ApprovalRequest, ApprovalStatusFilter, Item, PermissionModeDto, ResourceEntry, RunStatus,
-    ServerEvent, ServerEventPayload, Session, SessionId, SessionPermissionsView, SessionStatus,
-    SortOrder, UpdateSessionPermissionsRequest,
+    ApprovalRequest, ApprovalStatusFilter, ArchivedFilter, Item, PermissionModeDto, ResourceEntry,
+    RunStatus, ServerEvent, ServerEventPayload, Session, SessionId, SessionPermissionsView,
+    SessionStatus, SortOrder, UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -90,6 +93,7 @@ pub(super) struct UiSession {
     pub approvals: super::approvals::Approvals,
     pub permissions: Option<SessionPermissionsView>,
     pub permissions_panel: PermissionsPanel,
+    pub sessions_panel: SessionsPanel,
     pub trust_prompt: TrustPrompt,
     pub editor: Editor,
     pub transcript: Transcript,
@@ -110,6 +114,7 @@ impl UiSession {
             approvals: super::approvals::Approvals::default(),
             permissions: None,
             permissions_panel: PermissionsPanel::default(),
+            sessions_panel: SessionsPanel::default(),
             trust_prompt: TrustPrompt::default(),
             editor: Editor::default(),
             transcript,
@@ -165,6 +170,9 @@ impl UiSession {
             return self
                 .permissions_panel
                 .event(&event, self.permissions.as_ref());
+        }
+        if self.sessions_panel.is_open() {
+            return self.sessions_panel.event(&event, &self.session.id);
         }
         if self.skills.panel_open() {
             return self
@@ -343,15 +351,16 @@ impl App {
         if serial {
             self.busy.insert(id.clone());
         }
-        let active_run_id = self
+        let (active_run_id, session_cwd) = self
             .states
             .get(&id)
-            .and_then(|s| s.session.active_run_id.clone());
+            .map(|s| (s.session.active_run_id.clone(), s.session.cwd.clone()))
+            .unwrap_or_else(|| (None, self.default_cwd.clone()));
         let ctx = CommandContext {
             client: self.client.clone(),
             session_id: id.clone(),
             active_run_id,
-            default_cwd: self.default_cwd.clone(),
+            default_cwd: session_cwd,
             default_model_id: self.default_model_id.clone(),
         };
         self.operations.push(
@@ -404,13 +413,65 @@ impl App {
                     state.session = *session;
                     state.transcript.sync(&state.session, &state.items);
                 }
-                for line in notice {
-                    self.notice(&sid, &line);
+                let panel_open = self
+                    .states
+                    .get(&self.current)
+                    .is_some_and(|s| s.sessions_panel.is_open());
+                if panel_open {
+                    let (global, include_archived) = self
+                        .states
+                        .get(&self.current)
+                        .map(|s| {
+                            (
+                                s.sessions_panel.global(),
+                                s.sessions_panel.include_archived(),
+                            )
+                        })
+                        .unwrap_or((false, false));
+                    self.dispatch_refresh_sessions(global, include_archived);
+                } else {
+                    for line in notice {
+                        self.notice(&sid, &line);
+                    }
+                }
+            }
+            Ok(Outcome::SessionsPanel {
+                sessions,
+                global,
+                include_archived,
+            }) => {
+                if let Some(state) = self.states.get_mut(&id) {
+                    state.transcript.leave_browse();
+                    state.skills.close();
+                    state.permissions_panel.close();
+                    if state.sessions_panel.is_open()
+                        && state.sessions_panel.global() == global
+                        && state.sessions_panel.include_archived() == include_archived
+                    {
+                        state.sessions_panel.sync(sessions);
+                    } else {
+                        state
+                            .sessions_panel
+                            .open(sessions, global, include_archived);
+                    }
+                    state.unread |= id != self.current;
+                }
+            }
+            Ok(Outcome::SessionDeleted(deleted_id)) => {
+                self.states.remove(&deleted_id);
+                if let Some(state) = self.states.get_mut(&self.current) {
+                    state.set_toast(format!("Deleted session {deleted_id}"));
+                    if state.sessions_panel.is_open() {
+                        let global = state.sessions_panel.global();
+                        let include_archived = state.sessions_panel.include_archived();
+                        self.dispatch_refresh_sessions(global, include_archived);
+                    }
                 }
             }
             Ok(Outcome::Skills(skills)) => {
                 if let Some(state) = self.states.get_mut(&id) {
                     state.transcript.leave_browse();
+                    state.sessions_panel.close();
                     state.skills.open(skills);
                     state.unread |= id != self.current;
                 }
@@ -419,6 +480,7 @@ impl App {
                 if let Some(state) = self.states.get_mut(&id) {
                     state.transcript.leave_browse();
                     state.skills.close();
+                    state.sessions_panel.close();
                     state.permissions_panel.open(&view);
                     state.permissions = Some(*view);
                     state.unread |= id != self.current;
@@ -472,6 +534,9 @@ impl App {
             Err(error) => {
                 if !serial && let Some(state) = self.states.get_mut(&id) {
                     state.approvals.failed(format!("{error:#}"));
+                    if state.sessions_panel.is_open() {
+                        state.sessions_panel.set_notice(format!("{error:#}"));
+                    }
                 }
                 self.notice(&id, &format!("{error:#}"));
             }
@@ -758,6 +823,78 @@ impl App {
                 Err(error) => self.notice(&self.current.clone(), &format!("{error:#}")),
             },
             Action::NewSession => self.enqueue(self.current.clone(), Input::parse("/new")?),
+            Action::ResumeSession(target_id) => {
+                if target_id != self.current {
+                    let input = Input::parse(&format!("/resume {target_id}"))?;
+                    self.enqueue(self.current.clone(), input);
+                }
+            }
+            Action::RefreshSessions {
+                global,
+                include_archived,
+            } => {
+                self.dispatch_refresh_sessions(global, include_archived);
+            }
+            Action::RenameSession { session_id, title } => {
+                let client = self.client.clone();
+                let current_id = self.current.clone();
+                self.operations.push(
+                    async move {
+                        let result = client
+                            .update_session(
+                                &session_id,
+                                UpdateSessionRequest {
+                                    title: Some(title),
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            .map(|updated| Outcome::SessionUpdated(Box::new(updated)))
+                            .map_err(Into::into);
+                        (current_id, false, result)
+                    }
+                    .boxed(),
+                );
+            }
+            Action::ArchiveSession {
+                session_id,
+                archived,
+            } => {
+                let client = self.client.clone();
+                let current_id = self.current.clone();
+                self.operations.push(
+                    async move {
+                        let result = client
+                            .update_session(
+                                &session_id,
+                                UpdateSessionRequest {
+                                    archived: Some(archived),
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            .map(|updated| Outcome::SessionUpdated(Box::new(updated)))
+                            .map_err(Into::into);
+                        (current_id, false, result)
+                    }
+                    .boxed(),
+                );
+            }
+            Action::DeleteSession(session_id) => {
+                let client = self.client.clone();
+                let current_id = self.current.clone();
+                self.operations.push(
+                    async move {
+                        let result = client
+                            .delete_session(&session_id, CloseMode::Graceful)
+                            .await
+                            .map(|resp| Outcome::SessionDeleted(resp.id))
+                            .map_err(Into::into);
+                        (current_id, false, result)
+                    }
+                    .boxed(),
+                );
+            }
             Action::NextSession => {
                 let ids: Vec<_> = self.states.keys().cloned().collect();
                 if ids.len() > 1 {
@@ -823,6 +960,40 @@ impl App {
         Ok(())
     }
 
+    fn dispatch_refresh_sessions(&mut self, global: bool, include_archived: bool) {
+        let client = self.client.clone();
+        let id = self.current.clone();
+        let cwd = self
+            .states
+            .get(&id)
+            .map(|s| s.session.cwd.clone())
+            .unwrap_or_else(|| self.default_cwd.clone());
+        self.operations.push(
+            async move {
+                let archived = if include_archived {
+                    ArchivedFilter::All
+                } else {
+                    ArchivedFilter::False
+                };
+                let mut query = ListSessionsQuery::new().with_archived(archived);
+                if !global {
+                    query = query.with_cwd(cwd);
+                }
+                let result = client
+                    .list_sessions(query)
+                    .await
+                    .map(|page| Outcome::SessionsPanel {
+                        sessions: page.data,
+                        global,
+                        include_archived,
+                    })
+                    .map_err(Into::into);
+                (id, false, result)
+            }
+            .boxed(),
+        );
+    }
+
     fn dispatch_set_permission_mode(&mut self, mode: PermissionModeDto) {
         self.dispatch_update_permissions(UpdateSessionPermissionsRequest {
             mode: Some(mode),
@@ -852,7 +1023,9 @@ impl App {
             .get_mut(&self.current)
             .expect("current session registered");
         if state.pending_approvals.is_empty()
-            && (state.permissions_panel.close() || state.skills.close())
+            && (state.permissions_panel.close()
+                || state.sessions_panel.close()
+                || state.skills.close())
         {
             self.frames.dirty = true;
             return Ok(());
@@ -1424,6 +1597,7 @@ tool = "write"
             loaded,
             BootstrapOverrides {
                 cwd: Some(root.path().to_path_buf()),
+                session_dir: Some(root.path().join("sessions")),
                 ..BootstrapOverrides::default()
             },
         )
@@ -1569,6 +1743,7 @@ tool = "write"
             loaded,
             BootstrapOverrides {
                 cwd: Some(root.path().to_path_buf()),
+                session_dir: Some(root.path().join("sessions")),
                 listen: Some("127.0.0.1:0".parse().unwrap()),
                 ..BootstrapOverrides::default()
             },

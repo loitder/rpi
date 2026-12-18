@@ -28,12 +28,12 @@ use rpi_protocol::{
     ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ArchivedFilter,
     CheckoutRequest, CheckoutResponse, ClearInputsResponse, CloseSessionRequest,
     CloseSessionResponse, CompactSessionRequest, CompactSessionResponse, CreateSessionRequest,
-    EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest, ExpandSkillResponse,
-    ForkSessionRequest, HealthResponse, InputDelivery, Item, ListPage, ModelInfo,
-    OpenSessionRequest, OpenSessionResponse, PermissionsConfigDto, PersistenceMode, PublicConfig,
-    ReadyResponse, ResourceEntry, RevokeGrantResponse, Run, RunId, ServerInfo, Session,
-    SessionCloseReason, SessionId, SessionPermissionsView, SessionResources, SessionScopeFilter,
-    SessionStatus, SessionTreeView, SortOrder, StartRunRequest, StepSummary,
+    DeleteSessionResponse, EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest,
+    ExpandSkillResponse, ForkSessionRequest, HealthResponse, InputDelivery, Item, ListPage,
+    ModelInfo, OpenSessionRequest, OpenSessionResponse, PermissionsConfigDto, PersistenceMode,
+    PublicConfig, ReadyResponse, ResourceEntry, RevokeGrantResponse, Run, RunId, ServerInfo,
+    Session, SessionCloseReason, SessionId, SessionPermissionsView, SessionResources,
+    SessionScopeFilter, SessionStatus, SessionTreeView, SortOrder, StartRunRequest, StepSummary,
     UpdateSessionPermissionsRequest, UpdateSessionRequest, WorkspaceTrustActionDto,
 };
 use std::{
@@ -328,6 +328,8 @@ impl ServerCore {
             if let Some(expected_cwd) = &canonical_filter_cwd
                 && &session.cwd != expected_cwd
                 && cwd.as_deref() != Some(session.cwd.as_str())
+                && !std::fs::canonicalize(&session.cwd)
+                    .is_ok_and(|p| p.display().to_string() == *expected_cwd)
             {
                 return false;
             }
@@ -577,22 +579,71 @@ impl ServerCore {
         req: UpdateSessionRequest,
     ) -> Result<Session, ServerError> {
         self.ensure_accepting()?;
-        let handle = self.require_loaded_handle(session_id).await?;
-        let model_switch = if let Some(ref model_id) = req.model_id {
-            let profile = self.models.resolve(Some(model_id))?;
-            let opts = match req.options.as_ref() {
-                Some(patch) => apply_model_options_patch(&profile.default_options, patch),
-                None => profile.default_options.clone(),
+        if let Ok(handle) = self.loaded_handle(session_id).await {
+            let model_switch = if let Some(ref model_id) = req.model_id {
+                let profile = self.models.resolve(Some(model_id))?;
+                let opts = match req.options.as_ref() {
+                    Some(patch) => apply_model_options_patch(&profile.default_options, patch),
+                    None => profile.default_options.clone(),
+                };
+                Some((profile.client.clone(), profile.model.clone(), opts))
+            } else {
+                None
             };
-            Some((profile.client.clone(), profile.model.clone(), opts))
-        } else {
-            None
-        };
-        self.events.touch_activity(session_id);
-        handle
-            .update_session(req, model_switch)
-            .await
+            self.events.touch_activity(session_id);
+            return handle
+                .update_session(req, model_switch)
+                .await
+                .map_err(ServerError::from);
+        }
+
+        // Pure metadata updates (`title` / `metadata` / `archived`) work offline on unloaded
+        // persisted sessions without loading MCP servers or model clients.
+        if req.model_id.is_some() || req.options.is_some() {
+            return Err(self.require_loaded_handle(session_id).await.unwrap_err());
+        }
+        self.store
+            .update_persisted_metadata(session_id, req.title, req.metadata, req.archived)
             .map_err(ServerError::from)
+    }
+
+    /// Permanently deletes a session (`DELETE /v1/sessions/{sessionId}`).
+    ///
+    /// If the session is currently loaded in this server, it is first closed (honoring `force`
+    /// when a run is active) so its file lock is released before unlinking the JSONL log.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`] if the session does not exist,
+    /// [`ServerError::SessionBusy`] if loaded with an active run and `force == false`, or
+    /// [`ServerError::SessionLocked`] if another process holds the log lock.
+    pub async fn delete_session(
+        &self,
+        session_id: &SessionId,
+        force: bool,
+    ) -> Result<DeleteSessionResponse, ServerError> {
+        self.ensure_accepting()?;
+        let was_loaded = self.loaded_handle(session_id).await.is_ok();
+        if was_loaded {
+            self.close_session_with_reason(session_id, force, SessionCloseReason::ClientClosed)
+                .await?;
+            match self.store.delete_session(session_id) {
+                Ok(()) | Err(rpi_harness::SessionError::NotFound(_)) => {
+                    // In-memory sessions have no JSONL file on disk; closing already removed them.
+                    return Ok(DeleteSessionResponse {
+                        id: session_id.clone(),
+                        deleted: true,
+                    });
+                }
+                Err(err) => return Err(ServerError::from(err)),
+            }
+        }
+        self.store
+            .delete_session(session_id)
+            .map_err(ServerError::from)?;
+        Ok(DeleteSessionResponse {
+            id: session_id.clone(),
+            deleted: true,
+        })
     }
 
     /// Queries the live `/permissions` diagnostic view for a loaded session

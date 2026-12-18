@@ -960,3 +960,201 @@ async fn server_ready_metadata_patch_force_close_multimodal_and_approval_contrac
 
     runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn list_persisted_prefilters_header_skips_corrupt_and_sets_private_permissions() {
+    let root = tempfile::tempdir().unwrap();
+    let ws_a = root.path().join("project-a");
+    let ws_b = root.path().join("project-b");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+    let sessions_dir = root.path().join("global-sessions");
+    let path_a = sessions_dir.join("ses_projecta01.jsonl");
+
+    let runtime = Runtime::new();
+    let (client_a, model_a, _) = scripted_client(vec![text_step("ok-a", 5, 5)]);
+    let handle_a = runtime
+        .create_session(SessionOptions {
+            persistence: SessionPersistence::Jsonl(path_a.clone()),
+            workspace: auto_workspace(&ws_a),
+            ..SessionOptions::new(client_a, model_a)
+        })
+        .await
+        .unwrap();
+    let id_a = handle_a.session_id().clone();
+    let run_a = handle_a.submit(Input::from("hello a")).await.unwrap();
+    handle_a.wait(&run_a.id).await.unwrap();
+    runtime.close_session(&id_a, false).await.unwrap();
+
+    // Verify Unix 0o700 dir and 0o600 log file permissions.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(&sessions_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "session dir should be owner-only (0o700)");
+        let file_mode = std::fs::metadata(&path_a).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "session log should be owner-only (0o600)");
+    }
+
+    // Write a completely corrupt session file alongside valid sessions.
+    let corrupt_id: rpi_protocol::SessionId = "ses_corrupt0001".parse().unwrap();
+    std::fs::write(
+        sessions_dir.join(format!("{corrupt_id}.jsonl")),
+        "not valid json at all\n",
+    )
+    .unwrap();
+
+    // Write a session for project B whose line 1 header is valid for ws_b, followed by corrupt line 2.
+    // Filtering for ws_a must skip it at header level without failing.
+    let other_id: rpi_protocol::SessionId = "ses_otherproj01".parse().unwrap();
+    let header_line = serde_json::json!({
+        "schema_version": 3,
+        "record_seq": 1,
+        "timestamp": "2026-01-01T00:00:00Z",
+        "type": "header",
+        "session_id": other_id.to_string(),
+        "cwd": ws_b.display().to_string(),
+        "model": { "id": "mock/test", "provider": "mock" },
+        "created_at": "2026-01-01T00:00:00Z"
+    });
+    std::fs::write(
+        sessions_dir.join(format!("{other_id}.jsonl")),
+        format!("{header_line}\n{{broken-second-line\n"),
+    )
+    .unwrap();
+
+    let store = SessionStore::new(&sessions_dir);
+
+    // Listing for ws_a succeeds and returns only id_a.
+    let filtered = store
+        .list_persisted(
+            SessionListFilter {
+                cwd: Some(ws_a.display().to_string()),
+                archived: ArchivedFilter::False,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(filtered.data.len(), 1);
+    assert_eq!(filtered.data[0].id, id_a);
+
+    // Global listing also skips corrupt files instead of failing the entire list.
+    let all = store
+        .list_persisted(SessionListFilter::default(), None, None)
+        .unwrap();
+    assert_eq!(all.data.len(), 1);
+    assert_eq!(all.data[0].id, id_a);
+
+    // Direct single-session reads still strictly report `SessionError::Corrupt`.
+    assert!(matches!(
+        store.read_session(&corrupt_id),
+        Err(SessionError::Corrupt { .. })
+    ));
+    assert!(matches!(
+        store.read_session(&other_id),
+        Err(SessionError::Corrupt { .. })
+    ));
+
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn auto_title_offline_metadata_update_and_locked_delete_enforce_invariants() {
+    let root = tempfile::tempdir().unwrap();
+    let sessions_dir = root.path().join("sessions");
+    let store = SessionStore::new(&sessions_dir);
+    let runtime = Runtime::new();
+
+    // 1. Auto-title derives from the first user prompt (collapsing whitespace & truncating at 60 chars)
+    // and is never overwritten on subsequent runs.
+    let path_a = sessions_dir.join("ses_autotitle1.jsonl");
+    let (client_a, model_a, _) = scripted_client(vec![
+        text_step("first reply", 5, 5),
+        text_step("second reply", 5, 5),
+    ]);
+    let handle_a = runtime
+        .create_session(SessionOptions {
+            persistence: SessionPersistence::Jsonl(path_a),
+            workspace: auto_workspace(root.path()),
+            ..SessionOptions::new(client_a, model_a)
+        })
+        .await
+        .unwrap();
+    let id_a = handle_a.session_id().clone();
+    assert_eq!(handle_a.session_snapshot().title, None);
+
+    let long_prompt =
+        "   Refactor   session\nstorage to global RPI_HOME/sessions across every crate cleanly   ";
+    let run1 = handle_a.submit(Input::from(long_prompt)).await.unwrap();
+    handle_a.wait(&run1.id).await.unwrap();
+    let derived = handle_a
+        .session_snapshot()
+        .title
+        .expect("auto-title should be set");
+    assert!(derived.chars().count() <= 60, "derived={derived:?}");
+    assert!(derived.ends_with('…'), "derived={derived:?}");
+    assert!(!derived.contains('\n'));
+    assert!(derived.starts_with("Refactor session storage"));
+
+    // Second run must keep the derived title untouched.
+    let run2 = handle_a
+        .submit(Input::from("Completely different follow-up"))
+        .await
+        .unwrap();
+    handle_a.wait(&run2.id).await.unwrap();
+    assert_eq!(
+        handle_a.session_snapshot().title.as_deref(),
+        Some(derived.as_str())
+    );
+
+    // 2. While session A is still open/locked, offline update and delete both fail with Locked.
+    assert!(matches!(
+        store.update_persisted_metadata(&id_a, Some("Blocked".into()), None, None),
+        Err(SessionError::Locked(_))
+    ));
+    assert!(matches!(
+        store.delete_session(&id_a),
+        Err(SessionError::Locked(_))
+    ));
+
+    // 3. After closing session A, offline rename / archive / unarchive persist cleanly.
+    runtime.close_session(&id_a, false).await.unwrap();
+    let renamed = store
+        .update_persisted_metadata(
+            &id_a,
+            Some("Session Storage Overhaul".into()),
+            None,
+            Some(true),
+        )
+        .unwrap();
+    assert!(!renamed.loaded);
+    assert_eq!(renamed.title.as_deref(), Some("Session Storage Overhaul"));
+    assert!(renamed.archived_at.is_some());
+
+    let unarchived = store
+        .update_persisted_metadata(&id_a, None, None, Some(false))
+        .unwrap();
+    assert_eq!(
+        unarchived.title.as_deref(),
+        Some("Session Storage Overhaul")
+    );
+    assert!(unarchived.archived_at.is_none());
+
+    // 4. Safe delete removes the log and subsequent reads return NotFound.
+    store.delete_session(&id_a).unwrap();
+    assert!(matches!(
+        store.read_session(&id_a),
+        Err(SessionError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.delete_session(&id_a),
+        Err(SessionError::NotFound(_))
+    ));
+
+    runtime.shutdown().await.unwrap();
+}

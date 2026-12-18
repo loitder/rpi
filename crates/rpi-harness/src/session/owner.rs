@@ -1139,6 +1139,7 @@ impl Session {
         if effective_max_steps == 0 {
             return Err(SessionError::Invalid("max_steps must be positive".into()));
         }
+        let had_title = self.state.title.is_some();
         let run_id = self.state.next_run_id()?;
         let created_at = now_utc();
         self.commit(Fact::RunAccepted {
@@ -1148,6 +1149,9 @@ impl Session {
             created_at,
         })
         .await?;
+        if !had_title && self.state.title.is_some() {
+            self.emit_session_updated();
+        }
         let created_run = self
             .state
             .run_snapshot(&run_id, false)

@@ -30,10 +30,14 @@ rpi serve --listen 0.0.0.0:4096 --token "$RPI_SERVER_TOKEN" --allowed-roots "$(p
 rpi serve openapi --out openapi.json                              # 离线导出 OpenAPI 3.1 JSON
 
 # 5. 会话控制面管理（默认本地，传 --attach <URL> 连远端）
-rpi session ls [--all] [--json]                                   # 列出会话（默认排除已归档）
+rpi session ls [-g|--global] [--all] [--json]                     # 列出当前工作区会话（-g 跨项目，--all 含归档）
 rpi session show <SESSION_ID> [--json]                            # 查看会话权威快照
+rpi session rename <SESSION_ID> <TITLE> [--json]                  # 重命名会话（支持未加载离线修改）
+rpi session archive <SESSION_ID> [--json]                         # 归档会话
+rpi session unarchive <SESSION_ID> [--json]                       # 取消归档
 rpi session fork <SESSION_ID> [--from ITEM_ID] [--title TEXT] [--json]
 rpi session close <SESSION_ID> [--force] [--json]                 # 关闭并卸载活跃会话
+rpi session rm <SESSION_ID> [--force] [--json]                    # 永久删除会话与磁盘日志
 
 # 6. 离线配置、沙箱与策略诊断
 rpi doctor [--trust|--untrusted] [--json]                         # 统一查看配置层级、Trust、沙箱与遮蔽冲突
@@ -67,7 +71,7 @@ max_steps = 32
 ```
 
 - `providers.*.api_key`、`providers.*.headers.*`、`mcp_servers.*.env.*` 与 `server.token` 支持 `${ENV_VAR}` 占位符展开（未设置或为空时启动阶段报错），并在日志与接口中严格脱敏。
-- 会话日志默认保存在 `<cwd>/.rpi/sessions/<SessionId>.jsonl`（仅读写 Schema v3），可通过 `--session-dir <DIR>` 指定。
+- 会话日志默认全局保存在 `$RPI_HOME/sessions/<SessionId>.jsonl`（默认 `~/.rpi/sessions/`，仅读写 Schema v3），可通过 `--session-dir <DIR>` 或全局 `[server].session_dir` 覆盖。
 
 ## 参数组、短参数与退出码
 
@@ -94,7 +98,7 @@ max_steps = 32
 | | `/follow-up <TEXT>` | 运行中排队后续输入（`enqueue_input`） |
 | | `/cancel` | 请求协作取消当前活跃 Run（`cancel_run`） |
 | **会话管理** | `/new` | 新建并切换会话（`create_session`） |
-| | `/sessions` | 列出可用会话（`list_sessions`） |
+| | `/sessions [-g] [--all]` | 打开交互式会话选择器（切换 / 新建 / 重命名 / 归档 / 删除 / 跨工作区筛选） |
 | | `/resume <SESSION_ID>` | 打开并切换到指定会话（`open_session`） |
 | | `/fork [ITEM_ID]` | 从当前头或指定节点分叉新会话并切换（`fork_session`） |
 | **模型与状态** | `/models` | 列出服务端已配置的模型 Profile（`list_models`） |

@@ -7,11 +7,12 @@ use crate::{
 use clap::{CommandFactory, Parser, Subcommand};
 use rpi_client::{Client, ListSessionsQuery, PageQuery, TreeItems};
 use rpi_protocol::{
-    CheckoutRequest, CheckoutResponse, CompactSessionRequest, CompactSessionResponse,
-    CreateSessionRequest, EnqueueInputRequest, ExpandSkillRequest, ForkSessionRequest,
-    Input as ProtocolInput, InputDelivery, ItemId, ModelInfo, OpenSessionRequest,
-    PermissionModeDto, ResourceEntry, RunId, Session, SessionId, SessionPermissionsView,
-    SessionTreeView, StartRunRequest, UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    ArchivedFilter, CheckoutRequest, CheckoutResponse, CompactSessionRequest,
+    CompactSessionResponse, CreateSessionRequest, EnqueueInputRequest, ExpandSkillRequest,
+    ForkSessionRequest, Input as ProtocolInput, InputDelivery, ItemId, ModelInfo,
+    OpenSessionRequest, PermissionModeDto, ResourceEntry, RunId, Session, SessionId,
+    SessionPermissionsView, SessionTreeView, StartRunRequest, UpdateSessionPermissionsRequest,
+    UpdateSessionRequest,
 };
 
 #[derive(Debug, Parser)]
@@ -25,8 +26,15 @@ struct Schema {
 enum Slash {
     /// Create and switch to a new session
     New,
-    /// List available sessions
-    Sessions,
+    /// Open the interactive session picker (`-g/--global` for all workspaces, `--all` for archived)
+    Sessions {
+        /// Show sessions across all workspaces instead of only the current cwd
+        #[arg(short = 'g', long)]
+        global: bool,
+        /// Include archived sessions
+        #[arg(long)]
+        all: bool,
+    },
     /// Switch to an existing session by ID
     Resume { session: SessionId },
     /// Fork the current session (optionally from ITEM_ID) and switch to the fork
@@ -161,8 +169,13 @@ pub(crate) enum Outcome {
     Cancelled(#[allow(dead_code)] RunId),
     Switched(Box<Session>),
     SessionUpdated(Box<Session>),
+    SessionDeleted(SessionId),
     Snapshot(Box<Session>),
-    Sessions(Vec<Session>),
+    SessionsPanel {
+        sessions: Vec<Session>,
+        global: bool,
+        include_archived: bool,
+    },
     Models(Vec<ModelInfo>),
     CheckedOut(CheckoutResponse),
     Tree(SessionTreeView),
@@ -203,9 +216,22 @@ pub(crate) async fn execute(ctx: CommandContext, input: Input) -> anyhow::Result
         Slash::Status => {
             Outcome::Snapshot(Box::new(ctx.client.get_session(&ctx.session_id).await?))
         }
-        Slash::Sessions => {
-            let page = ctx.client.list_sessions(ListSessionsQuery::new()).await?;
-            Outcome::Sessions(page.data)
+        Slash::Sessions { global, all } => {
+            let archived = if all {
+                ArchivedFilter::All
+            } else {
+                ArchivedFilter::False
+            };
+            let mut query = ListSessionsQuery::new().with_archived(archived);
+            if !global {
+                query = query.with_cwd(ctx.default_cwd.clone());
+            }
+            let page = ctx.client.list_sessions(query).await?;
+            Outcome::SessionsPanel {
+                sessions: page.data,
+                global,
+                include_archived: all,
+            }
         }
         Slash::Models => {
             let page = ctx.client.list_models(PageQuery::new()).await?;
@@ -458,6 +484,8 @@ mod tests {
         assert!(Input::parse("/model claude-sonnet").is_ok());
         assert!(Input::parse("/models").is_ok());
         assert!(Input::parse("/sessions").is_ok());
+        assert!(Input::parse("/sessions -g").is_ok());
+        assert!(Input::parse("/sessions --global --all").is_ok());
         assert!(Input::parse("/permissions").is_ok());
         assert!(Input::parse("/permissions mode read-only").is_ok());
         assert!(Input::parse("/permissions revoke grt_1").is_ok());

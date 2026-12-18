@@ -1,6 +1,8 @@
 //! Black-box integration tests for the orthogonal `rpi` CLI entrypoints.
 
-use rpi_protocol::{CloseSessionResponse, ListPage, ServerEvent, ServerEventPayload, Session};
+use rpi_protocol::{
+    CloseSessionResponse, DeleteSessionResponse, ListPage, ServerEvent, ServerEventPayload, Session,
+};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -18,6 +20,12 @@ fn binary() -> Command {
         .env_remove("RPI_SERVER_TOKEN")
         .env_remove("RPI_CONFIG")
         .env("RPI_HOME", "/nonexistent-rpi-test-home");
+    cmd
+}
+
+fn binary_with_home(rpi_home: &Path) -> Command {
+    let mut cmd = binary();
+    cmd.env("RPI_HOME", rpi_home);
     cmd
 }
 
@@ -97,8 +105,13 @@ impl Drop for ChildGuard {
     }
 }
 
-fn spawn_rpi_serve(root: &Path, listen: &str, token: &str) -> (ChildGuard, String) {
-    let mut child = binary()
+fn spawn_rpi_serve(
+    root: &Path,
+    rpi_home: &Path,
+    listen: &str,
+    token: &str,
+) -> (ChildGuard, String) {
+    let mut child = binary_with_home(rpi_home)
         .args([
             "serve",
             "--cwd",
@@ -215,10 +228,11 @@ fn embedded_run_supports_arg_piped_stdin_dash_json_and_approval_policies() {
         json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"w2","type":"function","function":{"name":"write","arguments":"{\"path\":\"allowed.txt\",\"content\":\"yes\"}"}}]},"finish_reason":"tool_calls"}]}),
         json!({"choices":[{"index":0,"delta":{"content":"WRITE_ALLOWED"},"finish_reason":"stop"}]}),
     ]);
+    let rpi_home = tempfile::tempdir().unwrap();
     write_config_toml(root.path(), &base_url);
 
     // 1. Positional arg
-    let out1 = binary()
+    let out1 = binary_with_home(rpi_home.path())
         .args(["run", "-C", root.path().to_str().unwrap(), "say arg ok"])
         .output()
         .unwrap();
@@ -228,9 +242,12 @@ fn embedded_run_supports_arg_piped_stdin_dash_json_and_approval_policies() {
         String::from_utf8_lossy(&out1.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), "ARG_OK");
+    // Sessions must persist under `$RPI_HOME/sessions`, never inside the workspace `.rpi/sessions`.
+    assert!(!root.path().join(".rpi/sessions").exists());
+    assert!(rpi_home.path().join("sessions").is_dir());
 
     // 2. Piped stdin
-    let mut child2 = binary()
+    let mut child2 = binary_with_home(rpi_home.path())
         .args(["run", "-C", root.path().to_str().unwrap()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -252,7 +269,7 @@ fn embedded_run_supports_arg_piped_stdin_dash_json_and_approval_policies() {
     assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "PIPE_OK");
 
     // 3. Explicit `-` + `--json` (every line must deserialize directly as `rpi_protocol::ServerEvent`)
-    let mut child3 = binary()
+    let mut child3 = binary_with_home(rpi_home.path())
         .args(["run", "-C", root.path().to_str().unwrap(), "--json", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -293,7 +310,7 @@ fn embedded_run_supports_arg_piped_stdin_dash_json_and_approval_policies() {
     );
 
     // 4. Fail-closed write tool rejection
-    let out4 = binary()
+    let out4 = binary_with_home(rpi_home.path())
         .args([
             "run",
             "-C",
@@ -313,7 +330,7 @@ fn embedded_run_supports_arg_piped_stdin_dash_json_and_approval_policies() {
     assert!(String::from_utf8_lossy(&out4.stderr).contains("[write] failed"));
 
     // 5. Explicit `--mode full-access`
-    let out5 = binary()
+    let out5 = binary_with_home(rpi_home.path())
         .args([
             "run",
             "-C",
@@ -348,9 +365,10 @@ fn exercise_remote_server_and_session_commands(root: &Path, listen: &str) {
         json!({"choices":[{"index":0,"delta":{"content":"FIRST_TURN"},"finish_reason":"stop"}]}),
         json!({"choices":[{"index":0,"delta":{"content":"CONTINUED_TURN"},"finish_reason":"stop"}]}),
     ]);
+    let rpi_home = tempfile::tempdir().unwrap();
     write_config_toml(root, &base_url);
 
-    let (_server, endpoint) = spawn_rpi_serve(root, listen, token);
+    let (_server, endpoint) = spawn_rpi_serve(root, rpi_home.path(), listen, token);
 
     // 1. Missing token is rejected
     let unauth = binary()
@@ -387,10 +405,30 @@ fn exercise_remote_server_and_session_commands(root: &Path, listen: &str) {
     );
     assert_eq!(String::from_utf8_lossy(&first.stdout).trim(), "FIRST_TURN");
 
-    // 3. `rpi session --attach ... ls --json` returns the created session ID
-    let ls = binary()
+    // 3. `rpi session --attach ... ls --json` defaults to current cwd (empty when invoked from
+    // another directory), whereas `-C <root>` or `-g/--global` returns the created session with
+    // its auto-derived title.
+    let ls_other_cwd = binary()
         .args([
             "session", "--attach", &endpoint, "--token", token, "ls", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(ls_other_cwd.status.success());
+    let other_page: ListPage<Session> = serde_json::from_slice(&ls_other_cwd.stdout).unwrap();
+    assert!(other_page.data.is_empty());
+
+    let ls = binary()
+        .args([
+            "session",
+            "--attach",
+            &endpoint,
+            "--token",
+            token,
+            "-C",
+            root.to_str().unwrap(),
+            "ls",
+            "--json",
         ])
         .output()
         .unwrap();
@@ -401,7 +439,19 @@ fn exercise_remote_server_and_session_commands(root: &Path, listen: &str) {
     );
     let page: ListPage<Session> = serde_json::from_slice(&ls.stdout).unwrap();
     assert_eq!(page.data.len(), 1);
+    assert_eq!(page.data[0].title.as_deref(), Some("hello remote"));
     let session_id = page.data[0].id.clone();
+
+    let ls_global = binary()
+        .args([
+            "session", "--attach", &endpoint, "--token", token, "ls", "-g", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(ls_global.status.success());
+    let global_page: ListPage<Session> = serde_json::from_slice(&ls_global.stdout).unwrap();
+    assert_eq!(global_page.data.len(), 1);
+    assert_eq!(global_page.data[0].id, session_id);
 
     // 4. Explicit `--resume <SESSION_ID>` continues that exact session
     let second = binary()
@@ -499,6 +549,134 @@ fn exercise_remote_server_and_session_commands(root: &Path, listen: &str) {
     let closed: CloseSessionResponse = serde_json::from_slice(&close.stdout).unwrap();
     assert_eq!(closed.id, session_id);
     assert!(closed.closed);
+
+    // 8. Offline `rename` / `archive` / `unarchive` work on unloaded sessions after close.
+    let rename = binary()
+        .args([
+            "session",
+            "--attach",
+            &endpoint,
+            "--token",
+            token,
+            "rename",
+            session_id.as_str(),
+            "Renamed Remote",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rename.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rename.stderr)
+    );
+    let renamed: Session = serde_json::from_slice(&rename.stdout).unwrap();
+    assert_eq!(renamed.title.as_deref(), Some("Renamed Remote"));
+
+    let archive = binary()
+        .args([
+            "session",
+            "--attach",
+            &endpoint,
+            "--token",
+            token,
+            "archive",
+            session_id.as_str(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(archive.status.success());
+    let archived: Session = serde_json::from_slice(&archive.stdout).unwrap();
+    assert!(archived.archived_at.is_some());
+
+    // Archived session is hidden by default and visible with `--all`.
+    let ls_active = binary()
+        .args([
+            "session",
+            "--attach",
+            &endpoint,
+            "--token",
+            token,
+            "-C",
+            root.to_str().unwrap(),
+            "ls",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let active_page: ListPage<Session> = serde_json::from_slice(&ls_active.stdout).unwrap();
+    assert_eq!(active_page.data.len(), 1);
+    assert_eq!(active_page.data[0].id, forked.id);
+
+    let ls_all = binary()
+        .args([
+            "session",
+            "--attach",
+            &endpoint,
+            "--token",
+            token,
+            "-C",
+            root.to_str().unwrap(),
+            "ls",
+            "--all",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let all_page: ListPage<Session> = serde_json::from_slice(&ls_all.stdout).unwrap();
+    assert_eq!(all_page.data.len(), 2);
+
+    let unarchive = binary()
+        .args([
+            "session",
+            "--attach",
+            &endpoint,
+            "--token",
+            token,
+            "unarchive",
+            session_id.as_str(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(unarchive.status.success());
+    let unarchived: Session = serde_json::from_slice(&unarchive.stdout).unwrap();
+    assert!(unarchived.archived_at.is_none());
+
+    // 9. `rpi session rm <id> --json` permanently deletes both sessions.
+    for target_id in [&forked.id, &session_id] {
+        let rm = binary()
+            .args([
+                "session",
+                "--attach",
+                &endpoint,
+                "--token",
+                token,
+                "rm",
+                target_id.as_str(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            rm.status.success(),
+            "{}",
+            String::from_utf8_lossy(&rm.stderr)
+        );
+        let deleted: DeleteSessionResponse = serde_json::from_slice(&rm.stdout).unwrap();
+        assert_eq!(deleted.id, *target_id);
+        assert!(deleted.deleted);
+    }
+
+    let ls_empty = binary()
+        .args([
+            "session", "--attach", &endpoint, "--token", token, "ls", "-g", "--all", "--json",
+        ])
+        .output()
+        .unwrap();
+    let empty_page: ListPage<Session> = serde_json::from_slice(&ls_empty.stdout).unwrap();
+    assert!(empty_page.data.is_empty());
 
     let requests = mock.join().unwrap();
     assert_eq!(requests.len(), 2);

@@ -423,6 +423,17 @@ pub struct CloseSessionResponse {
     pub closed: bool,
 }
 
+/// Response body for `DELETE /v1/sessions/{sessionId}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteSessionResponse {
+    /// Permanently deleted session identity (`ses_*`).
+    pub id: SessionId,
+    /// Always `true` once the persisted session log has been removed.
+    pub deleted: bool,
+}
+
 /// Request body for `POST /v1/sessions/{sessionId}/fork`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

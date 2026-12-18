@@ -148,25 +148,9 @@ pub(crate) fn format_command_outcome(outcome: &Outcome) -> anyhow::Result<Vec<St
         Outcome::Snapshot(session) => {
             lines.push(serde_json::to_string_pretty(session)?);
         }
-        Outcome::Sessions(sessions) => {
-            if sessions.is_empty() {
-                lines.push("No sessions found.".into());
-            } else {
-                lines.push(format!("Sessions · {}", sessions.len()));
-                for session in sessions {
-                    let loaded = if session.loaded { "loaded" } else { "disk" };
-                    let title = session
-                        .title
-                        .as_deref()
-                        .map(|t| format!(" · {t}"))
-                        .unwrap_or_default();
-                    lines.push(format!(
-                        "  {} [{:?}, {loaded}] ({}){title}",
-                        session.id, session.status, session.model.id
-                    ));
-                }
-                lines.push("Use /resume SESSION_ID to switch.".into());
-            }
+        Outcome::SessionsPanel { .. } => {}
+        Outcome::SessionDeleted(id) => {
+            lines.push(format!("Deleted session {id}."));
         }
         Outcome::Models(models) => {
             if models.is_empty() {

@@ -28,13 +28,13 @@ mod usage;
 pub use api::{
     ApprovalStatusFilter, ArchivedFilter, CheckoutRequest, CheckoutResponse, ClearInputsResponse,
     CloseSessionRequest, CloseSessionResponse, CompactSessionRequest, CompactSessionResponse,
-    CreateSessionRequest, EffectiveRuleDto, EnqueueInputRequest, EnqueueInputResponse,
-    ExpandSkillRequest, ExpandSkillResponse, ForkSessionRequest, HealthResponse,
-    ModelCapabilitiesDto, ModelInfo, ModelOptionsPatch, OpenSessionRequest, OpenSessionResponse,
-    PermissionEffectDto, PermissionModeDto, PermissionsConfigDto, PersistenceMode, PolicyRuleDto,
-    PublicConfig, ReadyResponse, ReasoningEffort, RecoverySummary, RepoPolicySummaryDto,
-    RevokeGrantResponse, ServerInfo, SessionGrantDto, SessionPermissionsView, SessionScopeFilter,
-    StartRunRequest, UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    CreateSessionRequest, DeleteSessionResponse, EffectiveRuleDto, EnqueueInputRequest,
+    EnqueueInputResponse, ExpandSkillRequest, ExpandSkillResponse, ForkSessionRequest,
+    HealthResponse, ModelCapabilitiesDto, ModelInfo, ModelOptionsPatch, OpenSessionRequest,
+    OpenSessionResponse, PermissionEffectDto, PermissionModeDto, PermissionsConfigDto,
+    PersistenceMode, PolicyRuleDto, PublicConfig, ReadyResponse, ReasoningEffort, RecoverySummary,
+    RepoPolicySummaryDto, RevokeGrantResponse, ServerInfo, SessionGrantDto, SessionPermissionsView,
+    SessionScopeFilter, StartRunRequest, UpdateSessionPermissionsRequest, UpdateSessionRequest,
     WorkspaceTrustActionDto,
 };
 pub use approval::{

@@ -3,7 +3,7 @@ use super::{identity::fresh_session_id, record::Record};
 use crate::{SessionError, error};
 use std::{
     fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -32,12 +32,16 @@ pub(crate) struct Tail {
 impl Storage {
     pub fn create(path: &Path) -> Result<Self, SessionError> {
         create_durable_directories(parent(path))?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|source| error::io(path, source))?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Session logs live in `$RPI_HOME/sessions` and contain prompts and tool output;
+            // restrict newly created files to owner read/write on Unix.
+            opts.mode(0o600);
+        }
+        let file = opts.open(path).map_err(|source| error::io(path, source))?;
         lock_file(&file, path)?;
         Ok(Self::Jsonl(FileLog {
             file,
@@ -76,6 +80,24 @@ impl Storage {
         Ok(records)
     }
 
+    /// Reads only the first complete JSONL record without loading the rest of the file.
+    ///
+    /// Used by `SessionStore::list_persisted` to pre-filter by immutable `Header.cwd` before
+    /// replaying large unrelated session transcripts.
+    pub fn read_first_record_readonly(path: &Path) -> Result<Option<Record>, SessionError> {
+        let file = File::open(path).map_err(|source| error::io(path, source))?;
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        let n = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|source| error::io(path, source))?;
+        if n == 0 || line.last() != Some(&b'\n') {
+            return Ok(None);
+        }
+        line.pop();
+        Ok(Some(Record::decode(&line, 1)?))
+    }
+
     pub fn append(&mut self, record: &Record) -> Result<(), SessionError> {
         let bytes = record.encode()?;
         if let Self::Jsonl(log) = self {
@@ -94,6 +116,34 @@ impl Storage {
         Ok(())
     }
 
+    /// Acquires an exclusive non-blocking lock on `path` and permanently deletes it.
+    ///
+    /// Fails with [`SessionError::Locked`] if another live owner holds the file lock, preventing
+    /// concurrent deletion of an active session log across processes.
+    pub fn delete_locked(path: &Path) -> Result<(), SessionError> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|source| error::io(path, source))?;
+        lock_file(&file, path)?;
+        #[cfg(unix)]
+        {
+            // Unlinking while holding the advisory lock prevents another process from opening the
+            // same path concurrently; releasing the lock happens when `file` drops.
+            std::fs::remove_file(path).map_err(|source| error::io(path, source))?;
+            drop(file);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file.unlock();
+            drop(file);
+            std::fs::remove_file(path).map_err(|source| error::io(path, source))?;
+        }
+        sync_directory(parent(path))?;
+        Ok(())
+    }
+
     pub fn repair_tail(&mut self, tail: Option<Tail>) -> Result<u64, SessionError> {
         let mut truncated_bytes = 0;
         if let Self::Jsonl(log) = self {
@@ -102,9 +152,14 @@ impl Storage {
                 let backup = log
                     .path
                     .with_extension(format!("tail-{}.jsonl", fresh_session_id()));
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                let mut file = opts
                     .open(&backup)
                     .map_err(|source| error::io(&backup, source))?;
                 file.write_all(&tail.bytes)
@@ -178,6 +233,13 @@ fn create_durable_directories(directory: &Path) -> Result<(), SessionError> {
     }
     std::fs::create_dir_all(directory).map_err(|source| error::io(directory, source))?;
     for created in missing.iter().rev() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Restrict newly created session storage directories to owner-only access.
+            std::fs::set_permissions(created, std::fs::Permissions::from_mode(0o700))
+                .map_err(|source| error::io(created, source))?;
+        }
         let parent = created
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
