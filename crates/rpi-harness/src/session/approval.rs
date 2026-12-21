@@ -1,9 +1,5 @@
 //! Owner-only approval state. Durable facts and runtime waiters are separate.
-use super::{
-    identity::{fresh_approval_id, now_utc, timestamp_ms},
-    owner::Session,
-    record::Fact,
-};
+use super::owner::Session;
 use crate::{
     ApprovalChannel, ApprovalMode, ApprovalOptions, SessionError,
     permissions::{self, Registry, Resource},
@@ -20,6 +16,9 @@ use rpi_protocol::{
     ApprovalScope, ApprovalStatus, EffectiveRuleDto, ItemId, PermissionEffectDto,
     RepoPolicySummaryDto, RiskLevelDto, RunId, Sequence, ServerEventPayload, SessionGrantDto,
     SessionPermissionsView, Timestamp, ToolOrigin,
+};
+use rpi_session::{
+    LogEvent, PermissionDecidedEvent, RecordedToolCall, StoreError, fresh_approval_id,
 };
 use std::collections::BTreeMap;
 use tokio::time::Instant;
@@ -103,7 +102,7 @@ impl Approvals {
             tool_name,
             registration,
             scope,
-            created_at: now_utc(),
+            created_at: Timestamp::now_utc(),
             session_rule_id,
         });
         id
@@ -337,7 +336,7 @@ impl Session {
         let repo_policy_summary = self.settings.repo_policy_summary.clone();
 
         Ok(SessionPermissionsView {
-            session_id: self.state.session_id.clone(),
+            session_id: self.state().session_id().clone(),
             mode: self.settings.permissions.mode.to_dto(),
             sandbox_mode: sandbox_mode.to_string(),
             sandbox_active,
@@ -425,8 +424,8 @@ impl Session {
                     .timeout
                     .map(|timeout| Instant::now() + timeout);
                 let result = self
-                    .commit(Fact::ApprovalRequested {
-                        entry_id: entry_id.clone(),
+                    .commit(LogEvent::ApprovalRequested {
+                        node_id: entry_id.clone(),
                         request: request.clone(),
                     })
                     .await;
@@ -445,7 +444,7 @@ impl Session {
                             },
                         );
                         self.publish();
-                        if let Some(run_snap) = self.state.run_snapshot(&run_id, false) {
+                        if let Some(run_snap) = self.state().run_snapshot(&run_id, false) {
                             self.emit(ServerEventPayload::RunRequiresAction {
                                 run: Box::new(run_snap),
                             });
@@ -525,12 +524,17 @@ impl Session {
                 "run cancelled before authorization".into(),
             ));
         }
-        let entry_id = self.state.declared_call(run_id, call)?;
+        let recorded = RecordedToolCall {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: serde_json::Value::Object(call.arguments.clone()),
+        };
+        let entry_id = self.state().declared_call(run_id, &recorded)?;
         let item_id = self
-            .state
+            .state()
             .tool_item_id(&entry_id, &call.id)
             .unwrap_or_else(|| entry_id.clone());
-        let step_index = self.state.current_step_index(run_id).unwrap_or(1);
+        let step_index = self.state().current_step_index(run_id).unwrap_or(1);
         if !self.environment.context.tools().iter().any(|tool| {
             tool.same_registration(registration) && tool.declaration().name == call.name
         }) {
@@ -625,14 +629,19 @@ impl Session {
         }
         allowed_decisions.push(ApprovalDecision::CancelRun);
 
-        let created_at = now_utc();
-        let expires_at = self.approvals.options.timeout.map(|timeout| {
-            Timestamp::from_unix_millis(timestamp_ms().saturating_add(timeout.as_millis()))
-        });
+        let created_at = Timestamp::now_utc();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let expires_at =
+            self.approvals.options.timeout.map(|timeout| {
+                Timestamp::from_unix_millis(now_ms.saturating_add(timeout.as_millis()))
+            });
         let kind = approval_kind(&call.name, &origin);
         let request = ApprovalRequest {
             id: fresh_approval_id(),
-            session_id: self.state.session_id.clone(),
+            session_id: self.state().session_id().clone(),
             run_id: run_id.clone(),
             step_index,
             item_id,
@@ -673,9 +682,9 @@ impl Session {
         scope: Option<ApprovalScope>,
     ) -> Result<Sequence, SessionError> {
         let seq = self
-            .commit(Fact::PermissionDecided {
+            .commit(LogEvent::PermissionDecided(PermissionDecidedEvent {
                 run_id: request.run_id.clone(),
-                entry_id: entry_id.clone(),
+                node_id: entry_id.clone(),
                 item_id: request.item_id.clone(),
                 call_id: request.call_id.clone(),
                 approval_id: approval_id.clone(),
@@ -684,7 +693,7 @@ impl Session {
                 origin: request.origin.clone(),
                 rule_id: request.rule_id.clone(),
                 scope,
-            })
+            }))
             .await?;
         if let Some(id) = approval_id {
             let mut resolved = request.clone();
@@ -708,20 +717,23 @@ impl Session {
             return if *previous_decision == reply.decision {
                 Ok(resolved_request.clone())
             } else {
-                Err(SessionError::ApprovalConflict(approval_id))
+                Err(SessionError::Store(StoreError::ApprovalConflict(
+                    approval_id,
+                )))
             };
         }
-        let pending = self
-            .approvals
-            .pending
-            .get(&approval_id)
-            .ok_or_else(|| SessionError::UnknownApproval(approval_id.clone()))?;
+        let pending =
+            self.approvals.pending.get(&approval_id).ok_or_else(|| {
+                SessionError::Store(StoreError::UnknownApproval(approval_id.clone()))
+            })?;
         if pending
             .deadline
             .is_some_and(|deadline| deadline <= Instant::now())
         {
             self.expire_approvals().await;
-            return Err(SessionError::UnknownApproval(approval_id));
+            return Err(SessionError::Store(StoreError::UnknownApproval(
+                approval_id,
+            )));
         }
         self.check_run(&pending.request.run_id)?;
         if self
@@ -729,7 +741,9 @@ impl Session {
             .as_ref()
             .is_none_or(|active| active.cancellation.is_cancelled())
         {
-            return Err(SessionError::UnknownApproval(approval_id));
+            return Err(SessionError::Store(StoreError::UnknownApproval(
+                approval_id,
+            )));
         }
         if !pending.request.allowed_decisions.contains(&reply.decision) {
             return Err(SessionError::InvalidApprovalDecision(format!(
@@ -1085,7 +1099,12 @@ impl Session {
         run_id: &RunId,
         call: ToolCall,
     ) -> Result<(), SessionError> {
-        let entry_id = self.state.declared_call(run_id, &call)?;
+        let recorded = RecordedToolCall {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            arguments: serde_json::Value::Object(call.arguments.clone()),
+        };
+        let entry_id = self.state().declared_call(run_id, &recorded)?;
         let key = (run_id.clone(), entry_id, call.id.clone());
         let permit =
             self.approvals.permits.remove(&key).ok_or_else(|| {
@@ -1123,9 +1142,9 @@ impl Session {
                 "tool target changed after approval".into(),
             ));
         }
-        self.commit(Fact::ToolStarted {
+        self.commit(LogEvent::ToolStarted {
             run_id: run_id.clone(),
-            call,
+            call: recorded,
             authorization_seq: permit.authorization_seq,
         })
         .await

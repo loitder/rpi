@@ -9,16 +9,18 @@ use rpi_ai::{
     stream::AdapterEvent,
 };
 use rpi_harness::{
-    ApprovalChannel, ApprovalMode, ApprovalOptions, ForkOptions, ItemQuery, PermissionOptions,
-    RunQuery, Runtime, SessionError, SessionListFilter, SessionOptions, SessionPersistence,
-    SessionStatus, SessionStore, WorkspaceOptions,
+    ApprovalChannel, ApprovalMode, ApprovalOptions, ItemQuery, PermissionOptions, RunQuery,
+    Runtime, SessionError, SessionOptions, SessionPersistence, SessionStatus, StoreError,
+    WorkspaceOptions,
 };
 use rpi_protocol::{
     ApprovalDecision, ApprovalKind, ApprovalReply, ApprovalStatus, ApprovalStatusFilter,
     ArchivedFilter, ContentPart, IncompleteReason, Input, Item, ItemDelta, ItemStatus,
-    ModelOptionsPatch, PermissionEffectDto, PermissionModeDto, PermissionsConfigDto, PolicyRuleDto,
-    ReasoningEffort, RunStatus, ServerEventPayload, SortOrder, StepStatus, UpdateSessionRequest,
+    ModelOptionsPatch, PageQuery, PermissionEffectDto, PermissionModeDto, PermissionsConfigDto,
+    PolicyRuleDto, ReasoningEffort, RunStatus, ServerEventPayload, SessionId, SortOrder,
+    StepStatus, UpdateSessionRequest,
 };
+use rpi_session::{ForkOptions, OfflineMetadataPatch, SessionListQuery, SessionStore};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs::OpenOptions, io::Write, sync::Arc, time::Duration};
 use tokio::sync::Notify;
@@ -109,7 +111,8 @@ async fn multistep_persists_steps_and_recovers_exact_usage_and_steps_on_reopen()
     let root = tempfile::tempdir().unwrap();
     let sessions_dir = root.path().join("sessions");
     std::fs::create_dir_all(&sessions_dir).unwrap();
-    let path = sessions_dir.join("ses_multistep01.jsonl");
+    let sid = SessionId::try_new("ses_multistep01").unwrap();
+    let session_dir = sessions_dir.join(sid.as_str());
     let (client, model, _) = scripted_client(vec![
         tool_call_step(
             "c1",
@@ -124,7 +127,10 @@ async fn multistep_persists_steps_and_recovers_exact_usage_and_steps_on_reopen()
     let runtime = Runtime::new();
     let handle = runtime
         .create_session(SessionOptions {
-            persistence: SessionPersistence::Jsonl(path.clone()),
+            session_id: Some(sid),
+            persistence: SessionPersistence::Persisted {
+                store_root: sessions_dir.clone(),
+            },
             workspace: auto_workspace(root.path()),
             title: Some("Multi-step run".into()),
             ..SessionOptions::new(client.clone(), model.clone())
@@ -192,7 +198,7 @@ async fn multistep_persists_steps_and_recovers_exact_usage_and_steps_on_reopen()
                 workspace: auto_workspace(root.path()),
                 ..SessionOptions::new(client, model)
             },
-            &path,
+            &session_dir,
         )
         .await
         .unwrap();
@@ -307,7 +313,9 @@ async fn max_steps_settles_incomplete_and_retries_do_not_consume_step_budget() {
 #[tokio::test]
 async fn streaming_thinking_emits_reasoning_deltas_and_persists_reasoning_item() {
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("ses_thinking01.jsonl");
+    let store_root = root.path().join("sessions");
+    let sid = SessionId::try_new("ses_thinking01").unwrap();
+    let session_dir = store_root.join(sid.as_str());
     let script = vec![
         ScriptStep::Event(AdapterEvent::BlockStart {
             index: 0,
@@ -347,7 +355,10 @@ async fn streaming_thinking_emits_reasoning_deltas_and_persists_reasoning_item()
     let runtime = Runtime::new();
     let handle = runtime
         .create_session(SessionOptions {
-            persistence: SessionPersistence::Jsonl(path.clone()),
+            session_id: Some(sid),
+            persistence: SessionPersistence::Persisted {
+                store_root: store_root.clone(),
+            },
             workspace: auto_workspace(root.path()),
             ..SessionOptions::new(client.clone(), model.clone())
         })
@@ -417,7 +428,7 @@ async fn streaming_thinking_emits_reasoning_deltas_and_persists_reasoning_item()
                 workspace: auto_workspace(root.path()),
                 ..SessionOptions::new(client, model)
             },
-            &path,
+            &session_dir,
         )
         .await
         .unwrap();
@@ -436,8 +447,9 @@ async fn lock_free_session_store_reads_unloaded_and_live_locked_sessions_without
     std::fs::create_dir_all(&sessions_dir).unwrap();
     let store = SessionStore::new(&sessions_dir);
 
-    let path_a = sessions_dir.join("ses_storea01.jsonl");
-    let path_b = sessions_dir.join("ses_storeb02.jsonl");
+    let sid_a = SessionId::try_new("ses_storea01").unwrap();
+    let sid_b = SessionId::try_new("ses_storeb02").unwrap();
+    let events_a = sessions_dir.join(sid_a.as_str()).join("events.jsonl");
     let (client_a, model_a, _) = scripted_client(vec![
         tool_call_step(
             "c1",
@@ -455,7 +467,10 @@ async fn lock_free_session_store_reads_unloaded_and_live_locked_sessions_without
     meta_a.insert("env".into(), "staging".into());
     let handle_a = runtime
         .create_session(SessionOptions {
-            persistence: SessionPersistence::Jsonl(path_a.clone()),
+            session_id: Some(sid_a),
+            persistence: SessionPersistence::Persisted {
+                store_root: sessions_dir.clone(),
+            },
             workspace: auto_workspace(root.path()),
             title: Some("Alpha Investigation".into()),
             metadata: meta_a,
@@ -470,16 +485,19 @@ async fn lock_free_session_store_reads_unloaded_and_live_locked_sessions_without
     runtime.close_session(&id_a, false).await.unwrap();
     OpenOptions::new()
         .append(true)
-        .open(&path_a)
+        .open(&events_a)
         .unwrap()
         .write_all(b"{\"partial_tail\":")
         .unwrap();
-    let bytes_a_before = std::fs::read(&path_a).unwrap();
+    let bytes_a_before = std::fs::read(&events_a).unwrap();
 
     // Keep session B OPEN and EXCLUSIVELY LOCKED in Runtime!
     let handle_b = runtime
         .create_session(SessionOptions {
-            persistence: SessionPersistence::Jsonl(path_b.clone()),
+            session_id: Some(sid_b),
+            persistence: SessionPersistence::Persisted {
+                store_root: sessions_dir.clone(),
+            },
             workspace: auto_workspace(root.path()),
             title: Some("Beta Live".into()),
             ..SessionOptions::new(client_b, model_b)
@@ -490,38 +508,41 @@ async fn lock_free_session_store_reads_unloaded_and_live_locked_sessions_without
     handle_b.wait(&run_b.id).await.unwrap();
     let id_b = handle_b.session_id().clone();
 
-    // Lock-free list_persisted sees BOTH unloaded A and live-locked B, with loaded == false.
+    // Lock-free list sees BOTH unloaded A and live-locked B, with loaded == false.
     let listed = store
-        .list_persisted(SessionListFilter::default(), None, Some(10))
+        .list(SessionListQuery {
+            limit: Some(10),
+            ..SessionListQuery::default()
+        })
         .unwrap();
     assert_eq!(listed.data.len(), 2);
     assert!(listed.data.iter().all(|s| !s.loaded));
 
     // Filter by cwd works.
     let filtered = store
-        .list_persisted(
-            SessionListFilter {
-                cwd: Some(root.path().canonicalize().unwrap().display().to_string()),
-                archived: ArchivedFilter::False,
-            },
-            None,
-            None,
-        )
+        .list(SessionListQuery {
+            cwd: Some(root.path().canonicalize().unwrap().display().to_string()),
+            archived: ArchivedFilter::False,
+            ..SessionListQuery::default()
+        })
         .unwrap();
     assert_eq!(filtered.data.len(), 2);
 
     // Cursor pagination over sessions.
     let page1 = store
-        .list_persisted(SessionListFilter::default(), None, Some(1))
+        .list(SessionListQuery {
+            limit: Some(1),
+            ..SessionListQuery::default()
+        })
         .unwrap();
     assert_eq!(page1.data.len(), 1);
     assert!(page1.has_more);
     let page2 = store
-        .list_persisted(
-            SessionListFilter::default(),
-            page1.next_cursor.as_deref(),
-            Some(1),
-        )
+        .list(SessionListQuery {
+            cursor: page1.next_cursor.clone(),
+            limit: Some(1),
+            ..SessionListQuery::default()
+        })
         .unwrap();
     assert_eq!(page2.data.len(), 1);
     assert!(!page2.has_more);
@@ -541,11 +562,19 @@ async fn lock_free_session_store_reads_unloaded_and_live_locked_sessions_without
     let runs_a = store.read_runs(&id_a, RunQuery::default()).unwrap();
     assert_eq!(runs_a.data.len(), 1);
     assert_eq!(runs_a.data[0].id, run_a.id);
-    let steps_a = store.read_steps(&id_a, &run_a.id, None, None).unwrap();
+    let steps_a = store
+        .read_steps(&id_a, &run_a.id, PageQuery::default())
+        .unwrap();
     assert_eq!(steps_a.data.len(), 2);
     let tree_a = store.read_tree(&id_a, true).unwrap();
-    assert_eq!(tree_a.nodes.len(), 3);
-    assert!(tree_a.nodes.iter().all(|n| n.item.is_some()));
+    assert_eq!(tree_a.nodes.len(), 4); // user, assistant(tool_call), tool_result, assistant(text)
+    assert!(
+        tree_a
+            .nodes
+            .iter()
+            .filter(|n| n.node_kind != rpi_protocol::TreeNodeKind::ToolResult)
+            .all(|n| !n.items.is_empty())
+    );
 
     // Reading live-locked session B also succeeds without conflicting with Runtime's lock.
     let read_b = store.read_session(&id_b).unwrap();
@@ -561,15 +590,9 @@ async fn lock_free_session_store_reads_unloaded_and_live_locked_sessions_without
     );
 
     // Verify file A was NOT modified or repaired by read-only queries!
-    assert_eq!(std::fs::read(&path_a).unwrap(), bytes_a_before);
+    assert_eq!(std::fs::read(&events_a).unwrap(), bytes_a_before);
     assert!(
-        !std::fs::read_dir(&sessions_dir).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .contains("tail-")
-        }),
+        !sessions_dir.join(id_a.as_str()).join("backups").exists(),
         "read-only store queries must never create tail repair artifacts"
     );
 
@@ -583,7 +606,7 @@ async fn fork_session_truncates_active_path_sets_parent_and_evolves_independentl
     std::fs::create_dir_all(&sessions_dir).unwrap();
     let store = SessionStore::new(&sessions_dir);
 
-    let source_path = sessions_dir.join("ses_source01.jsonl");
+    let source_sid = SessionId::try_new("ses_source01").unwrap();
     let (client, model, _) = scripted_client(vec![
         tool_call_step(
             "t1",
@@ -599,7 +622,10 @@ async fn fork_session_truncates_active_path_sets_parent_and_evolves_independentl
     let runtime = Runtime::new();
     let source = runtime
         .create_session(SessionOptions {
-            persistence: SessionPersistence::Jsonl(source_path.clone()),
+            session_id: Some(source_sid),
+            persistence: SessionPersistence::Persisted {
+                store_root: sessions_dir.clone(),
+            },
             workspace: auto_workspace(root.path()),
             title: Some("Original".into()),
             ..SessionOptions::new(client, model)
@@ -625,17 +651,17 @@ async fn fork_session_truncates_active_path_sets_parent_and_evolves_independentl
     let mut fork_meta = BTreeMap::new();
     fork_meta.insert("branch".into(), "experiment".into());
     let forked_meta = store
-        .fork_session(
+        .fork(
             &source_id,
-            Some(fork_point.clone()),
             ForkOptions {
+                from_item_id: Some(fork_point.clone()),
                 title: Some("Forked Experiment".into()),
                 metadata: Some(fork_meta),
             },
         )
         .unwrap();
     assert_ne!(forked_meta.id, source_id);
-    assert_eq!(forked_meta.parent_session_id.as_ref(), Some(&source_id));
+    assert_eq!(forked_meta.origin.parent_session_id(), Some(&source_id));
     assert_eq!(forked_meta.title.as_deref(), Some("Forked Experiment"));
     assert_eq!(
         forked_meta.metadata.get("branch").map(String::as_str),
@@ -679,7 +705,7 @@ async fn fork_session_truncates_active_path_sets_parent_and_evolves_independentl
                 workspace: auto_workspace(root.path()),
                 ..SessionOptions::new(client_fork, model_fork)
             },
-            store.session_path(&forked_meta.id),
+            store.session_dir(&forked_meta.id),
         )
         .await
         .unwrap();
@@ -712,7 +738,9 @@ async fn fork_session_truncates_active_path_sets_parent_and_evolves_independentl
 #[tokio::test]
 async fn server_ready_metadata_patch_force_close_multimodal_and_approval_contracts() {
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("ses_server01.jsonl");
+    let store_root = root.path().join("sessions");
+    let sid = SessionId::try_new("ses_server01").unwrap();
+    let session_dir = store_root.join(sid.as_str());
     let barrier = Arc::new(Notify::new());
     let mut gated = text_step("after gate", 10, 5);
     gated.insert(0, ScriptStep::Barrier(barrier.clone()));
@@ -721,7 +749,10 @@ async fn server_ready_metadata_patch_force_close_multimodal_and_approval_contrac
     let runtime = Runtime::new();
     let handle = runtime
         .create_session(SessionOptions {
-            persistence: SessionPersistence::Jsonl(path.clone()),
+            session_id: Some(sid),
+            persistence: SessionPersistence::Persisted {
+                store_root: store_root.clone(),
+            },
             workspace: auto_workspace(root.path()),
             ..SessionOptions::new(client.clone(), model.clone())
         })
@@ -846,11 +877,11 @@ async fn server_ready_metadata_patch_force_close_multimodal_and_approval_contrac
                 }),
             })
             .await,
-        Err(SessionError::Busy { .. })
+        Err(SessionError::Store(StoreError::Busy { .. }))
     ));
     assert!(matches!(
         handle.close_force(false).await,
-        Err(SessionError::Busy { .. })
+        Err(SessionError::Store(StoreError::Busy { .. }))
     ));
     runtime
         .close_session(handle.session_id(), true)
@@ -869,7 +900,7 @@ async fn server_ready_metadata_patch_force_close_multimodal_and_approval_contrac
                 workspace: auto_workspace(root.path()),
                 ..SessionOptions::new(client, model)
             },
-            &path,
+            &session_dir,
         )
         .await
         .unwrap();
@@ -969,13 +1000,18 @@ async fn list_persisted_prefilters_header_skips_corrupt_and_sets_private_permiss
     std::fs::create_dir_all(&ws_a).unwrap();
     std::fs::create_dir_all(&ws_b).unwrap();
     let sessions_dir = root.path().join("global-sessions");
-    let path_a = sessions_dir.join("ses_projecta01.jsonl");
+    let sid_a = SessionId::try_new("ses_projecta01").unwrap();
+    let session_dir_a = sessions_dir.join(sid_a.as_str());
+    let events_a = session_dir_a.join("events.jsonl");
 
     let runtime = Runtime::new();
     let (client_a, model_a, _) = scripted_client(vec![text_step("ok-a", 5, 5)]);
     let handle_a = runtime
         .create_session(SessionOptions {
-            persistence: SessionPersistence::Jsonl(path_a.clone()),
+            session_id: Some(sid_a),
+            persistence: SessionPersistence::Persisted {
+                store_root: sessions_dir.clone(),
+            },
             workspace: auto_workspace(&ws_a),
             ..SessionOptions::new(client_a, model_a)
         })
@@ -990,39 +1026,42 @@ async fn list_persisted_prefilters_header_skips_corrupt_and_sets_private_permiss
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let dir_mode = std::fs::metadata(&sessions_dir)
+        let dir_mode = std::fs::metadata(&session_dir_a)
             .unwrap()
             .permissions()
             .mode()
             & 0o777;
         assert_eq!(dir_mode, 0o700, "session dir should be owner-only (0o700)");
-        let file_mode = std::fs::metadata(&path_a).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&events_a).unwrap().permissions().mode() & 0o777;
         assert_eq!(file_mode, 0o600, "session log should be owner-only (0o600)");
     }
 
-    // Write a completely corrupt session file alongside valid sessions.
-    let corrupt_id: rpi_protocol::SessionId = "ses_corrupt0001".parse().unwrap();
+    // Write a completely corrupt session directory alongside valid sessions.
+    let corrupt_id: SessionId = "ses_corrupt0001".parse().unwrap();
+    std::fs::create_dir_all(sessions_dir.join(corrupt_id.as_str())).unwrap();
     std::fs::write(
-        sessions_dir.join(format!("{corrupt_id}.jsonl")),
+        sessions_dir.join(corrupt_id.as_str()).join("events.jsonl"),
         "not valid json at all\n",
     )
     .unwrap();
 
     // Write a session for project B whose line 1 header is valid for ws_b, followed by corrupt line 2.
-    // Filtering for ws_a must skip it at header level without failing.
-    let other_id: rpi_protocol::SessionId = "ses_otherproj01".parse().unwrap();
+    let other_id: SessionId = "ses_otherproj01".parse().unwrap();
+    std::fs::create_dir_all(sessions_dir.join(other_id.as_str())).unwrap();
     let header_line = serde_json::json!({
-        "schema_version": 3,
-        "record_seq": 1,
+        "schemaVersion": 4,
+        "recordSeq": "1",
         "timestamp": "2026-01-01T00:00:00Z",
         "type": "header",
-        "session_id": other_id.to_string(),
+        "sessionId": other_id.to_string(),
         "cwd": ws_b.display().to_string(),
+        "workspace": { "projectId": "dir:000000000000" },
+        "origin": { "type": "user" },
         "model": { "id": "mock/test", "provider": "mock" },
-        "created_at": "2026-01-01T00:00:00Z"
+        "createdAt": "2026-01-01T00:00:00Z"
     });
     std::fs::write(
-        sessions_dir.join(format!("{other_id}.jsonl")),
+        sessions_dir.join(other_id.as_str()).join("events.jsonl"),
         format!("{header_line}\n{{broken-second-line\n"),
     )
     .unwrap();
@@ -1031,33 +1070,28 @@ async fn list_persisted_prefilters_header_skips_corrupt_and_sets_private_permiss
 
     // Listing for ws_a succeeds and returns only id_a.
     let filtered = store
-        .list_persisted(
-            SessionListFilter {
-                cwd: Some(ws_a.display().to_string()),
-                archived: ArchivedFilter::False,
-            },
-            None,
-            None,
-        )
+        .list(SessionListQuery {
+            cwd: Some(ws_a.display().to_string()),
+            archived: ArchivedFilter::False,
+            ..SessionListQuery::default()
+        })
         .unwrap();
     assert_eq!(filtered.data.len(), 1);
     assert_eq!(filtered.data[0].id, id_a);
 
-    // Global listing also skips corrupt files instead of failing the entire list.
-    let all = store
-        .list_persisted(SessionListFilter::default(), None, None)
-        .unwrap();
+    // Global listing also skips corrupt directories instead of failing the entire list.
+    let all = store.list(SessionListQuery::default()).unwrap();
     assert_eq!(all.data.len(), 1);
     assert_eq!(all.data[0].id, id_a);
 
-    // Direct single-session reads still strictly report `SessionError::Corrupt`.
+    // Direct single-session reads still strictly report `StoreError::Corrupt`.
     assert!(matches!(
         store.read_session(&corrupt_id),
-        Err(SessionError::Corrupt { .. })
+        Err(StoreError::Corrupt { .. })
     ));
     assert!(matches!(
         store.read_session(&other_id),
-        Err(SessionError::Corrupt { .. })
+        Err(StoreError::Corrupt { .. })
     ));
 
     runtime.shutdown().await.unwrap();
@@ -1072,14 +1106,17 @@ async fn auto_title_offline_metadata_update_and_locked_delete_enforce_invariants
 
     // 1. Auto-title derives from the first user prompt (collapsing whitespace & truncating at 60 chars)
     // and is never overwritten on subsequent runs.
-    let path_a = sessions_dir.join("ses_autotitle1.jsonl");
+    let sid_a = SessionId::try_new("ses_autotitle1").unwrap();
     let (client_a, model_a, _) = scripted_client(vec![
         text_step("first reply", 5, 5),
         text_step("second reply", 5, 5),
     ]);
     let handle_a = runtime
         .create_session(SessionOptions {
-            persistence: SessionPersistence::Jsonl(path_a),
+            session_id: Some(sid_a),
+            persistence: SessionPersistence::Persisted {
+                store_root: sessions_dir.clone(),
+            },
             workspace: auto_workspace(root.path()),
             ..SessionOptions::new(client_a, model_a)
         })
@@ -1114,22 +1151,27 @@ async fn auto_title_offline_metadata_update_and_locked_delete_enforce_invariants
 
     // 2. While session A is still open/locked, offline update and delete both fail with Locked.
     assert!(matches!(
-        store.update_persisted_metadata(&id_a, Some("Blocked".into()), None, None),
-        Err(SessionError::Locked(_))
+        store.update_metadata(
+            &id_a,
+            OfflineMetadataPatch {
+                title: Some("Blocked".into()),
+                ..OfflineMetadataPatch::default()
+            }
+        ),
+        Err(StoreError::Locked(_))
     ));
-    assert!(matches!(
-        store.delete_session(&id_a),
-        Err(SessionError::Locked(_))
-    ));
+    assert!(matches!(store.delete(&id_a), Err(StoreError::Locked(_))));
 
     // 3. After closing session A, offline rename / archive / unarchive persist cleanly.
     runtime.close_session(&id_a, false).await.unwrap();
     let renamed = store
-        .update_persisted_metadata(
+        .update_metadata(
             &id_a,
-            Some("Session Storage Overhaul".into()),
-            None,
-            Some(true),
+            OfflineMetadataPatch {
+                title: Some("Session Storage Overhaul".into()),
+                archived: Some(true),
+                ..OfflineMetadataPatch::default()
+            },
         )
         .unwrap();
     assert!(!renamed.loaded);
@@ -1137,7 +1179,13 @@ async fn auto_title_offline_metadata_update_and_locked_delete_enforce_invariants
     assert!(renamed.archived_at.is_some());
 
     let unarchived = store
-        .update_persisted_metadata(&id_a, None, None, Some(false))
+        .update_metadata(
+            &id_a,
+            OfflineMetadataPatch {
+                archived: Some(false),
+                ..OfflineMetadataPatch::default()
+            },
+        )
         .unwrap();
     assert_eq!(
         unarchived.title.as_deref(),
@@ -1145,16 +1193,13 @@ async fn auto_title_offline_metadata_update_and_locked_delete_enforce_invariants
     );
     assert!(unarchived.archived_at.is_none());
 
-    // 4. Safe delete removes the log and subsequent reads return NotFound.
-    store.delete_session(&id_a).unwrap();
+    // 4. Safe delete removes the directory and subsequent reads return NotFound.
+    store.delete(&id_a).unwrap();
     assert!(matches!(
         store.read_session(&id_a),
-        Err(SessionError::NotFound(_))
+        Err(StoreError::NotFound(_))
     ));
-    assert!(matches!(
-        store.delete_session(&id_a),
-        Err(SessionError::NotFound(_))
-    ));
+    assert!(matches!(store.delete(&id_a), Err(StoreError::NotFound(_))));
 
     runtime.shutdown().await.unwrap();
 }

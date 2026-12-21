@@ -233,6 +233,16 @@ define_prefixed_id! {
     }
 }
 
+define_prefixed_id! {
+    /// Session-scoped identity of an externalized binary, text, or JSON artifact (`art_*`).
+    pub struct ArtifactId {
+        entity: "artifact",
+        prefix: "art_",
+        pattern: "^art_[A-Za-z0-9_-]+$",
+        example: "art_0001",
+    }
+}
+
 /// Monotonic 64-bit sequence cursor (`recordSeq` or `eventSeq`), serialized strictly as a base-10 string.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

@@ -1,19 +1,27 @@
 //! Session lifecycle, history items, compaction, and conversation tree endpoints.
 
 use crate::{
-    core::ServerCore,
+    core::{ListSessionsFilter, ServerCore},
     error::ServerError,
     http::extract::{ApiJson, ApiPath, ApiQuery, OptionalApiJson},
 };
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{
+    Json,
+    body::Body,
+    extract::State,
+    http::{HeaderValue, StatusCode, header},
+    response::Response,
+};
 use rpi_harness::ItemQuery;
 use rpi_protocol::{
-    ApiErrorEnvelope, ArchivedFilter, CheckoutRequest, CheckoutResponse, CloseSessionRequest,
-    CloseSessionResponse, CompactSessionRequest, CompactSessionResponse, CreateSessionRequest,
-    DeleteSessionResponse, ExpandSkillRequest, ExpandSkillResponse, ForkSessionRequest, Item,
-    ListPage, OpenSessionRequest, OpenSessionResponse, RevokeGrantResponse, RunId, Session,
-    SessionId, SessionPermissionsView, SessionResources, SessionScopeFilter, SessionTreeView,
-    SortOrder, UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    ApiErrorEnvelope, ArchivedFilter, ArtifactId, ArtifactLinesPage, CheckoutRequest,
+    CheckoutResponse, CloseSessionRequest, CloseSessionResponse, CompactSessionRequest,
+    CompactSessionResponse, CreateSessionRequest, DeleteSessionResponse, ExpandSkillRequest,
+    ExpandSkillResponse, ExportFormat, ExportedSession, ForkSessionRequest, GcOptions, GcReport,
+    Item, ListPage, OpenSessionRequest, OpenSessionResponse, RepairReport, RepairTarget,
+    ResolveSessionPrefixResponse, RevokeGrantResponse, RunId, Session, SessionId, SessionKind,
+    SessionPermissionsView, SessionResources, SessionScopeFilter, SessionTreeView, SortOrder,
+    UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -26,15 +34,72 @@ pub(crate) struct ListSessionsQuery {
     /// Scope filter (`all`, `loaded`, or `persisted`).
     #[serde(default)]
     pub scope: SessionScopeFilter,
-    /// Optional working directory filter.
+    /// Optional explicit project fingerprint (`git:<12>` or `dir:<12>`).
+    pub project_id: Option<String>,
+    /// Optional directory path whose project fingerprint is resolved server-side for project-root aggregation.
+    pub project_cwd: Option<String>,
+    /// Optional exact working directory filter.
     pub cwd: Option<String>,
+    /// Optional session kind filter (`primary` or `subagent`; defaults to `primary` unless `parentSessionId` is set).
+    pub kind: Option<SessionKind>,
+    /// Optional parent session filter (`ses_*`).
+    pub parent_session_id: Option<SessionId>,
+    /// Optional substring search query matching ID, title, preview, cwd, or branch.
+    pub q: Option<String>,
     /// Archive filter (`false`, `true`, or `all`).
     #[serde(default)]
     pub archived: ArchivedFilter,
+    /// Whether to include empty/unmaterialized sessions (defaults to `false`).
+    #[serde(default)]
+    pub include_empty: bool,
     /// Opaque pagination cursor.
     pub cursor: Option<String>,
     /// Page size limit (1..=200).
     pub limit: Option<usize>,
+}
+
+/// Query parameters for `GET /v1/sessions/resolve`.
+#[derive(Debug, Default, Deserialize, IntoParams)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ResolvePrefixQuery {
+    /// Non-empty session ID prefix (with or without `ses_` prefix).
+    pub prefix: String,
+}
+
+/// Query parameters for `GET /v1/sessions/{sessionId}/artifacts/{artifactId}/lines`.
+#[derive(Debug, Deserialize, IntoParams)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ArtifactLinesQuery {
+    /// 1-based starting line number (defaults to `1`).
+    #[serde(default = "default_artifact_offset")]
+    pub offset: usize,
+    /// Maximum number of lines to return (defaults to `200`).
+    #[serde(default = "default_artifact_limit")]
+    pub limit: usize,
+}
+
+const fn default_artifact_offset() -> usize {
+    1
+}
+
+const fn default_artifact_limit() -> usize {
+    200
+}
+
+/// Query parameters for `GET /v1/sessions/{sessionId}/export`.
+#[derive(Debug, Deserialize, IntoParams)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExportSessionQuery {
+    /// Export format (`markdown` or `json`; defaults to `markdown`).
+    #[serde(default)]
+    pub format: ExportFormat,
+    /// Whether to redact secrets before exporting (defaults to `true`).
+    #[serde(default = "default_redact_true")]
+    pub redact: bool,
+}
+
+const fn default_redact_true() -> bool {
+    true
 }
 
 /// Query parameters for `DELETE /v1/sessions/{sessionId}`.
@@ -90,15 +155,173 @@ pub(crate) async fn list_sessions(
     ApiQuery(query): ApiQuery<ListSessionsQuery>,
 ) -> Result<Json<ListPage<Session>>, ServerError> {
     let page = core
-        .list_sessions(
-            query.scope,
-            query.cwd,
-            query.archived,
-            query.cursor.as_deref(),
-            query.limit,
-        )
+        .list_sessions(ListSessionsFilter {
+            scope: query.scope,
+            project_id: query.project_id,
+            project_cwd: query.project_cwd,
+            cwd: query.cwd,
+            kind: query.kind,
+            parent_session_id: query.parent_session_id,
+            q: query.q,
+            archived: query.archived,
+            include_empty: query.include_empty,
+            cursor: query.cursor,
+            limit: query.limit,
+        })
         .await?;
     Ok(Json(page))
+}
+
+/// Resolves a short session ID prefix uniquely (`GET /v1/sessions/resolve?prefix=...`).
+#[utoipa::path(
+    get,
+    path = "/v1/sessions/resolve",
+    tag = "sessions",
+    params(ResolvePrefixQuery),
+    responses(
+        (status = 200, description = "Uniquely resolved session identifier", body = ResolveSessionPrefixResponse),
+        (status = 400, description = "Blank prefix", body = ApiErrorEnvelope),
+        (status = 401, description = "Authentication failed", body = ApiErrorEnvelope),
+        (status = 404, description = "No session matches prefix", body = ApiErrorEnvelope),
+        (status = 409, description = "Multiple sessions match prefix", body = ApiErrorEnvelope)
+    )
+)]
+pub(crate) async fn resolve_session_prefix(
+    State(core): State<Arc<ServerCore>>,
+    ApiQuery(query): ApiQuery<ResolvePrefixQuery>,
+) -> Result<Json<ResolveSessionPrefixResponse>, ServerError> {
+    Ok(Json(core.resolve_session_prefix(&query.prefix).await?))
+}
+
+/// Runs explicit garbage collection over persisted session storage (`POST /v1/sessions/gc`).
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/gc",
+    tag = "sessions",
+    request_body = GcOptions,
+    responses(
+        (status = 200, description = "Garbage collection report", body = GcReport),
+        (status = 400, description = "Invalid GC parameters", body = ApiErrorEnvelope),
+        (status = 401, description = "Authentication failed", body = ApiErrorEnvelope)
+    )
+)]
+pub(crate) async fn gc_sessions(
+    State(core): State<Arc<ServerCore>>,
+    OptionalApiJson(req): OptionalApiJson<GcOptions>,
+) -> Result<Json<GcReport>, ServerError> {
+    Ok(Json(core.gc_sessions(req).await?))
+}
+
+/// Repairs truncated tails, orphan temp files, and stale `meta.json` sidecars (`POST /v1/sessions/repair`).
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/repair",
+    tag = "sessions",
+    request_body = RepairTarget,
+    responses(
+        (status = 200, description = "Session repair report", body = RepairReport),
+        (status = 400, description = "Invalid repair target", body = ApiErrorEnvelope),
+        (status = 401, description = "Authentication failed", body = ApiErrorEnvelope),
+        (status = 404, description = "Target session not found", body = ApiErrorEnvelope),
+        (status = 423, description = "Target session is locked by an active owner", body = ApiErrorEnvelope)
+    )
+)]
+pub(crate) async fn repair_sessions(
+    State(core): State<Arc<ServerCore>>,
+    ApiJson(req): ApiJson<RepairTarget>,
+) -> Result<Json<RepairReport>, ServerError> {
+    Ok(Json(core.repair_sessions(req).await?))
+}
+
+/// Exports a persisted session as Markdown or JSON (`GET /v1/sessions/{sessionId}/export`).
+#[utoipa::path(
+    get,
+    path = "/v1/sessions/{sessionId}/export",
+    tag = "sessions",
+    params(
+        ("sessionId" = SessionId, Path, description = "Session identifier (`ses_*`)"),
+        ExportSessionQuery
+    ),
+    responses(
+        (status = 200, description = "Exported session document", body = ExportedSession),
+        (status = 400, description = "Invalid export parameters or unmaterialized session", body = ApiErrorEnvelope),
+        (status = 401, description = "Authentication failed", body = ApiErrorEnvelope),
+        (status = 404, description = "Session not found", body = ApiErrorEnvelope)
+    )
+)]
+pub(crate) async fn export_session(
+    State(core): State<Arc<ServerCore>>,
+    ApiPath(session_id): ApiPath<SessionId>,
+    ApiQuery(query): ApiQuery<ExportSessionQuery>,
+) -> Result<Json<ExportedSession>, ServerError> {
+    Ok(Json(
+        core.export_session(&session_id, query.format, query.redact)
+            .await?,
+    ))
+}
+
+/// Downloads raw bytes of a session artifact with its exact `Content-Type`
+/// (`GET /v1/sessions/{sessionId}/artifacts/{artifactId}`).
+#[utoipa::path(
+    get,
+    path = "/v1/sessions/{sessionId}/artifacts/{artifactId}",
+    tag = "sessions",
+    params(
+        ("sessionId" = SessionId, Path, description = "Session identifier (`ses_*`)"),
+        ("artifactId" = ArtifactId, Path, description = "Artifact identifier (`art_*`)")
+    ),
+    responses(
+        (status = 200, description = "Raw artifact bytes with actual Content-Type"),
+        (status = 401, description = "Authentication failed", body = ApiErrorEnvelope),
+        (status = 404, description = "Session or artifact not found", body = ApiErrorEnvelope)
+    )
+)]
+pub(crate) async fn get_artifact_raw(
+    State(core): State<Arc<ServerCore>>,
+    ApiPath((session_id, artifact_id)): ApiPath<(SessionId, ArtifactId)>,
+) -> Result<Response, ServerError> {
+    let blob = core.read_artifact_bytes(&session_id, &artifact_id).await?;
+    let content_type = HeaderValue::from_str(&blob.media_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(
+            header::CACHE_CONTROL,
+            "private, immutable, max-age=31536000",
+        )
+        .body(Body::from(blob.bytes))
+        .map_err(|err| ServerError::Internal(format!("failed to build artifact response: {err}")))
+}
+
+/// Reads 1-based UTF-8 lines of a text or JSON artifact
+/// (`GET /v1/sessions/{sessionId}/artifacts/{artifactId}/lines`).
+#[utoipa::path(
+    get,
+    path = "/v1/sessions/{sessionId}/artifacts/{artifactId}/lines",
+    tag = "sessions",
+    params(
+        ("sessionId" = SessionId, Path, description = "Session identifier (`ses_*`)"),
+        ("artifactId" = ArtifactId, Path, description = "Artifact identifier (`art_*`)"),
+        ArtifactLinesQuery
+    ),
+    responses(
+        (status = 200, description = "Paginated UTF-8 lines of the artifact", body = ArtifactLinesPage),
+        (status = 400, description = "Invalid offset/limit", body = ApiErrorEnvelope),
+        (status = 401, description = "Authentication failed", body = ApiErrorEnvelope),
+        (status = 404, description = "Session or artifact not found", body = ApiErrorEnvelope),
+        (status = 422, description = "Artifact is non-text (e.g. image)", body = ApiErrorEnvelope)
+    )
+)]
+pub(crate) async fn get_artifact_lines(
+    State(core): State<Arc<ServerCore>>,
+    ApiPath((session_id, artifact_id)): ApiPath<(SessionId, ArtifactId)>,
+    ApiQuery(query): ApiQuery<ArtifactLinesQuery>,
+) -> Result<Json<ArtifactLinesPage>, ServerError> {
+    Ok(Json(
+        core.read_artifact_lines(&session_id, &artifact_id, query.offset, query.limit)
+            .await?,
+    ))
 }
 
 /// Creates and loads a new session (`POST /v1/sessions`).

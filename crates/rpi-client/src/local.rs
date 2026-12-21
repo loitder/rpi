@@ -4,22 +4,23 @@ use crate::{
     BoxFuture, ClientEventStream, RpiClient,
     error::ClientError,
     types::{
-        CloseMode, ListApprovalsQuery, ListItemsQuery, ListRunsQuery, ListSessionsQuery, PageQuery,
-        TreeItems,
+        ArtifactBytes, ArtifactLinesQuery, CloseMode, ExportSessionQuery, ListApprovalsQuery,
+        ListItemsQuery, ListRunsQuery, ListSessionsQuery, PageQuery, TreeItems,
     },
 };
 use futures::StreamExt;
 use rpi_protocol::{
-    ApprovalId, ApprovalReply, ApprovalRequest, CheckoutRequest, CheckoutResponse,
-    ClearInputsResponse, CloseSessionRequest, CloseSessionResponse, CompactSessionRequest,
-    CompactSessionResponse, CreateSessionRequest, DeleteSessionResponse, EnqueueInputRequest,
-    EnqueueInputResponse, ExpandSkillRequest, ExpandSkillResponse, ForkSessionRequest,
-    HealthResponse, Item, ListPage, ModelInfo, OpenSessionRequest, OpenSessionResponse,
-    PublicConfig, ReadyResponse, RevokeGrantResponse, Run, RunId, ServerInfo, Session, SessionId,
-    SessionPermissionsView, SessionResources, SessionTreeView, StartRunRequest, StepSummary,
-    UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    ApprovalId, ApprovalReply, ApprovalRequest, ArtifactId, ArtifactLinesPage, CheckoutRequest,
+    CheckoutResponse, ClearInputsResponse, CloseSessionRequest, CloseSessionResponse,
+    CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, DeleteSessionResponse,
+    EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest, ExpandSkillResponse,
+    ExportedSession, ForkSessionRequest, GcOptions, GcReport, HealthResponse, Item, ListPage,
+    ModelInfo, OpenSessionRequest, OpenSessionResponse, PublicConfig, ReadyResponse, RepairReport,
+    RepairTarget, ResolveSessionPrefixResponse, RevokeGrantResponse, Run, RunId, ServerInfo,
+    Session, SessionId, SessionPermissionsView, SessionResources, SessionTreeView, StartRunRequest,
+    StepSummary, UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
-use rpi_server::{ItemQuery, RunQuery, ServerCore, ServerError};
+use rpi_server::{ItemQuery, ListSessionsFilter, RunQuery, ServerCore, ServerError};
 use std::sync::Arc;
 
 /// Zero-network in-process client invoking [`ServerCore`] directly.
@@ -88,13 +89,92 @@ impl RpiClient for LocalClient {
     ) -> BoxFuture<'_, Result<ListPage<Session>, ClientError>> {
         Box::pin(async move {
             self.core
-                .list_sessions(
-                    query.scope,
-                    query.cwd,
-                    query.archived,
-                    query.cursor.as_deref(),
-                    query.limit,
-                )
+                .list_sessions(ListSessionsFilter {
+                    scope: query.scope,
+                    project_id: query.project_id,
+                    project_cwd: query.project_cwd,
+                    cwd: query.cwd,
+                    kind: query.kind,
+                    parent_session_id: query.parent_session_id,
+                    q: query.q,
+                    archived: query.archived,
+                    include_empty: query.include_empty,
+                    cursor: query.cursor,
+                    limit: query.limit,
+                })
+                .await
+                .map_err(map_server_error)
+        })
+    }
+
+    fn resolve_session_prefix<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<ResolveSessionPrefixResponse, ClientError>> {
+        Box::pin(async move {
+            self.core
+                .resolve_session_prefix(prefix)
+                .await
+                .map_err(map_server_error)
+        })
+    }
+
+    fn read_artifact_bytes<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        artifact_id: &'a ArtifactId,
+    ) -> BoxFuture<'a, Result<ArtifactBytes, ClientError>> {
+        Box::pin(async move {
+            let blob = self
+                .core
+                .read_artifact_bytes(session_id, artifact_id)
+                .await
+                .map_err(map_server_error)?;
+            Ok(ArtifactBytes {
+                media_type: blob.media_type,
+                bytes: blob.bytes,
+            })
+        })
+    }
+
+    fn read_artifact_lines<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        artifact_id: &'a ArtifactId,
+        query: ArtifactLinesQuery,
+    ) -> BoxFuture<'a, Result<ArtifactLinesPage, ClientError>> {
+        Box::pin(async move {
+            self.core
+                .read_artifact_lines(session_id, artifact_id, query.offset, query.limit)
+                .await
+                .map_err(map_server_error)
+        })
+    }
+
+    fn export_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        query: ExportSessionQuery,
+    ) -> BoxFuture<'a, Result<ExportedSession, ClientError>> {
+        Box::pin(async move {
+            self.core
+                .export_session(session_id, query.format, query.redact)
+                .await
+                .map_err(map_server_error)
+        })
+    }
+
+    fn gc_sessions(&self, opts: GcOptions) -> BoxFuture<'_, Result<GcReport, ClientError>> {
+        Box::pin(async move { self.core.gc_sessions(opts).await.map_err(map_server_error) })
+    }
+
+    fn repair_sessions(
+        &self,
+        target: RepairTarget,
+    ) -> BoxFuture<'_, Result<RepairReport, ClientError>> {
+        Box::pin(async move {
+            self.core
+                .repair_sessions(target)
                 .await
                 .map_err(map_server_error)
         })

@@ -18,9 +18,15 @@ pub(super) enum Action {
     NextSession,
     ResumeSession(rpi_protocol::SessionId),
     RefreshSessions {
-        global: bool,
+        scope: super::sessions::SessionScope,
         include_archived: bool,
+        query: Option<String>,
     },
+    ForkSession {
+        session_id: rpi_protocol::SessionId,
+        from_item_id: Option<rpi_protocol::ItemId>,
+    },
+    CheckoutNode(Option<rpi_protocol::ItemId>),
     RenameSession {
         session_id: rpi_protocol::SessionId,
         title: String,

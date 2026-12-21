@@ -281,6 +281,39 @@ impl PolicyCeiling {
     }
 }
 
+/// Configuration for session lazy materialization, LRU eviction, Draft TTL, and GC defaults.
+#[derive(Debug, Clone)]
+pub struct SessionsLifecycleConfig {
+    /// Whether `create_session` defaults to `SessionStorage::Draft` when `persistence` is omitted.
+    pub lazy_materialize: bool,
+    /// Whether LLM-assisted automatic title generation is enabled.
+    pub auto_title: bool,
+    /// Optional model profile ID used for automatic title generation.
+    pub auto_title_model: Option<String>,
+    /// Maximum concurrently loaded sessions before LRU eviction of idle unsubscribed sessions.
+    pub max_loaded_sessions: usize,
+    /// Timeout after which an unsubscribed `Draft` session is automatically dropped (`None` disables).
+    pub draft_ttl: Option<Duration>,
+    /// Default retention window in days used when `POST /v1/sessions/gc` omits `olderThanDays`.
+    pub retention_days: u64,
+    /// Soft disk budget in MiB for session storage.
+    pub max_disk_mb: u64,
+}
+
+impl Default for SessionsLifecycleConfig {
+    fn default() -> Self {
+        Self {
+            lazy_materialize: true,
+            auto_title: false,
+            auto_title_model: None,
+            max_loaded_sessions: rpi_config::DEFAULT_MAX_LOADED_SESSIONS,
+            draft_ttl: Some(Duration::from_secs(rpi_config::DEFAULT_DRAFT_TTL_SECONDS)),
+            retention_days: rpi_config::DEFAULT_RETENTION_DAYS,
+            max_disk_mb: rpi_config::DEFAULT_MAX_DISK_MB,
+        }
+    }
+}
+
 /// Configuration for automatic unloading of idle sessions with zero active subscribers.
 #[derive(Debug, Clone)]
 pub struct IdleUnloadConfig {
@@ -308,7 +341,7 @@ pub struct ServerConfig {
     pub auth: AuthConfig,
     /// Default working directory when `CreateSessionRequest::cwd` is omitted.
     pub default_cwd: PathBuf,
-    /// Directory storing persisted `ses_*.jsonl` logs via [`rpi_harness::SessionStore`].
+    /// Directory storing persisted Schema v4 session directories (`ses_*/`) via [`rpi_session::SessionStore`].
     pub session_dir: PathBuf,
     /// Optional workspace root allowlist; empty means unrestricted.
     pub allowed_roots: Vec<PathBuf>,
@@ -348,6 +381,8 @@ pub struct ServerConfig {
     pub extensions: Vec<Extension>,
     /// Idle session auto-unload settings.
     pub idle_unload: IdleUnloadConfig,
+    /// Session lazy materialization, Draft TTL, LRU eviction, and GC defaults.
+    pub sessions: SessionsLifecycleConfig,
     /// Bounded per-session event replay ring buffer capacity (`Last-Event-ID`).
     pub event_replay_capacity: usize,
     /// Bounded broadcast channel capacity for live SSE fan-out.
@@ -380,6 +415,7 @@ impl ServerConfig {
             skill_directories: Vec::new(),
             extensions: Vec::new(),
             idle_unload: IdleUnloadConfig::default(),
+            sessions: SessionsLifecycleConfig::default(),
             event_replay_capacity: DEFAULT_EVENT_REPLAY_CAPACITY,
             event_channel_capacity: DEFAULT_EVENT_CHANNEL_CAPACITY,
         }
@@ -415,6 +451,11 @@ impl ServerConfig {
         if self.idle_unload.sweep_interval.is_zero() {
             return Err(StartupError::InvalidConfig(
                 "idle_unload.sweep_interval must be positive".into(),
+            ));
+        }
+        if self.sessions.max_loaded_sessions == 0 {
+            return Err(StartupError::InvalidConfig(
+                "sessions.max_loaded_sessions must be positive".into(),
             ));
         }
         Ok(())

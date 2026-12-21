@@ -15,8 +15,10 @@ mod workspace;
 pub use env::{expand_env_vars, expand_env_vars_with};
 pub use error::ConfigError;
 pub use host::{
-    DEFAULT_LISTEN_ADDR, DEFAULT_MAX_TOKENS, DefaultsConfig, HostConfig, HostConfigFile,
-    HostMcpConfig, ProviderApi, ProviderEntryConfig, SUPPORTED_CONFIG_VERSION, ServerSectionConfig,
+    DEFAULT_DRAFT_TTL_SECONDS, DEFAULT_LISTEN_ADDR, DEFAULT_MAX_DISK_MB,
+    DEFAULT_MAX_LOADED_SESSIONS, DEFAULT_MAX_TOKENS, DEFAULT_RETENTION_DAYS, DefaultsConfig,
+    HostConfig, HostConfigFile, HostMcpConfig, ProviderApi, ProviderEntryConfig,
+    SUPPORTED_CONFIG_VERSION, ServerSectionConfig, SessionsSectionConfig,
 };
 pub use paths::{RpiHome, resolve_home_dir};
 pub use store::{

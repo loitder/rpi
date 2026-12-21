@@ -103,7 +103,7 @@ async fn automatic_compaction_commits_summary_preserves_sources_and_original_tre
     assert_eq!(session.projection().messages.len(), 3);
     assert_eq!(session.history(), session.projection().messages);
     assert!(matches!(
-        session.tree().nodes[3].item.as_ref(),
+        session.tree().nodes[3].items.first(),
         Some(Item::Compaction { .. })
     ));
     let sent = serde_json::to_string(&adapter.requests()[2].context.messages).unwrap();
@@ -140,13 +140,12 @@ async fn incomplete_automatic_summary_does_not_change_authoritative_history() {
         3,
         "only the newly accepted user is appended"
     );
-    assert!(
-        session
-            .tree()
-            .nodes
+    assert!(session.tree().nodes.iter().all(|node| {
+        !node
+            .items
             .iter()
-            .all(|node| !matches!(node.item.as_ref(), Some(Item::Compaction { .. })))
-    );
+            .any(|item| matches!(item, Item::Compaction { .. }))
+    }));
 }
 
 #[tokio::test]
@@ -212,13 +211,12 @@ async fn cancelling_automatic_summary_never_commits_its_draft() {
     .unwrap();
     assert_eq!(result.unwrap().status, RunStatus::Cancelled);
     assert_eq!(session.tree().nodes.len(), 3);
-    assert!(
-        session
-            .tree()
-            .nodes
+    assert!(session.tree().nodes.iter().all(|node| {
+        !node
+            .items
             .iter()
-            .all(|node| !matches!(node.item.as_ref(), Some(Item::Compaction { .. })))
-    );
+            .any(|item| matches!(item, Item::Compaction { .. }))
+    }));
 }
 
 #[tokio::test]
@@ -329,10 +327,17 @@ async fn update_session_switches_model_atomically_when_idle_and_rejects_when_bus
         .build()
         .unwrap();
 
+    let store_root = root.path().join("sessions");
+    let sid = rpi_protocol::SessionId::try_new("ses_model_switch").unwrap();
+    let session_dir = store_root.join(sid.as_str());
+    let _ = &log_path;
     let runtime = Runtime::new();
     let mut options = SessionOptions::new(client_a.clone(), model_a.clone());
+    options.session_id = Some(sid);
     options.workspace = unrestricted_workspace(root.path());
-    options.persistence = SessionPersistence::Jsonl(log_path.clone());
+    options.persistence = SessionPersistence::Persisted {
+        store_root: store_root.clone(),
+    };
     let handle = runtime.create_session(options).await.unwrap();
     assert_eq!(handle.session_snapshot().model.id, "model-a");
 
@@ -373,7 +378,10 @@ async fn update_session_switches_model_atomically_when_idle_and_rejects_when_bus
         )
         .await
         .unwrap_err();
-    assert!(matches!(busy_err, SessionError::Busy { .. }));
+    assert!(matches!(
+        busy_err,
+        SessionError::Store(rpi_harness::StoreError::Busy { .. })
+    ));
 
     handle.cancel(&run2.id).await.unwrap();
     let _ = handle.wait(&run2.id).await;
@@ -383,7 +391,7 @@ async fn update_session_switches_model_atomically_when_idle_and_rejects_when_bus
     let mut reopen_options = SessionOptions::new(client_a, model_a);
     reopen_options.workspace = unrestricted_workspace(root.path());
     let reopened = runtime
-        .open_session(reopen_options, &log_path)
+        .open_session(reopen_options, &session_dir)
         .await
         .unwrap();
     assert_eq!(reopened.session_snapshot().model.id, "model-b");

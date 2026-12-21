@@ -5,7 +5,10 @@
 //! [`assemble_from_host_config`] or [`ServerHost::from_host_config`].
 
 use crate::{
-    config::{AuthConfig, AuthToken, IdleUnloadConfig, ListenAddr, PolicyCeiling, ServerConfig},
+    config::{
+        AuthConfig, AuthToken, IdleUnloadConfig, ListenAddr, PolicyCeiling, ServerConfig,
+        SessionsLifecycleConfig,
+    },
     core::{
         ServerCore,
         models::{ModelProfile, ModelRegistry},
@@ -340,6 +343,31 @@ fn assemble_from_host_config_with_env(
     server_config.idle_unload = IdleUnloadConfig {
         idle_timeout,
         ..IdleUnloadConfig::default()
+    };
+    server_config.sessions = SessionsLifecycleConfig {
+        lazy_materialize: cfg.sessions.lazy_materialize.unwrap_or(true),
+        auto_title: cfg.sessions.auto_title.unwrap_or(false),
+        auto_title_model: cfg
+            .sessions
+            .auto_title_model
+            .filter(|s| !s.trim().is_empty()),
+        max_loaded_sessions: cfg
+            .sessions
+            .max_loaded_sessions
+            .unwrap_or(rpi_config::DEFAULT_MAX_LOADED_SESSIONS),
+        draft_ttl: match cfg.sessions.draft_ttl_seconds {
+            Some(0) => None,
+            Some(secs) => Some(Duration::from_secs(secs)),
+            None => Some(Duration::from_secs(rpi_config::DEFAULT_DRAFT_TTL_SECONDS)),
+        },
+        retention_days: cfg
+            .sessions
+            .retention_days
+            .unwrap_or(rpi_config::DEFAULT_RETENTION_DAYS),
+        max_disk_mb: cfg
+            .sessions
+            .max_disk_mb
+            .unwrap_or(rpi_config::DEFAULT_MAX_DISK_MB),
     };
 
     server_config.validate()?;

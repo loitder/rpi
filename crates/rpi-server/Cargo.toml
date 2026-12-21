@@ -17,6 +17,7 @@ rpi-config = { path = "../rpi-config" }
 rpi-harness = { path = "../rpi-harness" }
 rpi-policy = { path = "../rpi-policy" }
 rpi-protocol = { path = "../rpi-protocol", features = ["openapi"] }
+rpi-session = { path = "../rpi-session" }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

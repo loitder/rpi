@@ -1029,6 +1029,7 @@ mod tests {
             origin: ToolOrigin::Builtin,
             arguments: args.as_object().unwrap().clone(),
             output: output.map(|o| vec![ContentPart::text(o)]),
+            artifact_id: None,
             metadata: None,
             is_error,
             approval_id: None,

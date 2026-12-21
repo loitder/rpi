@@ -81,8 +81,8 @@ impl ModelProfile {
             provider: self.model.key.provider.clone(),
             api: api.to_owned(),
             is_default,
-            context_window: self.model.context_window,
-            max_output_tokens: self.model.max_output_tokens,
+            context_window: self.model.context_window.map(u64::from),
+            max_output_tokens: self.model.max_output_tokens.map(u64::from),
             capabilities: ModelCapabilitiesDto {
                 image_input: self.model.capabilities.image_input,
                 reasoning: self.model.capabilities.reasoning,

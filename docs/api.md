@@ -6,12 +6,12 @@
 
 所有 JSON 结构体字段统一 `camelCase`，枚举变体统一 `snake_case`（SSE 事件 `type` 为点分小写如 `step.started`），时间戳为 ISO-8601 UTC 字符串（以 `Z` 结尾），所有实体 ID 与 64 位序号一律序列化为字符串：
 
-- **带前缀强校验 ID**：`SessionId`（`ses_*`）、`RunId`（`run_*`）、`ItemId`（`itm_*`）、`ApprovalId`（`apr_*`），后缀非空且仅含 `[A-Za-z0-9_-]`，构造与反序列化即校验。
+- **带前缀强校验 ID**：`SessionId`（`ses_*`）、`RunId`（`run_*`）、`ItemId`（`itm_*`）、`ApprovalId`（`apr_*`）、`ArtifactId`（`art_*`），后缀非空且仅含 `[A-Za-z0-9_-]`，构造与反序列化即校验。
 - **双游标序号**：`Sequence(u64)` 严格按十进制字符串编解码（如 `"0"`、`"42"`），避免 JS/JSON 精度丢失。
 - **统一分页信封**：`ListPage<T> { data, hasMore, nextCursor?, meta?: { recordSeq? } }`。
 - **多模态输入**：`Input` 反序列化同时接受纯字符串（自动归一化为 `[ContentPart::Text]`）与 `ContentPart[]`（`text` / `file` / `image` / `custom`）。
 - **核心实体**：
-  - `Session`：`id`, `title`, `cwd`, `loaded`, `status`（`idle|busy|requires_action|cancelling|faulted|closed`）, `model`, `parentSessionId`, `activeRunId`, `recordSeq`, `eventSeq`, `usage`, `metadata`, `lastError`, `createdAt`, `updatedAt`, `archivedAt`。
+  - `Session`：`id`, `title`, `titleSource`, `origin`（`user|fork|subagent`）, `cwd`, `workspace`（`projectId`, `repoRoot`, `gitBranch`）, `loaded`, `storage`（`memory|draft|persisted`）, `status`（`idle|busy|requires_action|cancelling|faulted|closed`）, `model`, `activeRunId`, `recordSeq`, `eventSeq`, `runCount`, `itemCount`, `activeSubscribers`, `usage`, `lastMessagePreview`, `metadata`, `lastError`, `createdAt`, `updatedAt`, `archivedAt`。
   - `Run`：`id`, `sessionId`, `status`（`queued|in_progress|requires_action|cancelling|completed|cancelled|failed|incomplete`）, `maxSteps`, `stepCount`, `currentStepIndex`, `requiredAction`, `outputText`, `incompleteDetails`（`max_steps|max_tokens|interrupted`）, `error`, `usage`, `createdAt`, `startedAt`, `completedAt`。
   - `StepSummary`：`stepIndex`, `runId`, `sessionId`, `status`, `modelId`, `usage`, `finishReason`（`tool_calls|stop|max_tokens|cancelled|error`）, `itemIds`, `retryCount`, `startedAt`, `completedAt`。
   - `Item`（6 变体判别联合，tag `type`）：`user_message` / `assistant_message`（`phase: commentary|final`）/ `reasoning` / `tool_call` / `compaction` / `custom`。
@@ -77,8 +77,16 @@ bash_timeout_seconds = 120
 builtin_tools = ["read", "edit", "write", "bash", "grep", "find", "ls"]
 skill_directories = []
 
-# [仅宿主允许] `[providers]`、`[server]` 与 `[mcp_servers]` 启动命令仅可在 `$RPI_HOME/config.toml` 或 `--config` 中声明；
+# [仅宿主允许] `[providers]`、`[server]`、`[sessions]` 与 `[mcp_servers]` 启动命令仅可在 `$RPI_HOME/config.toml` 或 `--config` 中声明；
 # 出现在项目 `<cwd>/.rpi/config.toml` 中时在反序列化阶段即拒绝加载。
+[sessions]
+lazy_materialize = true
+auto_title = true
+max_loaded_sessions = 32
+draft_ttl_seconds = 60
+retention_days = 90
+max_disk_mb = 2048
+
 [server]
 listen = "127.0.0.1:4096"
 token = "${RPI_SERVER_TOKEN}"
@@ -91,7 +99,7 @@ idle_unload_seconds = 3600
 
 - `providers.<name>.api` 支持 `openai-chat` 与 `anthropic-messages`；无需认证时省略 `api_key`；所有模型统一以 `<provider>/<model>` 注册。
 - `providers.*.api_key`、`providers.*.headers.*`、`mcp_servers.*.env.*` 与 `server.token` 均支持 `${ENV_VAR}` 占位符展开（未设置或为空时启动阶段报错），并在所有 API、`Debug` 与日志中严格脱敏。
-- 会话日志默认全局保存在 `$RPI_HOME/sessions/<SessionId>.jsonl`（默认 `~/.rpi/sessions/`，Unix 目录 `0o700`、文件 `0o600`，仅读写 Schema v3），优先级为 `--session-dir` > `[server].session_dir` > `$RPI_HOME/sessions`（缺失时 Fail-Closed，不再写入工作区 `.rpi/sessions`）。
+- 会话持久化目录默认位于 `$RPI_HOME/sessions/<SessionId>/`（默认 `~/.rpi/sessions/`，目录 `0o700`、文件 `0o600`，Schema v4，包含 `events.jsonl`、`meta.json`、`artifacts/` 与 `backups/`），优先级为 `--session-dir` > `[server].session_dir` > `$RPI_HOME/sessions`（缺失时 Fail-Closed，不再写入工作区 `.rpi/sessions`）。默认开启 `lazy_materialize = true`（新建会话先处 `draft` 态，首次提交 Run 时原子落盘）。
 - 首次提交用户输入时若会话尚无 `title`，将确定性截取首条用户文本（单行 ≤60 字符）作为默认标题，用户手动设置或重命名后永不覆盖。
 
 ## 3. 监听、鉴权与安全边界
@@ -119,19 +127,25 @@ idle_unload_seconds = 3600
 ### 会话、资源、历史、压缩与对话树
 | 方法与路径 | 说明 | 关键参数 / 请求体 | 返回 |
 | --- | --- | --- | --- |
-| `GET /v1/sessions` | 分页列出会话（未加载走只读 `SessionStore`） | `scope=all\|loaded\|persisted`, `cwd?`, `archived=false\|true\|all`, `cursor?`, `limit?` | `200`: `ListPage<Session>` |
-| `POST /v1/sessions` | 创建并加载新会话 | `title?`, `cwd?`, `modelId?`, `persistence?`, `options?`, `permissions?`, `approvalTimeoutMs?`, `builtinTools?`, `maxSteps?`, `contextBudget?`, `autoCompact?`, `metadata?` | `201`: `Session` |
+| `GET /v1/sessions` | 分页列出会话（未加载走 `meta.json` 加速只读 `SessionStore`） | `scope=all\|loaded\|persisted`, `projectId?`, `projectCwd?`, `cwd?`, `kind=primary\|subagent`, `parentSessionId?`, `q?`, `archived=false\|true\|all`, `includeEmpty=false\|true`, `cursor?`, `limit?` | `200`: `ListPage<Session>` |
+| `GET /v1/sessions/resolve` | 解析完整 `ses_*` ID 或唯一短前缀（歧义返回 `409 ambiguous_prefix`） | `prefix=<string>` | `200`: `ResolveSessionPrefixResponse` |
+| `POST /v1/sessions` | 创建并加载新会话（默认 `draft` 延迟物化） | `title?`, `cwd?`, `modelId?`, `persistence?`（`memory\|draft\|persisted`）, `origin?`, `options?`, `permissions?`, `approvalTimeoutMs?`, `builtinTools?`, `maxSteps?`, `contextBudget?`, `autoCompact?`, `metadata?` | `201`: `Session` |
 | `GET /v1/sessions/{sessionId}` | 只读获取会话详情（不强制加载） | — | `200`: `Session` |
 | `PATCH /v1/sessions/{sessionId}` | 更新 `title` / `metadata` / `archived`（支持未加载会话离线更新），或空闲时原子切换 `modelId` / `options` | `{ title?, metadata?, archived?, modelId?, options? }` | `200`: `Session` |
-| `DELETE /v1/sessions/{sessionId}` | 永久删除会话及其 JSONL 日志（校验文件锁防跨进程误删） | `force=false\|true` | `200`: `DeleteSessionResponse` |
-| `POST /v1/sessions/{sessionId}/open` | 加载/恢复已有会话（已加载幂等） | `{ modelId?, options?, permissions?, maxSteps?, approvalTimeoutMs? }` | `200`: `OpenSessionResponse` |
+| `DELETE /v1/sessions/{sessionId}` | 永久删除会话目录及其持久化数据（校验文件锁防跨进程误删） | `force=false\|true` | `200`: `DeleteSessionResponse` |
+| `POST /v1/sessions/{sessionId}/open` | 加载/恢复已有会话（已加载空闲时可重入覆盖 `modelId`/`options`/`permissions`/`maxSteps`，忙时带覆盖返回 `409 session_busy`） | `{ modelId?, options?, permissions?, maxSteps?, approvalTimeoutMs? }` | `200`: `OpenSessionResponse` |
 | `POST /v1/sessions/{sessionId}/close` | 关闭并卸载会话，释放文件写锁 | `{ force?: boolean }`（默认 `false`） | `200`: `CloseSessionResponse` |
 | `POST /v1/sessions/{sessionId}/fork` | 从指定 `fromItemId`（默认末尾）分叉新会话 | `{ fromItemId?, title?, metadata? }` | `201`: `Session` |
+| `GET /v1/sessions/{sessionId}/export` | 导出持久化会话为 Markdown 或 JSON（默认脱敏密钥） | `format=markdown\|json`, `redact=true\|false` | `200`: `ExportedSession` |
+| `GET /v1/sessions/{sessionId}/artifacts/{artifactId}` | 下载会话外置 Artifact 原始字节与 `Content-Type` | — | `200`: raw bytes |
+| `GET /v1/sessions/{sessionId}/artifacts/{artifactId}/lines` | 分页按行读取文本 Artifact（非文本返回 `422 non_text_artifact`） | `offset?`（1-based）, `limit?` | `200`: `ArtifactLinesPage` |
+| `POST /v1/sessions/gc` | 清理过期归档会话、孤立临时文件与旧尾行备份（自动跳过持锁会话） | `{ dryRun?, olderThanDays?, cleanOrphanTmp?, cleanBackupsOlderThanDays? }` | `200`: `GcReport` |
+| `POST /v1/sessions/repair` | 扫描并修复损坏 JSONL 尾行与重建 `meta.json` 索引 | `{ scope: "one", sessionId }` 或 `{ scope: "all" }` | `200`: `RepairReport` |
 | `GET /v1/sessions/{sessionId}/resources` | 查询会话可见的 `AGENTS.md`、Skills 与 Tools | — | `200`: `SessionResources` |
 | `POST /v1/sessions/{sessionId}/skills/{name}/expand` | 按名称权威展开工作区 Skill（未加载可只读发现） | `{ arguments?: string }`（请求体可省略） | `200`: `ExpandSkillResponse` |
 | `GET /v1/sessions/{sessionId}/items` | 分页读取当前活动路径 `Item`（未加载可只读） | `runId?`, `stepIndex?`, `order=asc\|desc`, `cursor?`, `limit?` | `200`: `ListPage<Item>` |
-| `POST /v1/sessions/{sessionId}/compact` | 空闲时压缩上下文并保留原始日志 | `{ summary?, retainedFromItemId? }` | `200`: `CompactSessionResponse` |
-| `GET /v1/sessions/{sessionId}/tree` | 读取完整不可变对话树与当前指针 | `includeItems=false\|true` | `200`: `SessionTreeView` |
+| `POST /v1/sessions/{sessionId}/compact` | 空闲时压缩上下文并保留原始日志 | `{ summary?, retainedFromItemId?, instructions? }` | `200`: `CompactSessionResponse` |
+| `GET /v1/sessions/{sessionId}/tree` | 读取完整不可变对话树与当前指针（含 `nodeKind`/`onActivePath`/`preview`） | `includeItems=false\|true` | `200`: `SessionTreeView` |
 | `POST /v1/sessions/{sessionId}/checkout` | 空闲时原地切换分支指针（`null` 为空上下文） | `{ itemId: ItemId \| null }` | `200`: `CheckoutResponse` |
 
 - **`PATCH /v1/sessions/{sessionId}` 空闲切模型**：当 `modelId` 或 `options` 非空且会话非 `idle` 时返回 `409 session_busy`；`modelId` 不存在返回 `404 model_not_found`。切换时以目标 Profile 默认 `RequestOptions` 为基底叠加 `options` patch，原子落盘并广播 `session.updated`。
@@ -162,10 +176,11 @@ idle_unload_seconds = 3600
 | `400` | `invalid_request_error` | `malformed_json`, `invalid_parameter`, `blank_input` | `false` |
 | `401` | `authentication_error` | `unauthenticated`, `invalid_token` | `false` |
 | `403` | `permission_error` | `forbidden`, `workspace_not_allowed`, `policy_ceiling_exceeded` | `false` |
-| `404` | `not_found_error` | `session_not_found`, `run_not_found`, `item_not_found`, `approval_not_found`, `model_not_found`, `skill_not_found` | `false` |
+| `404` | `not_found_error` | `session_not_found`, `run_not_found`, `item_not_found`, `approval_not_found`, `artifact_not_found`, `model_not_found`, `skill_not_found` | `false` |
 | `408` | `timeout_error` | `wait_timeout` | `true` |
-| `409` | `conflict_error` | `session_busy`, `session_already_exists`, `stale_run`, `approval_conflict`, `idempotency_conflict` | `false` |
-| `422` | `invalid_request_error` | `invalid_approval_decision`, `invalid_cursor`, `invalid_compaction_boundary` | `false` |
+| `409` | `conflict_error` | `session_busy`, `session_already_exists`, `ambiguous_prefix`, `stale_run`, `approval_conflict`, `idempotency_conflict` | `false` |
+| `415` | `invalid_request_error` | `unsupported_media_type` | `false` |
+| `422` | `invalid_request_error` | `invalid_approval_decision`, `invalid_cursor`, `invalid_compaction_boundary`, `non_text_artifact` | `false` |
 | `423` | `conflict_error` | `session_locked` | `false` |
 | `429` | `rate_limit_error` | `server_overloaded`（附 `Retry-After`） | `true` |
 | `500` | `server_error` | `session_faulted`, `session_corrupt`, `internal_error` | `false` |
@@ -180,7 +195,7 @@ idle_unload_seconds = 3600
 | 层级 | `type` | 关键载荷 |
 | --- | --- | --- |
 | **Stream** | `stream.connected` / `stream.resync_required` | 首帧锚点（`session`, `pendingApprovals`）/ 重同步原因（`lagged\|cursor_expired`, 当前双游标） |
-| **Session** | `session.updated` / `session.closed` | `session` / `reason`（`client_closed\|idle_timeout\|server_shutdown\|faulted`） |
+| **Session** | `session.updated` / `session.closed` | `session` / `reason`（`client_closed\|idle_timeout\|evicted\|server_shutdown\|faulted`） |
 | **Run** | `run.created` / `run.started` / `run.requires_action` / `run.completed` | `run`（`requires_action` 含 `requiredAction.approvals`） |
 | **Step** | `step.started` / `step.retrying` / `step.completed` | `runId`, `stepIndex`, `modelId` / `attempt`, `error` / `step: StepSummary` |
 | **Item** | `item.started` / `item.delta` / `item.completed` | `runId`, `stepIndex`, `item`（或 `itemId` + `delta: ItemDelta`） |

@@ -1,13 +1,17 @@
-use super::{SessionStatus, SessionView, command::Command};
+use super::{
+    SessionStatus, SessionView,
+    command::{Command, OpenSessionOverrides},
+};
 use crate::{ApprovalMode, ContextProjection, ItemQuery, PromptSnapshot, SessionError};
 use rpi_agent::CancellationToken;
 use rpi_ai::{Client, Model, RequestOptions};
 use rpi_protocol::{
-    ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ExpandSkillResponse, Input,
-    InputDelivery, Item, ItemId, ListPage, Run, RunId, Sequence, ServerEvent, Session,
-    SessionCloseReason, SessionId, SessionPermissionsView, SessionResources, SessionTreeView,
-    SortOrder, StepSummary, UpdateSessionRequest,
+    ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ArtifactId,
+    ArtifactLinesPage, ExpandSkillResponse, Input, InputDelivery, Item, ItemId, ListPage, Run,
+    RunId, Sequence, ServerEvent, Session, SessionCloseReason, SessionId, SessionPermissionsView,
+    SessionResources, SessionTreeView, SortOrder, StepSummary, UpdateSessionRequest,
 };
+use rpi_session::{ArtifactBlob, ArtifactStore};
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
@@ -15,6 +19,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 #[derive(Debug, Clone)]
 pub struct SessionHandle {
     pub(crate) session_id: SessionId,
+    pub(crate) artifacts: ArtifactStore,
     pub(crate) commands: mpsc::Sender<Command>,
     pub(crate) snapshot: watch::Receiver<SessionView>,
     pub(crate) events: broadcast::Sender<ServerEvent>,
@@ -27,6 +32,47 @@ impl SessionHandle {
     #[must_use]
     pub fn session_id(&self) -> &SessionId {
         &self.session_id
+    }
+
+    /// Returns a clone of this live session's thread-safe [`ArtifactStore`].
+    #[must_use]
+    pub fn artifacts(&self) -> ArtifactStore {
+        self.artifacts.clone()
+    }
+
+    /// Reads raw artifact bytes directly from this live session's [`ArtifactStore`] without
+    /// blocking execution.
+    ///
+    /// # Errors
+    /// Returns [`SessionError::Store`] if the artifact does not exist or cannot be read.
+    pub async fn read_artifact_bytes(
+        &self,
+        artifact_id: &ArtifactId,
+    ) -> Result<ArtifactBlob, SessionError> {
+        let artifacts = self.artifacts.clone();
+        let id = artifact_id.clone();
+        tokio::task::spawn_blocking(move || artifacts.read_bytes(&id))
+            .await
+            .map_err(|err| SessionError::Faulted(format!("artifact read task failed: {err}")))?
+            .map_err(SessionError::from)
+    }
+
+    /// Reads paginated 1-based UTF-8 lines from a text or JSON artifact without blocking execution.
+    ///
+    /// # Errors
+    /// Returns [`SessionError::Store`] if the artifact is missing, non-text (e.g. image), or invalid.
+    pub async fn read_artifact_lines(
+        &self,
+        artifact_id: &ArtifactId,
+        offset: usize,
+        limit: usize,
+    ) -> Result<ArtifactLinesPage, SessionError> {
+        let artifacts = self.artifacts.clone();
+        let id = artifact_id.clone();
+        tokio::task::spawn_blocking(move || artifacts.read_lines(&id, offset, limit))
+            .await
+            .map_err(|err| SessionError::Faulted(format!("artifact read task failed: {err}")))?
+            .map_err(SessionError::from)
     }
 
     /// Returns the current live [`SessionView`] snapshot without blocking execution.
@@ -126,7 +172,7 @@ impl SessionHandle {
     /// Queries the authoritative snapshot of a single run by ID.
     ///
     /// # Errors
-    /// Returns [`SessionError::UnknownRun`] if `run_id` does not belong to this session.
+    /// Returns [`SessionError::Store`] (`UnknownRun`) if `run_id` does not belong to this session.
     pub async fn run(&self, run_id: &RunId) -> Result<Run, SessionError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::Run {
@@ -308,18 +354,21 @@ impl SessionHandle {
 
     /// Compacts active context while preserving complete original history in the log.
     ///
-    /// When `summary` is `None`, the configured model summarizes the compacted prefix.
+    /// When `summary` is `None`, the configured model summarizes the compacted prefix (incorporating
+    /// optional `instructions` when provided).
     /// When `retained_from_item_id` is `None`, the latest safe user boundary is selected.
     ///
     /// # Errors
     /// Rejects active runs, invalid boundaries, blank summaries, or storage failure.
     pub async fn compact(
         &self,
+        instructions: Option<String>,
         summary: Option<String>,
         retained_from_item_id: Option<ItemId>,
     ) -> Result<(Item, Sequence), SessionError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::Compact {
+            instructions,
             summary,
             retained_from_item_id,
             reply,
@@ -331,7 +380,7 @@ impl SessionHandle {
     /// Applies partial session metadata / archive / idle-only model option updates.
     ///
     /// # Errors
-    /// Returns [`SessionError::Busy`] if `patch.options` is supplied while a run is active.
+    /// Returns [`SessionError::Store`] ([`rpi_session::StoreError::Busy`]) if `patch.options` is supplied while a run is active.
     pub async fn update_metadata(
         &self,
         patch: UpdateSessionRequest,
@@ -343,7 +392,7 @@ impl SessionHandle {
     /// idle-only atomic model switch.
     ///
     /// # Errors
-    /// Returns [`SessionError::Busy`] if `patch.options` or `model_switch` is supplied while a run
+    /// Returns [`SessionError::Store`] ([`rpi_session::StoreError::Busy`]) if `patch.options` or `model_switch` is supplied while a run
     /// is active, or [`SessionError::Invalid`] if the replacement model does not support tool calling.
     pub async fn update_session(
         &self,
@@ -357,6 +406,23 @@ impl SessionHandle {
             reply,
         })
         .await?;
+        receive.await.map_err(|_| SessionError::Closed)?
+    }
+
+    /// Applies idle-only runtime overrides during re-entrant `open_session`.
+    ///
+    /// When `overrides.is_empty()`, returns the current snapshot idempotently even if busy.
+    /// When any override is present and a run is active, returns [`SessionError::Store`] ([`rpi_session::StoreError::Busy`]).
+    ///
+    /// # Errors
+    /// Returns [`SessionError::Store`], [`SessionError::Invalid`], or [`SessionError::Closed`].
+    pub async fn apply_open_overrides(
+        &self,
+        overrides: OpenSessionOverrides,
+    ) -> Result<Session, SessionError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::ApplyOpenOverrides { overrides, reply })
+            .await?;
         receive.await.map_err(|_| SessionError::Closed)?
     }
 
@@ -376,7 +442,7 @@ impl SessionHandle {
     /// Queries one approval request by ID.
     ///
     /// # Errors
-    /// Returns [`SessionError::UnknownApproval`] if the approval does not belong to this session.
+    /// Returns [`SessionError::Store`] ([`rpi_session::StoreError::UnknownApproval`]) if the approval does not belong to this session.
     pub async fn approval(
         &self,
         approval_id: &ApprovalId,
@@ -393,7 +459,7 @@ impl SessionHandle {
     /// Resolves a pending approval request without blocking queries or execution control.
     ///
     /// Re-submitting the exact same decision is idempotent; a different decision returns
-    /// [`SessionError::ApprovalConflict`]; disallowed decisions return
+    /// [`SessionError::Store`] ([`rpi_session::StoreError::ApprovalConflict`]); disallowed decisions return
     /// [`SessionError::InvalidApprovalDecision`].
     ///
     /// # Errors
@@ -422,10 +488,10 @@ impl SessionHandle {
     }
 
     /// Closes the session owner; when `force == false` and a run is active, returns
-    /// [`SessionError::Busy`] without cancelling or closing.
+    /// [`SessionError::Store`] ([`rpi_session::StoreError::Busy`]) without cancelling or closing.
     ///
     /// # Errors
-    /// Returns [`SessionError::Busy`] when `force == false` and busy, or a task fault on join.
+    /// Returns [`SessionError::Store`] ([`rpi_session::StoreError::Busy`]) when `force == false` and busy, or a task fault on join.
     pub async fn close_force(&self, force: bool) -> Result<(), SessionError> {
         self.close_with_reason(force, SessionCloseReason::ClientClosed)
             .await
@@ -434,7 +500,7 @@ impl SessionHandle {
     /// Closes the session owner with an explicit [`SessionCloseReason`] emitted in `session.closed`.
     ///
     /// # Errors
-    /// Returns [`SessionError::Busy`] when `force == false` and busy, or a task fault on join.
+    /// Returns [`SessionError::Store`] ([`rpi_session::StoreError::Busy`]) when `force == false` and busy, or a task fault on join.
     pub async fn close_with_reason(
         &self,
         force: bool,
@@ -560,8 +626,6 @@ impl SessionHandle {
     }
 
     /// Queries the live `/permissions` diagnostic view for this session.
-    /// sandbox status, governance locks, merged effective rules, shadowed warnings, live session
-    /// grants, and recent authorization decisions.
     ///
     /// # Errors
     /// Returns [`SessionError::Closed`] or [`SessionError::Faulted`] if the session is unavailable.

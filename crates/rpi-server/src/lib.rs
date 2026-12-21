@@ -18,10 +18,10 @@ pub use bootstrap::{BootstrapOverrides, ServerHost, assemble_from_host_config};
 pub use config::{
     AuthConfig, AuthToken, DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_EVENT_REPLAY_CAPACITY,
     DEFAULT_IDLE_SWEEP_INTERVAL, DEFAULT_LISTEN_PORT, DEFAULT_MAX_STEPS, IdleUnloadConfig,
-    ListenAddr, PolicyCeiling, ServerConfig,
+    ListenAddr, PolicyCeiling, ServerConfig, SessionsLifecycleConfig,
 };
 pub use core::{
-    ServerCore,
+    ListSessionsFilter, ServerCore,
     approvals::ApprovalIndex,
     events::{EventHub, EventStream},
     idempotency::IdempotencyStore,
@@ -29,4 +29,4 @@ pub use core::{
 };
 pub use error::{ParseListenAddrError, ServerError, StartupError};
 pub use http::{BoundAddr, HttpServer, build_router, openapi::openapi_doc};
-pub use rpi_harness::{ItemQuery, RunQuery};
+pub use rpi_harness::{ArtifactBlob, ItemQuery, RunQuery};

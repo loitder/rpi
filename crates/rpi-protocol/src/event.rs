@@ -28,6 +28,8 @@ pub enum SessionCloseReason {
     ClientClosed,
     /// Automatically unloaded after remaining idle with zero active subscribers.
     IdleTimeout,
+    /// Evicted by the daemon LRU cache to stay within `max_loaded_sessions`.
+    Evicted,
     /// Closed as part of graceful server shutdown.
     ServerShutdown,
     /// Closed because the session entered an unrecoverable faulted state.

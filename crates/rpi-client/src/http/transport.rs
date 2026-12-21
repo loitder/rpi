@@ -31,9 +31,10 @@ const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
 /// Boxed byte stream yielded by both TCP and Unix Socket HTTP responses.
 pub(crate) type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, ClientError>> + Send>>;
 
-/// Raw HTTP response with status code and streaming body.
+/// Raw HTTP response with status code, headers, and streaming body.
 pub(crate) struct RawResponse {
     pub status: StatusCode,
+    pub headers: HeaderMap,
     pub body: ByteStream,
 }
 
@@ -167,11 +168,16 @@ impl HttpTransport {
             .map_err(|err| ClientError::Transport(sanitize_reqwest_error(err)))?;
 
         let status = resp.status();
+        let headers = resp.headers().clone();
         let body: ByteStream =
             Box::pin(resp.bytes_stream().map(|chunk| {
                 chunk.map_err(|err| ClientError::Transport(sanitize_reqwest_error(err)))
             }));
-        Ok(RawResponse { status, body })
+        Ok(RawResponse {
+            status,
+            headers,
+            body,
+        })
     }
 
     #[cfg(unix)]
@@ -224,9 +230,14 @@ impl HttpTransport {
             .map_err(|err| ClientError::Transport(format!("unix HTTP request failed: {err}")))?;
 
         let status = resp.status();
+        let headers = resp.headers().clone();
         let incoming = resp.into_body();
         let body = incoming_to_byte_stream(incoming, sender);
-        Ok(RawResponse { status, body })
+        Ok(RawResponse {
+            status,
+            headers,
+            body,
+        })
     }
 
     #[cfg(not(unix))]

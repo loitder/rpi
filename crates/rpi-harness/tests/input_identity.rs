@@ -164,37 +164,31 @@ async fn session(
 }
 
 fn records(root: &Path) -> Vec<Value> {
-    std::fs::read_to_string(root.join("ses_identity.jsonl"))
+    std::fs::read_to_string(root.join("ses_identity").join("events.jsonl"))
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
 }
 
-fn record_seq(record: &Value) -> u64 {
-    record["record_seq"]
-        .as_str()
-        .unwrap()
-        .parse::<u64>()
-        .unwrap()
+fn record_seq(record: &Value) -> String {
+    record["recordSeq"].as_str().unwrap().to_owned()
 }
 
-fn materialized(records: &[Value]) -> Vec<Option<u64>> {
+fn materialized(records: &[Value]) -> Vec<Option<String>> {
     records
         .iter()
-        .filter(|record| {
-            record["type"] == "entry" && record["entry"]["message"]["Model"]["role"] == "user"
-        })
-        .map(|record| record["entry"]["input_id"].as_u64())
+        .filter(|record| record["type"] == "history_node" && record["node"]["kind"] == "user")
+        .map(|record| record["node"]["inputId"].as_str().map(ToOwned::to_owned))
         .collect()
 }
 
-fn queued(records: &[Value], steering: bool) -> Vec<u64> {
+fn queued(records: &[Value], steering: bool) -> Vec<String> {
     let delivery = if steering { "steer" } else { "follow_up" };
     records
         .iter()
         .filter(|record| record["type"] == "input_queued" && record["delivery"] == delivery)
-        .map(record_seq)
+        .map(|record| record["inputId"].as_str().unwrap().to_owned())
         .collect()
 }
 
@@ -240,7 +234,7 @@ async fn same_text_steering_keeps_its_identity_ahead_of_earlier_followup() {
     );
     assert_eq!(
         materialized(&log),
-        [Some(accepted), Some(queued(&log, true)[0])]
+        [Some(accepted), Some(queued(&log, true)[0].clone())]
     );
     assert_eq!(session.pending_inputs(), [input("same")]);
     assert_plain(session.history());
@@ -280,7 +274,10 @@ async fn followup_already_taken_before_late_steering_keeps_fifo_identity() {
     let ids = materialized(&log);
     assert_eq!(
         &ids[1..],
-        [Some(queued(&log, false)[0]), Some(queued(&log, true)[0])]
+        [
+            Some(queued(&log, false)[0].clone()),
+            Some(queued(&log, true)[0].clone())
+        ]
     );
     assert!(session.pending_inputs().is_empty());
     assert_plain(session.history());
@@ -312,8 +309,8 @@ async fn clearing_queued_same_text_does_not_steal_its_replacement_identity() {
     .unwrap();
     assert_eq!(result.unwrap().status, RunStatus::Cancelled);
     let log = records(root.path());
-    assert_eq!(materialized(&log)[1], Some(queued(&log, false)[1]));
-    assert!(!materialized(&log).contains(&Some(queued(&log, false)[0])));
+    assert_eq!(materialized(&log)[1], Some(queued(&log, false)[1].clone()));
+    assert!(!materialized(&log).contains(&Some(queued(&log, false)[0].clone())));
     assert_eq!(session.pending_inputs().len(), 1);
     assert_plain(session.history());
 }

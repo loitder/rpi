@@ -45,6 +45,15 @@ pub fn build_router(core: Arc<ServerCore>) -> Router {
             get(routes::sessions::list_sessions).post(routes::sessions::create_session),
         )
         .route(
+            "/v1/sessions/resolve",
+            get(routes::sessions::resolve_session_prefix),
+        )
+        .route("/v1/sessions/gc", post(routes::sessions::gc_sessions))
+        .route(
+            "/v1/sessions/repair",
+            post(routes::sessions::repair_sessions),
+        )
+        .route(
             "/v1/sessions/{sessionId}",
             get(routes::sessions::get_session)
                 .patch(routes::sessions::update_session)
@@ -61,6 +70,18 @@ pub fn build_router(core: Arc<ServerCore>) -> Router {
         .route(
             "/v1/sessions/{sessionId}/fork",
             post(routes::sessions::fork_session),
+        )
+        .route(
+            "/v1/sessions/{sessionId}/export",
+            get(routes::sessions::export_session),
+        )
+        .route(
+            "/v1/sessions/{sessionId}/artifacts/{artifactId}",
+            get(routes::sessions::get_artifact_raw),
+        )
+        .route(
+            "/v1/sessions/{sessionId}/artifacts/{artifactId}/lines",
+            get(routes::sessions::get_artifact_lines),
         )
         .route(
             "/v1/sessions/{sessionId}/resources",

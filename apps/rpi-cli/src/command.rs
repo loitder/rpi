@@ -2,7 +2,9 @@
 
 use crate::{
     args::{PermissionModeArg, nonblank},
+    connect,
     error::CliError,
+    tui::SessionScope,
 };
 use clap::{CommandFactory, Parser, Subcommand};
 use rpi_client::{Client, ListSessionsQuery, PageQuery, TreeItems};
@@ -26,17 +28,26 @@ struct Schema {
 enum Slash {
     /// Create and switch to a new session
     New,
-    /// Open the interactive session picker (`-g/--global` for all workspaces, `--all` for archived)
+    /// Open the interactive session picker (`-g/--global`, `--exact-cwd`, `--all`, `-q/--query`)
     Sessions {
-        /// Show sessions across all workspaces instead of only the current cwd
-        #[arg(short = 'g', long)]
+        /// Show sessions across all workspaces
+        #[arg(short = 'g', long, conflicts_with = "exact_cwd")]
         global: bool,
+        /// Match only exact current working directory instead of project root
+        #[arg(long, conflicts_with = "global")]
+        exact_cwd: bool,
         /// Include archived sessions
         #[arg(long)]
         all: bool,
+        /// Optional substring search query
+        #[arg(short = 'q', long, value_parser = nonblank)]
+        query: Option<String>,
     },
-    /// Switch to an existing session by ID
-    Resume { session: SessionId },
+    /// Switch to an existing session by ID or unique prefix
+    Resume {
+        #[arg(value_parser = nonblank)]
+        session: String,
+    },
     /// Fork the current session (optionally from ITEM_ID) and switch to the fork
     Fork { item: Option<ItemId> },
     /// List available model profiles
@@ -173,8 +184,9 @@ pub(crate) enum Outcome {
     Snapshot(Box<Session>),
     SessionsPanel {
         sessions: Vec<Session>,
-        global: bool,
+        scope: SessionScope,
         include_archived: bool,
+        query: Option<String>,
     },
     Models(Vec<ModelInfo>),
     CheckedOut(CheckoutResponse),
@@ -216,21 +228,43 @@ pub(crate) async fn execute(ctx: CommandContext, input: Input) -> anyhow::Result
         Slash::Status => {
             Outcome::Snapshot(Box::new(ctx.client.get_session(&ctx.session_id).await?))
         }
-        Slash::Sessions { global, all } => {
+        Slash::Sessions {
+            global,
+            exact_cwd,
+            all,
+            query: text_query,
+        } => {
+            let scope = if global {
+                SessionScope::Global
+            } else if exact_cwd {
+                SessionScope::ExactCwd
+            } else {
+                SessionScope::Project
+            };
             let archived = if all {
                 ArchivedFilter::All
             } else {
                 ArchivedFilter::False
             };
             let mut query = ListSessionsQuery::new().with_archived(archived);
-            if !global {
-                query = query.with_cwd(ctx.default_cwd.clone());
+            match scope {
+                SessionScope::Project => {
+                    query = query.with_project_cwd(ctx.default_cwd.clone());
+                }
+                SessionScope::ExactCwd => {
+                    query = query.with_cwd(ctx.default_cwd.clone());
+                }
+                SessionScope::Global => {}
+            }
+            if let Some(ref q) = text_query {
+                query = query.with_query(q.clone());
             }
             let page = ctx.client.list_sessions(query).await?;
             Outcome::SessionsPanel {
                 sessions: page.data,
-                global,
+                scope,
                 include_archived: all,
+                query: text_query,
             }
         }
         Slash::Models => {
@@ -281,9 +315,10 @@ pub(crate) async fn execute(ctx: CommandContext, input: Input) -> anyhow::Result
             Outcome::Switched(Box::new(created))
         }
         Slash::Resume { session } => {
+            let session_id = connect::resolve_session_id(&ctx.client, &session).await?;
             let opened = ctx
                 .client
-                .open_session(&session, OpenSessionRequest::default())
+                .open_session(&session_id, OpenSessionRequest::default())
                 .await?;
             Outcome::Switched(Box::new(opened.session))
         }
@@ -330,6 +365,7 @@ pub(crate) async fn execute(ctx: CommandContext, input: Input) -> anyhow::Result
                     CompactSessionRequest {
                         summary: Some(summary),
                         retained_from_item_id: Some(item.clone()),
+                        instructions: None,
                     },
                 )
                 .await?;

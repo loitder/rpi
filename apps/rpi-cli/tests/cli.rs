@@ -540,8 +540,92 @@ fn exercise_remote_server_and_session_commands(root: &Path, listen: &str) {
     );
     let forked: Session = serde_json::from_slice(&fork.stdout).unwrap();
     assert_ne!(forked.id, session_id);
-    assert_eq!(forked.parent_session_id, Some(session_id.clone()));
+    assert_eq!(forked.origin.parent_session_id(), Some(&session_id));
     assert_eq!(forked.title.as_deref(), Some("branch-a"));
+
+    // 6b. Prefix resolution (`show <short-prefix>`), `export --format markdown`, `gc --dry-run`, `repair --all`
+    let short_prefix = &session_id.as_str()[..session_id.as_str().len().saturating_sub(1)];
+    let show_prefix = binary()
+        .args([
+            "session",
+            "--attach",
+            &endpoint,
+            "--token",
+            token,
+            "show",
+            short_prefix,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        show_prefix.status.success(),
+        "{}",
+        String::from_utf8_lossy(&show_prefix.stderr)
+    );
+    let shown_prefix: Session = serde_json::from_slice(&show_prefix.stdout).unwrap();
+    assert_eq!(shown_prefix.id, session_id);
+
+    let export_out = binary()
+        .args([
+            "session",
+            "--attach",
+            &endpoint,
+            "--token",
+            token,
+            "export",
+            short_prefix,
+            "--format",
+            "markdown",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        export_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export_out.stderr)
+    );
+    let exported: rpi_protocol::ExportedSession =
+        serde_json::from_slice(&export_out.stdout).unwrap();
+    assert_eq!(exported.session_id, session_id);
+    assert!(exported.content.contains("hello remote"));
+
+    let gc_out = binary()
+        .args([
+            "session",
+            "--attach",
+            &endpoint,
+            "--token",
+            token,
+            "gc",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        gc_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&gc_out.stderr)
+    );
+    let gc_report: rpi_protocol::GcReport = serde_json::from_slice(&gc_out.stdout).unwrap();
+    assert!(gc_report.dry_run);
+
+    let repair_out = binary()
+        .args([
+            "session", "--attach", &endpoint, "--token", token, "repair", "--all", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        repair_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repair_out.stderr)
+    );
+    let repair_report: rpi_protocol::RepairReport =
+        serde_json::from_slice(&repair_out.stdout).unwrap();
+    assert!(repair_report.scanned >= 2);
 
     // 7. `rpi session close <id> --json`
     let close = binary()

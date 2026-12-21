@@ -73,10 +73,20 @@ impl Fixture {
         settings: WorkspaceOptions,
         path: impl AsRef<Path>,
     ) -> Result<Self, RuntimeError> {
+        let path = path.as_ref();
+        let store_root = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let session_id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.parse::<SessionId>().ok());
         let runtime = Runtime::new();
         let handle = runtime
             .create_session(SessionOptions {
-                persistence: SessionPersistence::Jsonl(path.as_ref().to_owned()),
+                session_id,
+                persistence: SessionPersistence::Persisted { store_root },
                 workspace: settings.clone(),
                 ..SessionOptions::new(client, model)
             })

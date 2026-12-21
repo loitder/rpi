@@ -1088,7 +1088,7 @@ async fn scenario_4_readonly_isolation_fork_idle_unload_and_reopen() {
     assert_eq!(fork_resp.status(), 201);
     let forked: Session = fork_resp.json().await.unwrap();
     assert_ne!(forked.id, sid);
-    assert_eq!(forked.parent_session_id.as_ref(), Some(&sid));
+    assert_eq!(forked.origin.parent_session_id(), Some(&sid));
     assert!(!forked.loaded);
 
     // Open original session -> recovers cleanly and can run a second prompt
@@ -1658,10 +1658,16 @@ fn validate_openapi_3_1_document(doc: &Value) {
         "/v1/config",
         "/v1/models",
         "/v1/sessions",
+        "/v1/sessions/resolve",
+        "/v1/sessions/gc",
+        "/v1/sessions/repair",
         "/v1/sessions/{sessionId}",
         "/v1/sessions/{sessionId}/open",
         "/v1/sessions/{sessionId}/close",
         "/v1/sessions/{sessionId}/fork",
+        "/v1/sessions/{sessionId}/export",
+        "/v1/sessions/{sessionId}/artifacts/{artifactId}",
+        "/v1/sessions/{sessionId}/artifacts/{artifactId}/lines",
         "/v1/sessions/{sessionId}/resources",
         "/v1/sessions/{sessionId}/skills/{name}/expand",
         "/v1/sessions/{sessionId}/items",
@@ -1722,6 +1728,16 @@ fn validate_openapi_3_1_document(doc: &Value) {
         "ModelInfo",
         "ExpandSkillRequest",
         "ExpandSkillResponse",
+        "ResolveSessionPrefixResponse",
+        "ArtifactLinesPage",
+        "ExportedSession",
+        "GcOptions",
+        "GcReport",
+        "RepairTarget",
+        "RepairReport",
+        "SessionStorage",
+        "SessionOrigin",
+        "WorkspaceIdentity",
     ] {
         assert!(
             schemas.contains_key(required_schema),
@@ -1890,6 +1906,7 @@ async fn scenario_7_patch_resources_compaction_checkout_cancel_and_error_envelop
         .json(&rpi_protocol::CompactSessionRequest {
             summary: Some("Compacted turn 1".into()),
             retained_from_item_id: None,
+            instructions: None,
         })
         .send()
         .await
@@ -2295,6 +2312,353 @@ async fn scenario_8_skill_expand_and_idle_atomic_model_switching() {
         snapshot_after.model.id, "model-b",
         "persisted session must retain switched model"
     );
+
+    server.stop().await;
+}
+
+// =============================================================================
+// Scenario 9: Session Management — Draft Lazy Materialization, TTL, LRU Eviction,
+// Open Overrides, Prefix Resolution, Artifacts, Export, GC, and Repair
+// =============================================================================
+
+#[tokio::test]
+async fn scenario_9_session_management_draft_lru_artifacts_export_gc_repair() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("ws");
+    let sessions = tmp.path().join("sessions");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    // Two-model registry for testing open_session re-entrancy model override.
+    let adapter_a = ScriptedAdapter::new(
+        ApiKind::OpenAiChat,
+        vec![
+            text_only_script(&["Answer one with sk-secret1234567890abcdef"], 10, 5),
+            text_only_script(&["Answer two"], 10, 5),
+            text_only_script(&["Answer three"], 10, 5),
+        ],
+    );
+    let mut model_a = Model::new("offline", "model-a", ApiKind::OpenAiChat);
+    model_a.capabilities.tool_calling = true;
+    let client_a = Client::builder()
+        .provider(ProviderOptions::new(
+            "offline",
+            "http://localhost/v1",
+            Auth::None,
+        ))
+        .model(model_a.clone())
+        .adapter(adapter_a)
+        .build()
+        .unwrap();
+
+    let adapter_b = ScriptedAdapter::new(
+        ApiKind::OpenAiChat,
+        vec![text_only_script(&["From model B"], 10, 5)],
+    );
+    let mut model_b = Model::new("offline", "model-b", ApiKind::OpenAiChat);
+    model_b.capabilities.tool_calling = true;
+    let client_b = Client::builder()
+        .provider(ProviderOptions::new(
+            "offline",
+            "http://localhost/v1",
+            Auth::None,
+        ))
+        .model(model_b.clone())
+        .adapter(adapter_b)
+        .build()
+        .unwrap();
+
+    let mut registry = ModelRegistry::new();
+    registry.register(ModelProfile::new(model_a, client_a).as_default());
+    registry.register(ModelProfile::new(model_b, client_b));
+
+    let mut cfg = loopback_config(&workspace, &sessions);
+    cfg.sessions.lazy_materialize = true;
+    cfg.sessions.max_loaded_sessions = 2;
+    cfg.sessions.draft_ttl = Some(Duration::from_millis(120));
+    cfg.idle_unload.sweep_interval = Duration::from_millis(30);
+
+    let server = RunningServer::start(cfg, registry).await;
+    let http = reqwest::Client::new();
+
+    // 1. Draft creation writes zero directory on disk and is hidden from default list_sessions.
+    let draft: Session = http
+        .post(format!("{}/v1/sessions", server.base_url))
+        .json(&CreateSessionRequest {
+            title: Some("Ephemeral Draft".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(draft.storage, rpi_protocol::SessionStorage::Draft);
+    assert!(
+        !sessions.join(draft.id.as_str()).exists(),
+        "draft session must not touch disk before first run"
+    );
+
+    let default_list: ListPage<Session> = http
+        .get(format!("{}/v1/sessions", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !default_list.data.iter().any(|s| s.id == draft.id),
+        "empty draft must be omitted unless includeEmpty=true"
+    );
+    let with_empty: ListPage<Session> = http
+        .get(format!("{}/v1/sessions?includeEmpty=true", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(with_empty.data.iter().any(|s| s.id == draft.id));
+
+    // Wait for Draft TTL sweep to automatically close & discard unmaterialized draft.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let resp = http
+                .get(format!("{}/v1/sessions/{}", server.base_url, draft.id))
+                .send()
+                .await
+                .unwrap();
+            if resp.status() == 404 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("unsubscribed empty draft should be swept after draft_ttl");
+
+    // 2. Draft materializes on first run; create 3 materialized sessions to trigger LRU eviction (max_loaded_sessions=2).
+    let mut sids = Vec::new();
+    for idx in 1..=3 {
+        let s: Session = http
+            .post(format!("{}/v1/sessions", server.base_url))
+            .json(&CreateSessionRequest {
+                title: Some(format!("Session {idx}")),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let run: Run = http
+            .post(format!("{}/v1/sessions/{}/runs", server.base_url, s.id))
+            .json(&StartRunRequest {
+                input: Input::text(format!("hello {idx}")),
+                max_steps: None,
+                options: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let done: Run = http
+            .get(format!(
+                "{}/v1/sessions/{}/runs/{}/wait?timeoutMs=5000",
+                server.base_url, s.id, run.id
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(done.status, RunStatus::Completed);
+        assert!(
+            sessions.join(s.id.as_str()).join("events.jsonl").exists(),
+            "session must materialize on disk after first run"
+        );
+        sids.push(s.id);
+    }
+
+    // Because max_loaded_sessions == 2, sids[0] was LRU-evicted while sids[1] and sids[2] remain loaded.
+    let info: ServerInfo = http
+        .get(format!("{}/v1/info", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info.loaded_sessions, 2);
+    let evicted_snap: Session = http
+        .get(format!("{}/v1/sessions/{}", server.base_url, sids[0]))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !evicted_snap.loaded,
+        "oldest idle session must be LRU-evicted"
+    );
+
+    // 3. Re-entrant open_session on an already-loaded Idle session applies modelId override.
+    let reopen: OpenSessionResponse = http
+        .post(format!("{}/v1/sessions/{}/open", server.base_url, sids[2]))
+        .json(&OpenSessionRequest {
+            model_id: Some("model-b".into()),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reopen.session.model.id, "model-b");
+
+    // 4. Prefix resolution: unique prefix succeeds; common prefix `ses_` returns 409 ambiguous_prefix.
+    let prefix = &sids[0].as_str()[..sids[0].as_str().len().saturating_sub(1)];
+    let resolved: rpi_protocol::ResolveSessionPrefixResponse = http
+        .get(format!(
+            "{}/v1/sessions/resolve?prefix={prefix}",
+            server.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resolved.session_id, sids[0]);
+
+    let ambig = http
+        .get(format!(
+            "{}/v1/sessions/resolve?prefix=ses_",
+            server.base_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ambig.status(), 409);
+    let ambig_env: ApiErrorEnvelope = ambig.json().await.unwrap();
+    assert_eq!(ambig_env.error.code, "ambiguous_prefix");
+
+    // 5. Search query `q=` filters by title/cwd.
+    let q_list: ListPage<Session> = http
+        .get(format!("{}/v1/sessions?q=Session+2", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(q_list.data.len(), 1);
+    assert_eq!(q_list.data[0].id, sids[1]);
+
+    // 6. Export Markdown with secret redaction masks `sk-...`.
+    let exported: rpi_protocol::ExportedSession = http
+        .get(format!(
+            "{}/v1/sessions/{}/export?format=markdown&redact=true",
+            server.base_url, sids[0]
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(exported.content.contains("Session 1"));
+    assert!(!exported.content.contains("sk-secret1234567890abcdef"));
+    assert!(exported.content.contains("[REDACTED]"));
+
+    // 7. Artifact raw & lines endpoints (text + 422 non_text_artifact for PNG).
+    let art_dir = sessions.join(sids[0].as_str()).join("artifacts");
+    std::fs::create_dir_all(&art_dir).unwrap();
+    let text_art_id: rpi_protocol::ArtifactId = "art_testtext01".parse().unwrap();
+    let img_art_id: rpi_protocol::ArtifactId = "art_testpng001".parse().unwrap();
+    std::fs::write(
+        art_dir.join(format!("{text_art_id}.txt")),
+        b"line1\nline2\nline3\n",
+    )
+    .unwrap();
+    std::fs::write(
+        art_dir.join(format!("{img_art_id}.png")),
+        b"\x89PNG\r\n\x1a\nfake",
+    )
+    .unwrap();
+
+    let raw_resp = http
+        .get(format!(
+            "{}/v1/sessions/{}/artifacts/{}",
+            server.base_url, sids[0], text_art_id
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raw_resp.status(), 200);
+    assert_eq!(raw_resp.text().await.unwrap(), "line1\nline2\nline3\n");
+
+    let lines_page: rpi_protocol::ArtifactLinesPage = http
+        .get(format!(
+            "{}/v1/sessions/{}/artifacts/{}/lines?offset=2&limit=1",
+            server.base_url, sids[0], text_art_id
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lines_page.lines, vec!["line2"]);
+    assert_eq!(lines_page.total_lines, 3);
+    assert!(lines_page.has_more);
+
+    let img_lines = http
+        .get(format!(
+            "{}/v1/sessions/{}/artifacts/{}/lines",
+            server.base_url, sids[0], img_art_id
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(img_lines.status(), 422);
+    let img_err: ApiErrorEnvelope = img_lines.json().await.unwrap();
+    assert_eq!(img_err.error.code, "non_text_artifact");
+
+    // 8. Repair & GC endpoints.
+    let repair: rpi_protocol::RepairReport = http
+        .post(format!("{}/v1/sessions/repair", server.base_url))
+        .json(&rpi_protocol::RepairTarget::One {
+            session_id: sids[0].clone(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(repair.scanned, 1);
+
+    let gc: rpi_protocol::GcReport = http
+        .post(format!("{}/v1/sessions/gc", server.base_url))
+        .json(&rpi_protocol::GcOptions {
+            dry_run: true,
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(gc.dry_run);
 
     server.stop().await;
 }

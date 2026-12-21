@@ -1,7 +1,8 @@
-//! Embedded coding sessions with durable Schema v3 history, recovery, lock-free store, and runtime control.
+//! Embedded coding sessions with durable Schema v4 history, recovery, artifacts, and runtime control.
 //!
 //! [`Runtime`] owns each live session task and exposes a responsive [`SessionHandle`].
-//! [`SessionStore`] provides lock-free read-only queries and session forking over persisted JSONL logs.
+//! Persistence, lock-free store queries, forking, artifacts, and Schema v4 JSONL management are
+//! delegated to [`rpi_session`].
 //! A session exclusively owns its history and persistence; per-run Core agents
 //! submit reliable facts through acknowledged requests. Local tools are not
 //! a sandbox: absolute paths, parent paths, shell commands and symlinks can access
@@ -23,7 +24,6 @@ mod run_policy;
 mod runtime;
 mod session;
 mod skills;
-mod store;
 pub mod tools;
 
 pub use error::{RuntimeError, SessionError};
@@ -36,10 +36,10 @@ pub use permissions::{
     ApprovalChannel, ApprovalMode, ApprovalOptions, PermissionOptions, RulePersister,
     rule_config_from_dto, rule_config_to_dto,
 };
-pub use projection::{ContextProjection, SessionEntry, SessionTree};
+pub use projection::ContextProjection;
 pub use prompt::PromptSnapshot;
 pub use resources::InstructionSource;
+pub use rpi_session::{ArtifactBlob, ArtifactStore, ItemQuery, RunQuery, StoreError};
 pub use runtime::Runtime;
-pub use session::{SessionHandle, SessionStatus, SessionView};
+pub use session::{OpenSessionOverrides, SessionHandle, SessionStatus, SessionView};
 pub use skills::{ResourceCatalog, Skill};
-pub use store::{ForkOptions, ItemQuery, RunQuery, SessionListFilter, SessionStore};

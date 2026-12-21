@@ -12,22 +12,23 @@ use crate::{
         transport::{HttpTransport, collect_body, decode_error_response},
     },
     types::{
-        CloseMode, ListApprovalsQuery, ListItemsQuery, ListRunsQuery, ListSessionsQuery, PageQuery,
-        TreeItems,
+        ArtifactBytes, ArtifactLinesQuery, CloseMode, ExportSessionQuery, ListApprovalsQuery,
+        ListItemsQuery, ListRunsQuery, ListSessionsQuery, PageQuery, TreeItems,
     },
 };
 use bytes::Bytes;
-use http::{HeaderName, HeaderValue, Method};
+use http::{HeaderName, HeaderValue, Method, header};
 use rpi_protocol::{
-    ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ArchivedFilter,
-    CheckoutRequest, CheckoutResponse, ClearInputsResponse, CloseSessionRequest,
+    ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ArchivedFilter, ArtifactId,
+    ArtifactLinesPage, CheckoutRequest, CheckoutResponse, ClearInputsResponse, CloseSessionRequest,
     CloseSessionResponse, CompactSessionRequest, CompactSessionResponse, CreateSessionRequest,
     DeleteSessionResponse, EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest,
-    ExpandSkillResponse, ForkSessionRequest, HealthResponse, Item, ListPage, ModelInfo,
-    OpenSessionRequest, OpenSessionResponse, PublicConfig, ReadyResponse, RevokeGrantResponse, Run,
-    RunId, ServerInfo, Session, SessionId, SessionPermissionsView, SessionResources,
-    SessionScopeFilter, SessionTreeView, SortOrder, StartRunRequest, StepSummary,
-    UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    ExpandSkillResponse, ExportFormat, ExportedSession, ForkSessionRequest, GcOptions, GcReport,
+    HealthResponse, Item, ListPage, ModelInfo, OpenSessionRequest, OpenSessionResponse,
+    PublicConfig, ReadyResponse, RepairReport, RepairTarget, ResolveSessionPrefixResponse,
+    RevokeGrantResponse, Run, RunId, ServerInfo, Session, SessionId, SessionKind,
+    SessionPermissionsView, SessionResources, SessionScopeFilter, SessionTreeView, SortOrder,
+    StartRunRequest, StepSummary, UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{fmt, sync::Arc};
@@ -101,6 +102,29 @@ impl HttpClient {
         })
     }
 
+    async fn request_bytes(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(String, String)],
+    ) -> Result<ArtifactBytes, ClientError> {
+        let resp = self.transport.send(method, path, query, &[], None).await?;
+        let media_type = resp
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        let raw = collect_body(resp.body).await?;
+        if !resp.status.is_success() {
+            return Err(decode_error_response(resp.status, &raw));
+        }
+        Ok(ArtifactBytes {
+            media_type,
+            bytes: raw.to_vec(),
+        })
+    }
+
     fn serialize_body<Req: Serialize>(req: &Req) -> Result<Bytes, ClientError> {
         serde_json::to_vec(req).map(Bytes::from).map_err(|err| {
             ClientError::Protocol(format!("failed to serialize request body: {err}"))
@@ -128,6 +152,20 @@ fn order_to_str(order: SortOrder) -> &'static str {
     match order {
         SortOrder::Asc => "asc",
         SortOrder::Desc => "desc",
+    }
+}
+
+fn kind_to_str(kind: SessionKind) -> &'static str {
+    match kind {
+        SessionKind::Primary => "primary",
+        SessionKind::Subagent => "subagent",
+    }
+}
+
+fn export_format_to_str(format: ExportFormat) -> &'static str {
+    match format {
+        ExportFormat::Markdown => "markdown",
+        ExportFormat::Json => "json",
     }
 }
 
@@ -193,8 +231,26 @@ impl RpiClient for HttpClient {
                 ("scope".into(), scope_to_str(query.scope).into()),
                 ("archived".into(), archived_to_str(query.archived).into()),
             ];
+            if let Some(project_id) = query.project_id {
+                params.push(("projectId".into(), project_id));
+            }
+            if let Some(project_cwd) = query.project_cwd {
+                params.push(("projectCwd".into(), project_cwd));
+            }
             if let Some(cwd) = query.cwd {
                 params.push(("cwd".into(), cwd));
+            }
+            if let Some(kind) = query.kind {
+                params.push(("kind".into(), kind_to_str(kind).into()));
+            }
+            if let Some(parent_session_id) = query.parent_session_id {
+                params.push(("parentSessionId".into(), parent_session_id.to_string()));
+            }
+            if let Some(q) = query.q {
+                params.push(("q".into(), q));
+            }
+            if query.include_empty {
+                params.push(("includeEmpty".into(), "true".into()));
             }
             if let Some(cursor) = query.cursor {
                 params.push(("cursor".into(), cursor));
@@ -203,6 +259,80 @@ impl RpiClient for HttpClient {
                 params.push(("limit".into(), limit.to_string()));
             }
             self.request_json(Method::GET, "/v1/sessions", &params, &[], None)
+                .await
+        })
+    }
+
+    fn resolve_session_prefix<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<ResolveSessionPrefixResponse, ClientError>> {
+        Box::pin(async move {
+            let params = vec![("prefix".into(), prefix.to_owned())];
+            self.request_json(Method::GET, "/v1/sessions/resolve", &params, &[], None)
+                .await
+        })
+    }
+
+    fn read_artifact_bytes<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        artifact_id: &'a ArtifactId,
+    ) -> BoxFuture<'a, Result<ArtifactBytes, ClientError>> {
+        Box::pin(async move {
+            let path = format!("/v1/sessions/{session_id}/artifacts/{artifact_id}");
+            self.request_bytes(Method::GET, &path, &[]).await
+        })
+    }
+
+    fn read_artifact_lines<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        artifact_id: &'a ArtifactId,
+        query: ArtifactLinesQuery,
+    ) -> BoxFuture<'a, Result<ArtifactLinesPage, ClientError>> {
+        Box::pin(async move {
+            let path = format!("/v1/sessions/{session_id}/artifacts/{artifact_id}/lines");
+            let params = vec![
+                ("offset".into(), query.offset.to_string()),
+                ("limit".into(), query.limit.to_string()),
+            ];
+            self.request_json(Method::GET, &path, &params, &[], None)
+                .await
+        })
+    }
+
+    fn export_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        query: ExportSessionQuery,
+    ) -> BoxFuture<'a, Result<ExportedSession, ClientError>> {
+        Box::pin(async move {
+            let path = format!("/v1/sessions/{session_id}/export");
+            let params = vec![
+                ("format".into(), export_format_to_str(query.format).into()),
+                ("redact".into(), query.redact.to_string()),
+            ];
+            self.request_json(Method::GET, &path, &params, &[], None)
+                .await
+        })
+    }
+
+    fn gc_sessions(&self, opts: GcOptions) -> BoxFuture<'_, Result<GcReport, ClientError>> {
+        Box::pin(async move {
+            let body = Self::serialize_body(&opts)?;
+            self.request_json(Method::POST, "/v1/sessions/gc", &[], &[], Some(body))
+                .await
+        })
+    }
+
+    fn repair_sessions(
+        &self,
+        target: RepairTarget,
+    ) -> BoxFuture<'_, Result<RepairReport, ClientError>> {
+        Box::pin(async move {
+            let body = Self::serialize_body(&target)?;
+            self.request_json(Method::POST, "/v1/sessions/repair", &[], &[], Some(body))
                 .await
         })
     }

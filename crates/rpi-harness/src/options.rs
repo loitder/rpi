@@ -1,5 +1,5 @@
 use rpi_ai::{Client, Model, ReasoningLevel, RequestOptions};
-use rpi_protocol::{ModelOptionsPatch, ReasoningEffort, SessionId};
+use rpi_protocol::{ModelOptionsPatch, ReasoningEffort, SessionId, SessionOrigin};
 use std::{collections::BTreeMap, fmt, path::PathBuf, sync::Arc, time::Duration};
 
 /// Initial session configuration, validated together when the runtime creates or opens it.
@@ -33,14 +33,16 @@ pub struct SessionOptions {
     pub workspace: WorkspaceOptions,
     /// Initial model generation parameters.
     pub request_options: RequestOptions,
-    /// Destination for new records; opening a session uses the supplied log path instead.
+    /// Destination for new records; opening a session uses the supplied session directory instead.
     pub persistence: SessionPersistence,
+    /// Optional explicit session ID (`None` generates one via `rpi_session::fresh_session_id`).
+    pub session_id: Option<SessionId>,
     /// Optional human-readable session title.
     pub title: Option<String>,
     /// Initial client-supplied key-value metadata.
     pub metadata: BTreeMap<String, String>,
-    /// Source session identity when creating a forked child session.
-    pub parent_session_id: Option<SessionId>,
+    /// Authoritative session origin (`user`, `fork`, or `subagent`).
+    pub origin: SessionOrigin,
 }
 
 impl SessionOptions {
@@ -57,9 +59,10 @@ impl SessionOptions {
             workspace: WorkspaceOptions::default(),
             request_options,
             persistence: SessionPersistence::default(),
+            session_id: None,
             title: None,
             metadata: BTreeMap::new(),
-            parent_session_id: None,
+            origin: SessionOrigin::User,
         }
     }
 }
@@ -103,15 +106,24 @@ pub fn apply_model_options_patch(
     updated
 }
 
-/// Destination for a newly created conversation's records.
+/// Storage lifecycle mode for a newly created conversation (aligned with `SessionStorage`).
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub enum SessionPersistence {
-    /// Keep the authoritative conversation in memory only.
+    /// Keep the authoritative conversation exclusively in memory (never touches disk).
     #[default]
     Memory,
-    /// Exclusively create and synchronize a new JSONL file.
-    Jsonl(PathBuf),
+    /// Create a lazy-materialized draft in memory; materialize under `store_root/<id>/` on first
+    /// substantive write (Run, Rename, Archive, Checkout, or Compact).
+    Draft {
+        /// Root directory where the session directory will be created upon materialization.
+        store_root: PathBuf,
+    },
+    /// Immediately create `<store_root>/<id>/`, acquire the exclusive lock, and write line 1 Header.
+    Persisted {
+        /// Root directory storing `ses_*/` session directories.
+        store_root: PathBuf,
+    },
 }
 
 /// Local workspace and per-run execution limits; no global process cwd is changed.

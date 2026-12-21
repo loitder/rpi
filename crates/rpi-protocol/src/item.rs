@@ -1,8 +1,8 @@
 //! Conversation history items and live streaming item deltas.
 
 use crate::{
-    ApprovalId, ApprovalOutcome, ContentPart, InputDelivery, ItemId, RunId, SessionId, Timestamp,
-    ToolOrigin,
+    ApprovalId, ApprovalOutcome, ArtifactId, ContentPart, InputDelivery, ItemId, RunId, SessionId,
+    Timestamp, ToolOrigin,
 };
 use serde::{Deserialize, Serialize};
 
@@ -145,6 +145,9 @@ pub enum Item {
         /// Model-visible tool output content parts once completed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<Vec<ContentPart>>,
+        /// Externalized full tool output artifact identifier when truncated or pruned.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact_id: Option<ArtifactId>,
         /// Application-only tool metadata (such as exit codes or artifact paths).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metadata: Option<serde_json::Map<String, serde_json::Value>>,

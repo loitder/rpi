@@ -1,6 +1,7 @@
 use super::*;
 use crate::{ApprovalChannel, ApprovalMode, ApprovalOptions};
 use rpi_protocol::{ApprovalDecision, ApprovalReply, IncompleteReason, Input, RunStatus};
+use rpi_session::{SessionStore, StoreError};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -48,16 +49,19 @@ fn approval_options(cwd: &Path) -> SessionOptions {
 
 #[tokio::test]
 async fn failed_or_uncertain_approval_and_start_writes_never_execute_tools() {
-    // 1: Header, 2: RunAccepted, 3: RunStarted, 4: UserEntry, 5: StepStarted,
-    // 6: AssistantEntry, 7: ApprovalRequested, 8: PermissionDecided, 9: ToolStarted
+    // 1: Header, 2: RunAccepted, 3: RunStarted, 4: UserNode, 5: StepStarted,
+    // 6: AssistantNode, 7: ApprovalRequested, 8: PermissionDecided, 9: ToolStarted
     for uncertain in [false, true] {
         for sequence in 7..=9 {
             let root = tempfile::tempdir().unwrap();
-            let path = root.path().join("ses_approval.jsonl");
-            let mut session =
-                Session::build(approval_options(root.path()), Source::Create(path.clone()))
-                    .await
-                    .unwrap();
+            let store_root = root.path().join("sessions");
+            let sid = SessionId::try_new("ses_approval").unwrap();
+            let session_dir = store_root.join(sid.as_str());
+            let mut opts = approval_options(root.path());
+            opts.session_id = Some(sid);
+            let mut session = Session::build(opts, Source::Persisted(store_root.clone()))
+                .await
+                .unwrap();
             if uncertain {
                 session.fail_after_write_at = Some(sequence);
             } else {
@@ -84,11 +88,11 @@ async fn failed_or_uncertain_approval_and_start_writes_never_execute_tools() {
             assert!(!root.path().join("side-effect").exists());
             assert!(handle.snapshot().pending_approvals.is_empty());
             handle.close().await.unwrap();
-            let recovered = load_existing(&path, &root.path().canonicalize().unwrap())
+            let recovered = load_existing(&session_dir, &root.path().canonicalize().unwrap())
                 .await
                 .unwrap();
-            assert!(recovered.state.pending_approvals.is_empty());
-            let last_run = recovered.state.latest_run(false).unwrap();
+            assert!(recovered.state().pending_approvals().is_empty());
+            let last_run = recovered.state().latest_run(false).unwrap();
             assert_eq!(last_run.status, RunStatus::Incomplete);
             assert_eq!(
                 last_run.incomplete_details.unwrap().reason,
@@ -104,10 +108,15 @@ async fn failed_or_uncertain_approval_and_start_writes_never_execute_tools() {
 async fn request_allow_and_start_prefixes_recover_without_recreating_authority() {
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().canonicalize().unwrap();
-    let path = root.path().join("ses_approval.jsonl");
+    let store_root = root.path().join("sessions");
+    let sid = SessionId::try_new("ses_approval").unwrap();
+    let session_dir = store_root.join(sid.as_str());
     let runtime = crate::Runtime::new();
     let mut options = approval_options(&cwd);
-    options.persistence = SessionPersistence::Jsonl(path.clone());
+    options.session_id = Some(sid.clone());
+    options.persistence = SessionPersistence::Persisted {
+        store_root: store_root.clone(),
+    };
     let handle = runtime.create_session(options).await.unwrap();
     let run = handle.submit(Input::from("write")).await.unwrap();
     let request = pending(&handle).await;
@@ -124,7 +133,7 @@ async fn request_allow_and_start_prefixes_recover_without_recreating_authority()
     handle.wait(&run.id).await.unwrap();
     runtime.shutdown().await.unwrap();
     std::fs::remove_file(cwd.join("side-effect")).unwrap();
-    let bytes = std::fs::read_to_string(&path).unwrap();
+    let bytes = std::fs::read_to_string(session_dir.join("events.jsonl")).unwrap();
     let mut prefix = String::new();
     for line in bytes.lines() {
         prefix.push_str(line);
@@ -136,34 +145,31 @@ async fn request_allow_and_start_prefixes_recover_without_recreating_authority()
         ) {
             continue;
         }
-        let file = cwd.join(format!("ses_prefix{}.jsonl", record["record_seq"]));
-        std::fs::write(&file, &prefix).unwrap();
+        let prefix_id = SessionId::try_new(format!(
+            "ses_prefix{}",
+            record["recordSeq"].as_str().unwrap_or("0")
+        ))
+        .unwrap();
+        let prefix_dir = store_root.join(prefix_id.as_str());
+        std::fs::create_dir_all(&prefix_dir).unwrap();
+        std::fs::write(prefix_dir.join("events.jsonl"), &prefix).unwrap();
         if record["type"] == "approval_requested" {
-            let (state, storage, _) = Session::load(
-                &Source::Open(file.clone()),
-                &cwd,
-                default_model_ref(),
-                None,
-                BTreeMap::new(),
-                None,
-            )
-            .unwrap();
-            assert_eq!(
-                state.pending_approvals[&request.id].arguments,
-                request.arguments
-            );
-            drop(storage);
+            let store = SessionStore::new(&store_root);
+            let pending_list = store
+                .read_approvals(&prefix_id, rpi_protocol::ApprovalStatusFilter::Pending)
+                .unwrap();
+            assert_eq!(pending_list[0].arguments, request.arguments);
         }
-        let recovered = load_existing(&file, &cwd).await.unwrap();
-        assert!(recovered.state.pending_approvals.is_empty());
+        let recovered = load_existing(&prefix_dir, &cwd).await.unwrap();
+        assert!(recovered.state().pending_approvals().is_empty());
         assert!(recovered.approvals.pending.is_empty());
-        let last_run = recovered.state.latest_run(false).unwrap();
+        let last_run = recovered.state().latest_run(false).unwrap();
         assert_eq!(last_run.status, RunStatus::Incomplete);
         assert_eq!(
             last_run.incomplete_details.unwrap().reason,
             IncompleteReason::Interrupted
         );
-        let messages = recovered.projection().messages;
+        let messages = recovered.projection().unwrap().messages;
         let result = messages
             .iter()
             .find_map(|message| match message {
@@ -188,40 +194,46 @@ async fn request_allow_and_start_prefixes_recover_without_recreating_authority()
         .map(|line| {
             let mut record: Value = serde_json::from_str(line).unwrap();
             if record["type"] == "tool_started" {
-                record["authorization_seq"] = json!(1);
+                record["authorizationSeq"] = json!("1");
             }
             record.to_string() + "\n"
         })
         .collect::<String>();
-    let file = cwd.join("ses_invalidpermit.jsonl");
-    std::fs::write(&file, corrupt).unwrap();
-    assert!(load_existing(&file, &cwd).await.is_err());
+    let invalid_dir = store_root.join("ses_invalidpermit");
+    std::fs::create_dir_all(&invalid_dir).unwrap();
+    std::fs::write(invalid_dir.join("events.jsonl"), corrupt).unwrap();
+    assert!(load_existing(&invalid_dir, &cwd).await.is_err());
 }
 
 #[tokio::test]
-async fn non_v3_logs_are_rejected_without_modification() {
+async fn non_v4_logs_are_rejected_without_modification() {
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().canonicalize().unwrap();
-    for version in [1, 2, 4] {
-        let path = cwd.join(format!("ses_schema{version}.jsonl"));
+    let store_root = root.path().join("sessions");
+    for version in [1, 2, 3, 5] {
+        let dir = store_root.join(format!("ses_schema{version}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let events_file = dir.join("events.jsonl");
         let data = json!({
-            "schema_version": version,
-            "record_seq": 1,
+            "schemaVersion": version,
+            "recordSeq": "1",
             "timestamp": "2026-01-01T00:00:00.000Z",
             "type": "header",
-            "session_id": "ses_old",
+            "sessionId": "ses_old",
             "cwd": cwd,
             "model": { "id": "test" },
-            "created_at": "2026-01-01T00:00:00.000Z"
+            "createdAt": "2026-01-01T00:00:00.000Z"
         })
         .to_string()
             + "\n";
-        std::fs::write(&path, &data).unwrap();
+        std::fs::write(&events_file, &data).unwrap();
         assert!(matches!(
-            load_existing(&path, &cwd).await,
-            Err(SessionError::Corrupt { .. })
+            load_existing(&dir, &cwd).await,
+            Err(SessionError::Store(
+                StoreError::UnsupportedSchemaVersion { .. }
+            ))
         ));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), data);
+        assert_eq!(std::fs::read_to_string(&events_file).unwrap(), data);
     }
 }
 
@@ -235,9 +247,9 @@ async fn missing_permit_cannot_start_a_committed_call() {
         .await
         .unwrap();
     session
-        .commit(Fact::RunStarted {
+        .commit(LogEvent::RunStarted {
             run_id: run.id.clone(),
-            started_at: now_utc(),
+            started_at: Timestamp::now_utc(),
         })
         .await
         .unwrap();

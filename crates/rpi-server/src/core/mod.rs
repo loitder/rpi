@@ -21,46 +21,68 @@ use crate::{
 };
 use rpi_config::{ConfigValueSource, ResolvedSessionDefaults, ResolvedWorkspaceConfig};
 use rpi_harness::{
-    ApprovalChannel, ApprovalOptions, ForkOptions, ItemQuery, ResourceCatalog, RunQuery, Runtime,
-    SessionHandle, SessionListFilter, SessionOptions, SessionPersistence, SessionStore,
+    ApprovalChannel, ApprovalOptions, ArtifactBlob, ItemQuery, OpenSessionOverrides,
+    ResourceCatalog, RunQuery, Runtime, SessionHandle, SessionOptions, SessionPersistence,
     WorkspaceOptions, apply_model_options_patch, reasoning_level_from_effort, tools::BuiltinTool,
 };
 use rpi_policy::CliPolicyArgs;
 use rpi_protocol::{
-    ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ArchivedFilter,
-    CheckoutRequest, CheckoutResponse, ClearInputsResponse, CloseSessionRequest,
+    ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ArchivedFilter, ArtifactId,
+    ArtifactLinesPage, CheckoutRequest, CheckoutResponse, ClearInputsResponse, CloseSessionRequest,
     CloseSessionResponse, CompactSessionRequest, CompactSessionResponse, CreateSessionRequest,
     DeleteSessionResponse, EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest,
-    ExpandSkillResponse, ForkSessionRequest, HealthResponse, InputDelivery, Item, ListPage,
-    ModelInfo, OpenSessionRequest, OpenSessionResponse, PermissionsConfigDto, PersistenceMode,
-    PublicConfig, ReadyResponse, ResourceEntry, RevokeGrantResponse, Run, RunId, ServerInfo,
-    Session, SessionCloseReason, SessionId, SessionPermissionsView, SessionResources,
-    SessionScopeFilter, SessionStatus, SessionTreeView, SortOrder, StartRunRequest, StepSummary,
-    UpdateSessionPermissionsRequest, UpdateSessionRequest, WorkspaceTrustActionDto,
+    ExpandSkillResponse, ExportFormat, ExportedSession, ForkSessionRequest, GcOptions, GcReport,
+    HealthResponse, InputDelivery, Item, ListPage, ModelInfo, OpenSessionRequest,
+    OpenSessionResponse, PageQuery, PermissionsConfigDto, PublicConfig, ReadyResponse,
+    RepairReport, RepairTarget, ResolveSessionPrefixResponse, ResourceEntry, RevokeGrantResponse,
+    Run, RunId, ServerInfo, Session, SessionCloseReason, SessionId, SessionKind,
+    SessionPermissionsView, SessionResources, SessionScopeFilter, SessionStatus, SessionStorage,
+    SessionTreeView, SortOrder, StartRunRequest, StepSummary, UpdateSessionPermissionsRequest,
+    UpdateSessionRequest, WorkspaceTrustActionDto,
+};
+use rpi_session::{
+    ForkOptions, OfflineMetadataPatch, SessionListQuery, SessionStore, StoreError,
+    detect_workspace_identity, fresh_session_id,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::{sync::Notify, task::JoinHandle};
 
 const DEFAULT_PAGE_LIMIT: usize = 50;
 const MAX_PAGE_LIMIT: usize = 200;
 
-static SESSION_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-fn fresh_session_id() -> SessionId {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let seq = SESSION_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-    SessionId::from_suffix(format!("{millis:x}_{seq}")).expect("generated session id is valid")
+/// Multi-dimensional filter and pagination criteria for [`ServerCore::list_sessions`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListSessionsFilter {
+    /// Load/persistence scope (`all`, `loaded`, or `persisted`).
+    pub scope: SessionScopeFilter,
+    /// Optional explicit project fingerprint (`git:<12>` or `dir:<12>`).
+    pub project_id: Option<String>,
+    /// Optional directory path whose project identity is resolved server-side for project-root aggregation.
+    pub project_cwd: Option<String>,
+    /// Optional exact working directory filter.
+    pub cwd: Option<String>,
+    /// Optional session kind filter (`primary` by default unless `parent_session_id` is set).
+    pub kind: Option<SessionKind>,
+    /// Optional parent session filter (matches forks or subagents of that parent).
+    pub parent_session_id: Option<SessionId>,
+    /// Optional case-insensitive substring query matching ID, title, preview, cwd, or branch.
+    pub q: Option<String>,
+    /// Archive status filter (`false`, `true`, or `all`).
+    pub archived: ArchivedFilter,
+    /// Whether to include empty/unmaterialized sessions (`run_count == 0 && item_count == 0`).
+    pub include_empty: bool,
+    /// Opaque pagination cursor (`ses_*`).
+    pub cursor: Option<String>,
+    /// Maximum number of sessions per page (`1..=200`).
+    pub limit: Option<usize>,
 }
 
 /// Transport-independent control-plane service backing HTTP REST/SSE and future RPC/ACP adapters.
@@ -146,11 +168,14 @@ impl ServerCore {
         lifecycle::spawn_idle_unloader(Arc::clone(self))
     }
 
-    /// Triggers one immediate idle-unload sweep (useful for deterministic testing).
+    /// Triggers one immediate idle/draft-unload sweep (useful for deterministic testing).
     pub async fn sweep_idle_now(&self) {
-        if let Some(timeout) = self.config.idle_unload.idle_timeout {
-            lifecycle::sweep_idle_sessions(self, timeout).await;
-        }
+        lifecycle::sweep_sessions(
+            self,
+            self.config.idle_unload.idle_timeout,
+            self.config.sessions.draft_ttl,
+        )
+        .await;
     }
 
     /// Marks the server as shutting down (`GET /readyz` returns `503`), stops background tasks,
@@ -298,6 +323,11 @@ impl ServerCore {
     // Sessions
     // -------------------------------------------------------------------------
 
+    fn overlay_live_session(&self, mut session: Session) -> Session {
+        session.active_subscribers = self.events.active_subscribers(&session.id);
+        session
+    }
+
     /// Lists loaded and/or persisted sessions without acquiring write locks on unloaded sessions.
     ///
     /// # Errors
@@ -305,59 +335,134 @@ impl ServerCore {
     /// parameters, or [`ServerError::SessionCorrupt`] if a persisted log fails validation.
     pub async fn list_sessions(
         &self,
-        scope: SessionScopeFilter,
-        cwd: Option<String>,
-        archived: ArchivedFilter,
-        cursor: Option<&str>,
-        limit: Option<usize>,
+        filter: ListSessionsFilter,
     ) -> Result<ListPage<Session>, ServerError> {
-        let limit = resolve_limit(limit)?;
+        let limit = resolve_limit(filter.limit)?;
         let loaded_map: BTreeMap<SessionId, Session> = self
             .runtime
             .loaded_handles()
             .await
             .into_iter()
             .map(|h| {
-                let s = h.session_snapshot();
+                let s = self.overlay_live_session(h.session_snapshot());
                 (s.id.clone(), s)
             })
             .collect();
 
-        let canonical_filter_cwd = cwd.as_deref().map(|c| {
+        // Derive project_id server-side when `project_cwd` is provided and `project_id` is absent.
+        let mut effective_project_id = filter.project_id.clone();
+        let mut fallback_exact_cwd = filter.cwd.clone();
+        if effective_project_id.is_none()
+            && let Some(ref project_cwd) = filter.project_cwd
+        {
+            let path = PathBuf::from(project_cwd);
+            if path.exists() {
+                if let Ok(ws) = detect_workspace_identity(&path) {
+                    effective_project_id = Some(ws.project_id);
+                }
+            } else if fallback_exact_cwd.is_none() {
+                fallback_exact_cwd = Some(project_cwd.clone());
+            }
+        }
+
+        let effective_kind = match (filter.kind, filter.parent_session_id.as_ref()) {
+            (Some(k), _) => Some(k),
+            (None, Some(_)) => None,
+            (None, None) => Some(SessionKind::Primary),
+        };
+        let include_empty = filter.include_empty || filter.scope == SessionScopeFilter::Loaded;
+
+        let canonical_filter_cwd = fallback_exact_cwd.as_deref().map(|c| {
             std::fs::canonicalize(c).map_or_else(|_| c.to_owned(), |p| p.display().to_string())
         });
+        let needle = filter
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+
         let matches_filters = |session: &Session| -> bool {
+            if !include_empty
+                && (session.storage == SessionStorage::Draft
+                    || (session.run_count == 0 && session.item_count == 0))
+            {
+                return false;
+            }
+            if let Some(expected_pid) = &effective_project_id
+                && &session.workspace.project_id != expected_pid
+            {
+                return false;
+            }
             if let Some(expected_cwd) = &canonical_filter_cwd
                 && &session.cwd != expected_cwd
-                && cwd.as_deref() != Some(session.cwd.as_str())
+                && fallback_exact_cwd.as_deref() != Some(session.cwd.as_str())
                 && !std::fs::canonicalize(&session.cwd)
                     .is_ok_and(|p| p.display().to_string() == *expected_cwd)
             {
                 return false;
             }
-            match archived {
-                ArchivedFilter::False => session.archived_at.is_none(),
-                ArchivedFilter::True => session.archived_at.is_some(),
-                ArchivedFilter::All => true,
+            if let Some(expected_kind) = effective_kind
+                && session.origin.kind() != expected_kind
+            {
+                return false;
             }
+            if let Some(expected_parent) = &filter.parent_session_id
+                && session.origin.parent_session_id() != Some(expected_parent)
+            {
+                return false;
+            }
+            match filter.archived {
+                ArchivedFilter::False if session.archived_at.is_some() => return false,
+                ArchivedFilter::True if session.archived_at.is_none() => return false,
+                _ => {}
+            }
+            if let Some(ref q) = needle {
+                let hay_match = session.id.as_str().to_lowercase().contains(q)
+                    || session
+                        .title
+                        .as_deref()
+                        .is_some_and(|t| t.to_lowercase().contains(q))
+                    || session
+                        .last_message_preview
+                        .as_deref()
+                        .is_some_and(|p| p.to_lowercase().contains(q))
+                    || session.cwd.to_lowercase().contains(q)
+                    || session
+                        .workspace
+                        .git_branch
+                        .as_deref()
+                        .is_some_and(|b| b.to_lowercase().contains(q));
+                if !hay_match {
+                    return false;
+                }
+            }
+            true
         };
 
         let mut merged: BTreeMap<SessionId, Session> = BTreeMap::new();
 
         if matches!(
-            scope,
+            filter.scope,
             SessionScopeFilter::Persisted | SessionScopeFilter::All
         ) {
-            let persisted = self.load_all_persisted_sessions(SessionListFilter {
-                cwd: cwd.clone(),
-                archived,
+            let persisted = self.load_all_persisted_sessions(SessionListQuery {
+                project_id: effective_project_id.clone(),
+                cwd: fallback_exact_cwd.clone(),
+                kind: effective_kind,
+                parent_session_id: filter.parent_session_id.clone(),
+                q: filter.q.clone(),
+                archived: filter.archived,
+                include_empty,
+                cursor: None,
+                limit: Some(MAX_PAGE_LIMIT),
             })?;
             for session in persisted {
                 merged.insert(session.id.clone(), session);
             }
         }
 
-        match scope {
+        match filter.scope {
             SessionScopeFilter::Loaded => {
                 for (id, session) in loaded_map {
                     if matches_filters(&session) {
@@ -366,10 +471,15 @@ impl ServerCore {
                 }
             }
             SessionScopeFilter::Persisted => {
-                // Keep only persisted sessions, overlaying live snapshots for those currently loaded.
                 for (id, session) in loaded_map {
-                    if merged.contains_key(&id) && matches_filters(&session) {
-                        merged.insert(id, session);
+                    if let std::collections::btree_map::Entry::Occupied(mut entry) =
+                        merged.entry(id)
+                    {
+                        if matches_filters(&session) {
+                            entry.insert(session);
+                        } else {
+                            entry.remove();
+                        }
                     }
                 }
             }
@@ -378,7 +488,6 @@ impl ServerCore {
                     if matches_filters(&session) {
                         merged.insert(id, session);
                     } else {
-                        // Live metadata (e.g. archive state) supersedes stale disk view.
                         merged.remove(&id);
                     }
                 }
@@ -392,7 +501,7 @@ impl ServerCore {
                 .then_with(|| b.id.cmp(&a.id))
         });
 
-        let start = if let Some(cursor) = cursor {
+        let start = if let Some(cursor) = filter.cursor.as_deref() {
             let cursor_id: SessionId = cursor.parse().map_err(|_| {
                 ServerError::InvalidCursor(format!("invalid session cursor: {cursor}"))
             })?;
@@ -424,26 +533,76 @@ impl ServerCore {
 
     fn load_all_persisted_sessions(
         &self,
-        filter: SessionListFilter,
+        mut query: SessionListQuery,
     ) -> Result<Vec<Session>, ServerError> {
         let mut all = Vec::new();
-        let mut cursor: Option<String> = None;
         loop {
-            let page = self.store.list_persisted(
-                filter.clone(),
-                cursor.as_deref(),
-                Some(MAX_PAGE_LIMIT),
-            )?;
+            let page = self.store.list(query.clone())?;
             all.extend(page.data);
             if !page.has_more {
                 break;
             }
-            cursor = page.next_cursor;
-            if cursor.is_none() {
+            query.cursor = page.next_cursor;
+            if query.cursor.is_none() {
                 break;
             }
         }
         Ok(all)
+    }
+
+    /// Resolves a short session ID prefix across both live loaded (including `Draft` / `Memory`)
+    /// and persisted on-disk sessions (`GET /v1/sessions/resolve?prefix=...`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::InvalidParameter`] if `prefix` is blank, [`ServerError::SessionNotFound`]
+    /// if no session matches, or [`ServerError::AmbiguousPrefix`] (`409`) if multiple match.
+    pub async fn resolve_session_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<ResolveSessionPrefixResponse, ServerError> {
+        let trimmed = prefix.trim();
+        if trimmed.is_empty() {
+            return Err(ServerError::invalid_param(
+                Some("prefix"),
+                "prefix must not be blank",
+            ));
+        }
+        let mut matches: BTreeSet<SessionId> = BTreeSet::new();
+        for handle in self.runtime.loaded_handles().await {
+            let id = handle.session_id();
+            if id.as_str().starts_with(trimmed)
+                || (!trimmed.starts_with(SessionId::PREFIX) && id.suffix().starts_with(trimmed))
+            {
+                matches.insert(id.clone());
+            }
+        }
+        for id in self.store.find_by_prefix(trimmed)? {
+            matches.insert(id);
+        }
+        match matches.len() {
+            0 => {
+                let fallback_id = trimmed.parse::<SessionId>().unwrap_or_else(|_| {
+                    let sanitized: String = trimmed
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                        .collect();
+                    let suffix = if sanitized.is_empty() {
+                        "unknown"
+                    } else {
+                        sanitized.as_str()
+                    };
+                    SessionId::from_suffix(suffix).expect("sanitized suffix is valid")
+                });
+                Err(ServerError::SessionNotFound(fallback_id))
+            }
+            1 => Ok(ResolveSessionPrefixResponse {
+                session_id: matches.into_iter().next().expect("single match"),
+            }),
+            _ => Err(ServerError::AmbiguousPrefix {
+                prefix: trimmed.to_owned(),
+                candidates: matches.into_iter().collect(),
+            }),
+        }
     }
 
     /// Creates and loads a new session (`POST /v1/sessions`).
@@ -506,21 +665,20 @@ impl ServerCore {
             .or_else(|| ws_defaults.and_then(|d| d.auto_compact))
             .unwrap_or(self.config.default_auto_compact);
 
-        let persistence_mode = req.persistence.unwrap_or_default();
-        let persistence = match persistence_mode {
-            PersistenceMode::Memory => SessionPersistence::Memory,
-            PersistenceMode::Jsonl => {
-                tokio::fs::create_dir_all(self.store.root())
-                    .await
-                    .map_err(|err| {
-                        ServerError::Internal(format!(
-                            "failed to create session directory {}: {err}",
-                            self.store.root().display()
-                        ))
-                    })?;
-                let id = fresh_session_id();
-                SessionPersistence::Jsonl(self.store.session_path(&id))
-            }
+        let default_storage = if self.config.sessions.lazy_materialize {
+            SessionStorage::Draft
+        } else {
+            SessionStorage::Persisted
+        };
+        let target_storage = req.persistence.unwrap_or(default_storage);
+        let persistence = match target_storage {
+            SessionStorage::Memory => SessionPersistence::Memory,
+            SessionStorage::Draft => SessionPersistence::Draft {
+                store_root: self.store.root().to_path_buf(),
+            },
+            SessionStorage::Persisted => SessionPersistence::Persisted {
+                store_root: self.store.root().to_path_buf(),
+            },
         };
 
         let mut base_request_options = profile.default_options.clone();
@@ -542,7 +700,11 @@ impl ServerCore {
             auto_compact,
         )?;
 
+        lifecycle::evict_lru_if_needed(self).await;
+
         let mut options = SessionOptions::new(profile.client.clone(), profile.model.clone());
+        options.session_id = Some(fresh_session_id());
+        options.origin = req.origin.unwrap_or_default();
         options.approval = ApprovalOptions {
             channel: ApprovalChannel::Handle,
             timeout: approval_timeout,
@@ -556,7 +718,7 @@ impl ServerCore {
         let handle = self.runtime.create_session(options).await?;
         self.events
             .attach_session(&handle, Arc::clone(&self.approvals));
-        Ok(handle.session_snapshot())
+        Ok(self.overlay_live_session(handle.session_snapshot()))
     }
 
     /// Reads a session's authoritative snapshot without loading unloaded sessions (`GET /v1/sessions/{id}`).
@@ -565,7 +727,7 @@ impl ServerCore {
     /// Returns [`ServerError::SessionNotFound`] if the session exists neither in memory nor on disk.
     pub async fn get_session(&self, session_id: &SessionId) -> Result<Session, ServerError> {
         if let Ok(handle) = self.loaded_handle(session_id).await {
-            return Ok(handle.session_snapshot());
+            return Ok(self.overlay_live_session(handle.session_snapshot()));
         }
         self.store
             .read_session(session_id)
@@ -596,10 +758,11 @@ impl ServerCore {
                 None
             };
             self.events.touch_activity(session_id);
-            return handle
+            let updated = handle
                 .update_session(req, model_switch)
                 .await
-                .map_err(ServerError::from);
+                .map_err(ServerError::from)?;
+            return Ok(self.overlay_live_session(updated));
         }
 
         // Pure metadata updates (`title` / `metadata` / `archived`) work offline on unloaded
@@ -608,14 +771,21 @@ impl ServerCore {
             return Err(self.require_loaded_handle(session_id).await.unwrap_err());
         }
         self.store
-            .update_persisted_metadata(session_id, req.title, req.metadata, req.archived)
+            .update_metadata(
+                session_id,
+                OfflineMetadataPatch {
+                    title: req.title,
+                    metadata: req.metadata,
+                    archived: req.archived,
+                },
+            )
             .map_err(ServerError::from)
     }
 
     /// Permanently deletes a session (`DELETE /v1/sessions/{sessionId}`).
     ///
     /// If the session is currently loaded in this server, it is first closed (honoring `force`
-    /// when a run is active) so its file lock is released before unlinking the JSONL log.
+    /// when a run is active) so its file lock is released before removing the session directory.
     ///
     /// # Errors
     /// Returns [`ServerError::SessionNotFound`] if the session does not exist,
@@ -631,9 +801,9 @@ impl ServerCore {
         if was_loaded {
             self.close_session_with_reason(session_id, force, SessionCloseReason::ClientClosed)
                 .await?;
-            match self.store.delete_session(session_id) {
-                Ok(()) | Err(rpi_harness::SessionError::NotFound(_)) => {
-                    // In-memory sessions have no JSONL file on disk; closing already removed them.
+            match self.store.delete(session_id) {
+                Ok(()) | Err(StoreError::NotFound(_)) => {
+                    // In-memory or unmaterialized Draft sessions have no directory on disk.
                     return Ok(DeleteSessionResponse {
                         id: session_id.clone(),
                         deleted: true,
@@ -642,9 +812,7 @@ impl ServerCore {
                 Err(err) => return Err(ServerError::from(err)),
             }
         }
-        self.store
-            .delete_session(session_id)
-            .map_err(ServerError::from)?;
+        self.store.delete(session_id).map_err(ServerError::from)?;
         Ok(DeleteSessionResponse {
             id: session_id.clone(),
             deleted: true,
@@ -804,9 +972,52 @@ impl ServerCore {
     ) -> Result<OpenSessionResponse, ServerError> {
         self.ensure_accepting()?;
         if let Ok(handle) = self.loaded_handle(session_id).await {
+            let model_switch = if let Some(ref model_id) = req.model_id {
+                let profile = self.models.resolve(Some(model_id))?;
+                let opts = match req.options.as_ref() {
+                    Some(patch) => apply_model_options_patch(&profile.default_options, patch),
+                    None => profile.default_options.clone(),
+                };
+                Some((profile.client.clone(), profile.model.clone(), opts))
+            } else {
+                None
+            };
+            let permission_mode = if let Some(ref perms) = req.permissions {
+                Some(self.config.policy_ceiling.resolve(Some(perms))?.mode)
+            } else {
+                None
+            };
+            if let Some(0) = req.max_steps {
+                return Err(ServerError::invalid_param(
+                    Some("maxSteps"),
+                    "maxSteps must be positive",
+                ));
+            }
+            let approval_timeout = match req.approval_timeout_ms {
+                Some(0) => {
+                    return Err(ServerError::invalid_param(
+                        Some("approvalTimeoutMs"),
+                        "approvalTimeoutMs must be positive",
+                    ));
+                }
+                Some(ms) => Some(Duration::from_millis(ms)),
+                None => None,
+            };
+            let overrides = OpenSessionOverrides {
+                model_switch,
+                options: req.options,
+                permission_mode,
+                max_steps: req.max_steps,
+                approval_timeout,
+            };
             self.events.touch_activity(session_id);
+            let session = if overrides.is_empty() {
+                handle.session_snapshot()
+            } else {
+                handle.apply_open_overrides(overrides).await?
+            };
             return Ok(OpenSessionResponse {
-                session: handle.session_snapshot(),
+                session: self.overlay_live_session(session),
                 recovered: None,
             });
         }
@@ -882,6 +1093,8 @@ impl ServerCore {
             auto_compact,
         )?;
 
+        lifecycle::evict_lru_if_needed(self).await;
+
         let mut options = SessionOptions::new(profile.client.clone(), profile.model.clone());
         options.approval = ApprovalOptions {
             channel: ApprovalChannel::Handle,
@@ -890,13 +1103,13 @@ impl ServerCore {
         options.workspace = workspace;
         options.request_options = request_options;
 
-        let path = self.store.session_path(session_id);
-        let handle = self.runtime.open_session(options, path).await?;
+        let session_dir = self.store.session_dir(session_id);
+        let handle = self.runtime.open_session(options, session_dir).await?;
         self.events
             .attach_session(&handle, Arc::clone(&self.approvals));
         let view = handle.snapshot();
         Ok(OpenSessionResponse {
-            session: view.session,
+            session: self.overlay_live_session(view.session),
             recovered: view.recovered,
         })
     }
@@ -952,25 +1165,146 @@ impl ServerCore {
         req: ForkSessionRequest,
     ) -> Result<Session, ServerError> {
         self.ensure_accepting()?;
-        let path = self.store.session_path(session_id);
-        if !path.exists() {
-            if self.loaded_handle(session_id).await.is_ok() {
-                return Err(ServerError::invalid_param(
-                    Some("sessionId"),
-                    "cannot fork an in-memory session without JSONL persistence",
-                ));
+        let events_path = self.store.session_dir(session_id).join("events.jsonl");
+        if !events_path.is_file() {
+            if let Ok(handle) = self.loaded_handle(session_id).await {
+                let storage = handle.session_snapshot().storage;
+                let msg = match storage {
+                    SessionStorage::Memory => {
+                        "cannot fork an in-memory session without persistence"
+                    }
+                    _ => "cannot fork an unmaterialized draft session; send a message first",
+                };
+                return Err(ServerError::invalid_param(Some("sessionId"), msg));
             }
             return Err(ServerError::SessionNotFound(session_id.clone()));
         }
         self.store
-            .fork_session(
+            .fork(
                 session_id,
-                req.from_item_id,
                 ForkOptions {
+                    from_item_id: req.from_item_id,
                     title: req.title,
                     metadata: req.metadata,
                 },
             )
+            .map_err(ServerError::from)
+    }
+
+    // -------------------------------------------------------------------------
+    // Artifacts, Export, GC & Repair
+    // -------------------------------------------------------------------------
+
+    /// Reads raw bytes and MIME type of one session artifact (`GET /v1/sessions/{id}/artifacts/{art}`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`] or [`ServerError::ArtifactNotFound`].
+    pub async fn read_artifact_bytes(
+        &self,
+        session_id: &SessionId,
+        artifact_id: &ArtifactId,
+    ) -> Result<ArtifactBlob, ServerError> {
+        if let Ok(handle) = self.loaded_handle(session_id).await {
+            return handle
+                .read_artifact_bytes(artifact_id)
+                .await
+                .map_err(ServerError::from);
+        }
+        let store = self.store.clone();
+        let sid = session_id.clone();
+        let aid = artifact_id.clone();
+        tokio::task::spawn_blocking(move || store.read_artifact_bytes(&sid, &aid))
+            .await
+            .map_err(|err| ServerError::Internal(format!("artifact read task failed: {err}")))?
+            .map_err(ServerError::from)
+    }
+
+    /// Reads paginated 1-based UTF-8 lines of a text or JSON artifact
+    /// (`GET /v1/sessions/{id}/artifacts/{art}/lines`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`], [`ServerError::ArtifactNotFound`],
+    /// [`ServerError::NonTextArtifact`], or [`ServerError::InvalidParameter`].
+    pub async fn read_artifact_lines(
+        &self,
+        session_id: &SessionId,
+        artifact_id: &ArtifactId,
+        offset: usize,
+        limit: usize,
+    ) -> Result<ArtifactLinesPage, ServerError> {
+        if let Ok(handle) = self.loaded_handle(session_id).await {
+            return handle
+                .read_artifact_lines(artifact_id, offset, limit)
+                .await
+                .map_err(ServerError::from);
+        }
+        let store = self.store.clone();
+        let sid = session_id.clone();
+        let aid = artifact_id.clone();
+        tokio::task::spawn_blocking(move || store.read_artifact_lines(&sid, &aid, offset, limit))
+            .await
+            .map_err(|err| ServerError::Internal(format!("artifact read task failed: {err}")))?
+            .map_err(ServerError::from)
+    }
+
+    /// Exports a persisted session as Markdown or structured JSON (`GET /v1/sessions/{id}/export`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`], [`ServerError::InvalidParameter`] (for memory or
+    /// unmaterialized draft sessions), or [`ServerError::SessionCorrupt`].
+    pub async fn export_session(
+        &self,
+        session_id: &SessionId,
+        format: ExportFormat,
+        redact: bool,
+    ) -> Result<ExportedSession, ServerError> {
+        let events_path = self.store.session_dir(session_id).join("events.jsonl");
+        if !events_path.is_file() {
+            if self.loaded_handle(session_id).await.is_ok() {
+                return Err(ServerError::invalid_param(
+                    Some("sessionId"),
+                    "cannot export an unmaterialized draft or in-memory session",
+                ));
+            }
+            return Err(ServerError::SessionNotFound(session_id.clone()));
+        }
+        let store = self.store.clone();
+        let sid = session_id.clone();
+        tokio::task::spawn_blocking(move || {
+            store.export(&sid, rpi_session::ExportOptions { format, redact })
+        })
+        .await
+        .map_err(|err| ServerError::Internal(format!("export task failed: {err}")))?
+        .map_err(ServerError::from)
+    }
+
+    /// Runs explicit garbage collection over persisted session storage (`POST /v1/sessions/gc`).
+    ///
+    /// Active locked sessions are always skipped safely.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Internal`] on storage I/O failure.
+    pub async fn gc_sessions(&self, opts: GcOptions) -> Result<GcReport, ServerError> {
+        self.ensure_accepting()?;
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.gc(opts))
+            .await
+            .map_err(|err| ServerError::Internal(format!("gc task failed: {err}")))?
+            .map_err(ServerError::from)
+    }
+
+    /// Repairs truncated tails, orphan temp files, and stale `meta.json` sidecars for one or all
+    /// unloaded persisted sessions (`POST /v1/sessions/repair`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`], [`ServerError::SessionLocked`], or
+    /// [`ServerError::SessionCorrupt`].
+    pub async fn repair_sessions(&self, target: RepairTarget) -> Result<RepairReport, ServerError> {
+        self.ensure_accepting()?;
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.repair(target))
+            .await
+            .map_err(|err| ServerError::Internal(format!("repair task failed: {err}")))?
             .map_err(ServerError::from)
     }
 
@@ -1080,7 +1414,7 @@ impl ServerCore {
         let handle = self.require_loaded_handle(session_id).await?;
         self.events.touch_activity(session_id);
         let (compaction_item, record_seq) = handle
-            .compact(req.summary, req.retained_from_item_id)
+            .compact(req.instructions, req.summary, req.retained_from_item_id)
             .await?;
         Ok(CompactSessionResponse {
             compaction_item,
@@ -1304,7 +1638,14 @@ impl ServerCore {
                 .map_err(ServerError::from);
         }
         self.store
-            .read_steps(session_id, run_id, cursor, limit)
+            .read_steps(
+                session_id,
+                run_id,
+                PageQuery {
+                    cursor: cursor.map(str::to_owned),
+                    limit,
+                },
+            )
             .map_err(ServerError::from)
     }
 

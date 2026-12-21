@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
-/// Failure to parse a prefixed protocol identifier (`ses_*`, `run_*`, `itm_*`, `apr_*`).
+/// Failure to parse a prefixed protocol identifier (`ses_*`, `run_*`, `itm_*`, `apr_*`, `art_*`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParseIdError {
     /// Identifier did not start with the required entity prefix.
@@ -141,6 +141,14 @@ pub enum ErrorCode {
     ModelNotFound,
     /// Requested skill is not available in the session workspace.
     SkillNotFound,
+    /// Target session artifact does not exist.
+    ArtifactNotFound,
+    /// Requested artifact is binary and cannot be read as UTF-8 text lines.
+    NonTextArtifact,
+    /// Uploaded or stored artifact media type is not in the supported allowlist.
+    UnsupportedMediaType,
+    /// Session identifier prefix matched multiple sessions.
+    AmbiguousPrefix,
     /// Long-polling `/wait` call timed out before the run reached a terminal state.
     WaitTimeout,
     /// Session already has an active run and cannot accept another `/runs` request.
@@ -192,6 +200,10 @@ impl ErrorCode {
             Self::ApprovalNotFound => "approval_not_found",
             Self::ModelNotFound => "model_not_found",
             Self::SkillNotFound => "skill_not_found",
+            Self::ArtifactNotFound => "artifact_not_found",
+            Self::NonTextArtifact => "non_text_artifact",
+            Self::UnsupportedMediaType => "unsupported_media_type",
+            Self::AmbiguousPrefix => "ambiguous_prefix",
             Self::WaitTimeout => "wait_timeout",
             Self::SessionBusy => "session_busy",
             Self::SessionAlreadyExists => "session_already_exists",
@@ -219,7 +231,9 @@ impl ErrorCode {
             | Self::BlankInput
             | Self::InvalidApprovalDecision
             | Self::InvalidCursor
-            | Self::InvalidCompactionBoundary => ErrorType::InvalidRequestError,
+            | Self::InvalidCompactionBoundary
+            | Self::NonTextArtifact
+            | Self::UnsupportedMediaType => ErrorType::InvalidRequestError,
             Self::Unauthenticated | Self::InvalidToken => ErrorType::AuthenticationError,
             Self::Forbidden | Self::WorkspaceNotAllowed | Self::PolicyCeilingExceeded => {
                 ErrorType::PermissionError
@@ -229,13 +243,15 @@ impl ErrorCode {
             | Self::ItemNotFound
             | Self::ApprovalNotFound
             | Self::ModelNotFound
-            | Self::SkillNotFound => ErrorType::NotFoundError,
+            | Self::SkillNotFound
+            | Self::ArtifactNotFound => ErrorType::NotFoundError,
             Self::WaitTimeout => ErrorType::TimeoutError,
             Self::SessionBusy
             | Self::SessionAlreadyExists
             | Self::StaleRun
             | Self::ApprovalConflict
             | Self::IdempotencyConflict
+            | Self::AmbiguousPrefix
             | Self::SessionLocked => ErrorType::ConflictError,
             Self::ServerOverloaded => ErrorType::RateLimitError,
             Self::SessionFaulted
@@ -266,16 +282,20 @@ impl ErrorCode {
             | Self::ItemNotFound
             | Self::ApprovalNotFound
             | Self::ModelNotFound
-            | Self::SkillNotFound => 404,
+            | Self::SkillNotFound
+            | Self::ArtifactNotFound => 404,
             Self::WaitTimeout => 408,
             Self::SessionBusy
             | Self::SessionAlreadyExists
             | Self::StaleRun
             | Self::ApprovalConflict
-            | Self::IdempotencyConflict => 409,
+            | Self::IdempotencyConflict
+            | Self::AmbiguousPrefix => 409,
+            Self::UnsupportedMediaType => 415,
             Self::InvalidApprovalDecision
             | Self::InvalidCursor
-            | Self::InvalidCompactionBoundary => 422,
+            | Self::InvalidCompactionBoundary
+            | Self::NonTextArtifact => 422,
             Self::SessionLocked => 423,
             Self::ServerOverloaded => 429,
             Self::SessionFaulted | Self::SessionCorrupt | Self::InternalError => 500,
@@ -315,6 +335,10 @@ impl FromStr for ErrorCode {
             "approval_not_found" => Ok(Self::ApprovalNotFound),
             "model_not_found" => Ok(Self::ModelNotFound),
             "skill_not_found" => Ok(Self::SkillNotFound),
+            "artifact_not_found" => Ok(Self::ArtifactNotFound),
+            "non_text_artifact" => Ok(Self::NonTextArtifact),
+            "unsupported_media_type" => Ok(Self::UnsupportedMediaType),
+            "ambiguous_prefix" => Ok(Self::AmbiguousPrefix),
             "wait_timeout" => Ok(Self::WaitTimeout),
             "session_busy" => Ok(Self::SessionBusy),
             "session_already_exists" => Ok(Self::SessionAlreadyExists),

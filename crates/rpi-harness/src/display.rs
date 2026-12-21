@@ -4,14 +4,14 @@ use crate::{
     error::sanitize_stream_error,
     execution::{RunPort, StepEndReport},
     projection::protocol_usage,
-    session::identity::{item_id_for_number, now_utc},
 };
 use rpi_agent::{AgentEvent, AgentState, BoxFuture, EventSink, StepOutcome, SubscriberError};
 use rpi_ai::{AssistantContent, BlockKind, ContentDelta, StopReason, StreamEvent};
 use rpi_protocol::{
     Item, ItemDelta, ItemId, ItemStatus, MessagePhase, RunId, ServerEventPayload, SessionId,
-    StepFinishReason, StepStatus, ToolOrigin, Usage,
+    StepFinishReason, StepStatus, Timestamp, ToolOrigin, Usage,
 };
+use rpi_session::item_id_for_number;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -184,7 +184,7 @@ impl EventSink for DisplayAdapter {
                 }
                 AgentEvent::MessageUpdate(StreamEvent::BlockStart { index, kind }) => {
                     let item_id = self.next_item_id();
-                    let created_at = now_utc();
+                    let created_at = Timestamp::now_utc();
                     let step_index = {
                         let mut guard = self.streaming.lock().expect("streaming lock poisoned");
                         let step = guard.current_step_index.max(1);
@@ -308,11 +308,12 @@ impl EventSink for DisplayAdapter {
                                                 origin,
                                                 arguments: serde_json::Map::new(),
                                                 output: None,
+                                                artifact_id: None,
                                                 metadata: None,
                                                 is_error: None,
                                                 approval_id: None,
                                                 approval_outcome: None,
-                                                created_at: now_utc(),
+                                                created_at: Timestamp::now_utc(),
                                             }),
                                         });
                                     }
@@ -361,11 +362,12 @@ impl EventSink for DisplayAdapter {
                                         origin,
                                         arguments: call.arguments.clone(),
                                         output: None,
+                                        artifact_id: None,
                                         metadata: None,
                                         is_error: None,
                                         approval_id: None,
                                         approval_outcome: None,
-                                        created_at: now_utc(),
+                                        created_at: Timestamp::now_utc(),
                                     }),
                                 })
                             } else {

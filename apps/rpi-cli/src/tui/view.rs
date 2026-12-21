@@ -63,6 +63,7 @@ pub(super) fn draw(
             state
                 .sessions_panel
                 .draw(frame, current, Path::new(&state.session.cwd));
+            state.tree_panel.draw(frame);
             state.trust_prompt.draw(
                 frame,
                 Path::new(&state.session.cwd),
@@ -93,6 +94,7 @@ pub(super) fn draw(
         && !state.skills.panel_open()
         && !state.permissions_panel.is_open()
         && !state.sessions_panel.is_open()
+        && !state.tree_panel.is_open()
         && !state.trust_prompt.is_open()
         && completion_height == 0
         && content.width >= 76
@@ -160,6 +162,7 @@ pub(super) fn draw(
         state
             .sessions_panel
             .draw(frame, current, Path::new(&state.session.cwd));
+        state.tree_panel.draw(frame);
         state.trust_prompt.draw(
             frame,
             Path::new(&state.session.cwd),

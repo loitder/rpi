@@ -32,6 +32,18 @@ pub const DEFAULT_MAX_TOKENS: u32 = 8192;
 /// Default loopback TCP listen address surfaced in diagnostics when `[server].listen` is unset.
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:4096";
 
+/// Default maximum number of concurrently loaded sessions before LRU eviction triggers.
+pub const DEFAULT_MAX_LOADED_SESSIONS: usize = 32;
+
+/// Default TTL in seconds before an unsubscribed `Draft` session is automatically dropped.
+pub const DEFAULT_DRAFT_TTL_SECONDS: u64 = 60;
+
+/// Default session retention window in days used by `rpi session gc`.
+pub const DEFAULT_RETENTION_DAYS: u64 = 90;
+
+/// Default soft disk budget in MiB used as guidance for `rpi session gc`.
+pub const DEFAULT_MAX_DISK_MB: u64 = 2048;
+
 pub(crate) const fn default_config_version() -> u32 {
     SUPPORTED_CONFIG_VERSION
 }
@@ -81,6 +93,9 @@ pub struct HostConfigFile {
     /// Daemon listener, authentication, root allowlist, and idle unload settings (`[server]`).
     #[serde(default)]
     pub server: Option<ServerSectionConfig>,
+    /// Session persistence, Draft materialization, LRU eviction, and GC defaults (`[sessions]`).
+    #[serde(default)]
+    pub sessions: SessionsSectionConfig,
 }
 
 impl Default for HostConfigFile {
@@ -95,6 +110,7 @@ impl Default for HostConfigFile {
             sandbox: SandboxConfig::default(),
             mcp_servers: BTreeMap::new(),
             server: None,
+            sessions: SessionsSectionConfig::default(),
         }
     }
 }
@@ -272,6 +288,33 @@ impl fmt::Debug for HostMcpConfig {
             .field("denied_tools", &self.denied_tools)
             .finish()
     }
+}
+
+/// Session storage, lazy Draft materialization, LRU eviction, and GC defaults (`[sessions]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionsSectionConfig {
+    /// Whether newly created sessions default to lazy-materialized `Draft` mode (default `true`).
+    #[serde(default)]
+    pub lazy_materialize: Option<bool>,
+    /// Whether LLM-assisted automatic title generation is enabled (default `false`; uses fallback truncation).
+    #[serde(default)]
+    pub auto_title: Option<bool>,
+    /// Optional lightweight model profile ID for automatic title generation.
+    #[serde(default)]
+    pub auto_title_model: Option<String>,
+    /// Maximum concurrently loaded sessions before LRU eviction of idle unsubscribed sessions (default `32`).
+    #[serde(default)]
+    pub max_loaded_sessions: Option<usize>,
+    /// Seconds before an unsubscribed `Draft` session is dropped without touching disk (default `60`).
+    #[serde(default)]
+    pub draft_ttl_seconds: Option<u64>,
+    /// Default retention window in days for `rpi session gc` (default `90`).
+    #[serde(default)]
+    pub retention_days: Option<u64>,
+    /// Soft disk budget in MiB for `rpi session gc` (default `2048`).
+    #[serde(default)]
+    pub max_disk_mb: Option<u64>,
 }
 
 /// HTTP/Unix listener, authentication, and idle lifecycle section inside `[server]`.
@@ -768,5 +811,26 @@ fn merge_host_config(base: &mut HostConfigFile, overlay: HostConfigFile) {
         if incoming_server.session_dir.is_some() {
             target.session_dir = incoming_server.session_dir;
         }
+    }
+    if overlay.sessions.lazy_materialize.is_some() {
+        base.sessions.lazy_materialize = overlay.sessions.lazy_materialize;
+    }
+    if overlay.sessions.auto_title.is_some() {
+        base.sessions.auto_title = overlay.sessions.auto_title;
+    }
+    if overlay.sessions.auto_title_model.is_some() {
+        base.sessions.auto_title_model = overlay.sessions.auto_title_model;
+    }
+    if overlay.sessions.max_loaded_sessions.is_some() {
+        base.sessions.max_loaded_sessions = overlay.sessions.max_loaded_sessions;
+    }
+    if overlay.sessions.draft_ttl_seconds.is_some() {
+        base.sessions.draft_ttl_seconds = overlay.sessions.draft_ttl_seconds;
+    }
+    if overlay.sessions.retention_days.is_some() {
+        base.sessions.retention_days = overlay.sessions.retention_days;
+    }
+    if overlay.sessions.max_disk_mb.is_some() {
+        base.sessions.max_disk_mb = overlay.sessions.max_disk_mb;
     }
 }

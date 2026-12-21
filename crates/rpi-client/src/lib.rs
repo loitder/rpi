@@ -32,20 +32,21 @@ pub use sdk_approval::{
     drive_run_approvals_with_callback, handle_pending_approvals,
 };
 pub use types::{
-    CloseMode, ListApprovalsQuery, ListItemsQuery, ListRunsQuery, ListSessionsQuery, PageQuery,
-    TreeItems,
+    ArtifactBytes, ArtifactLinesQuery, CloseMode, ExportSessionQuery, ListApprovalsQuery,
+    ListItemsQuery, ListRunsQuery, ListSessionsQuery, PageQuery, TreeItems,
 };
 
 use futures::Stream;
 use rpi_protocol::{
-    ApprovalId, ApprovalReply, ApprovalRequest, CheckoutRequest, CheckoutResponse,
-    ClearInputsResponse, CloseSessionResponse, CompactSessionRequest, CompactSessionResponse,
-    CreateSessionRequest, DeleteSessionResponse, EnqueueInputRequest, EnqueueInputResponse,
-    ExpandSkillRequest, ExpandSkillResponse, ForkSessionRequest, HealthResponse, Item, ListPage,
-    ModelInfo, OpenSessionRequest, OpenSessionResponse, PublicConfig, ReadyResponse,
-    RevokeGrantResponse, Run, RunId, ServerEvent, ServerInfo, Session, SessionId,
-    SessionPermissionsView, SessionResources, SessionTreeView, StartRunRequest, StepSummary,
-    UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    ApprovalId, ApprovalReply, ApprovalRequest, ArtifactId, ArtifactLinesPage, CheckoutRequest,
+    CheckoutResponse, ClearInputsResponse, CloseSessionResponse, CompactSessionRequest,
+    CompactSessionResponse, CreateSessionRequest, DeleteSessionResponse, EnqueueInputRequest,
+    EnqueueInputResponse, ExpandSkillRequest, ExpandSkillResponse, ExportedSession,
+    ForkSessionRequest, GcOptions, GcReport, HealthResponse, Item, ListPage, ModelInfo,
+    OpenSessionRequest, OpenSessionResponse, PublicConfig, ReadyResponse, RepairReport,
+    RepairTarget, ResolveSessionPrefixResponse, RevokeGrantResponse, Run, RunId, ServerEvent,
+    ServerInfo, Session, SessionId, SessionPermissionsView, SessionResources, SessionTreeView,
+    StartRunRequest, StepSummary, UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 use std::{fmt, future::Future, pin::Pin, sync::Arc};
 
@@ -97,6 +98,43 @@ pub trait RpiClient: Send + Sync {
         &self,
         query: ListSessionsQuery,
     ) -> BoxFuture<'_, Result<ListPage<Session>, ClientError>>;
+
+    /// Resolves a full `ses_*` ID or unique prefix to a session snapshot (`GET /v1/sessions/resolve`).
+    fn resolve_session_prefix<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<ResolveSessionPrefixResponse, ClientError>>;
+
+    /// Downloads raw artifact bytes and media type (`GET /v1/sessions/{sessionId}/artifacts/{artifactId}`).
+    fn read_artifact_bytes<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        artifact_id: &'a ArtifactId,
+    ) -> BoxFuture<'a, Result<ArtifactBytes, ClientError>>;
+
+    /// Reads paginated UTF-8 lines of a text artifact (`GET /v1/sessions/{sessionId}/artifacts/{artifactId}/lines`).
+    fn read_artifact_lines<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        artifact_id: &'a ArtifactId,
+        query: ArtifactLinesQuery,
+    ) -> BoxFuture<'a, Result<ArtifactLinesPage, ClientError>>;
+
+    /// Exports a session as Markdown or structured JSON (`GET /v1/sessions/{sessionId}/export`).
+    fn export_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        query: ExportSessionQuery,
+    ) -> BoxFuture<'a, Result<ExportedSession, ClientError>>;
+
+    /// Runs session garbage collection (`POST /v1/sessions/gc`).
+    fn gc_sessions(&self, opts: GcOptions) -> BoxFuture<'_, Result<GcReport, ClientError>>;
+
+    /// Repairs corrupted session JSONL tails or metadata caches (`POST /v1/sessions/repair`).
+    fn repair_sessions(
+        &self,
+        target: RepairTarget,
+    ) -> BoxFuture<'_, Result<RepairReport, ClientError>>;
 
     /// Creates and loads a new session (`POST /v1/sessions`).
     fn create_session(
@@ -441,6 +479,74 @@ impl Client {
         query: ListSessionsQuery,
     ) -> Result<ListPage<Session>, ClientError> {
         self.inner.list_sessions(query).await
+    }
+
+    /// Resolves a full `ses_*` ID or unique prefix to a session snapshot (`GET /v1/sessions/resolve`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on `session_not_found`, `ambiguous_prefix`, or transport failure.
+    pub async fn resolve_session_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<ResolveSessionPrefixResponse, ClientError> {
+        self.inner.resolve_session_prefix(prefix).await
+    }
+
+    /// Downloads raw artifact bytes and media type (`GET /v1/sessions/{sessionId}/artifacts/{artifactId}`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on `session_not_found`, `artifact_not_found`, or transport failure.
+    pub async fn read_artifact_bytes(
+        &self,
+        session_id: &SessionId,
+        artifact_id: &ArtifactId,
+    ) -> Result<ArtifactBytes, ClientError> {
+        self.inner
+            .read_artifact_bytes(session_id, artifact_id)
+            .await
+    }
+
+    /// Reads paginated UTF-8 lines of a text artifact (`GET /v1/sessions/{sessionId}/artifacts/{artifactId}/lines`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on `artifact_not_found`, `non_text_artifact`, or transport failure.
+    pub async fn read_artifact_lines(
+        &self,
+        session_id: &SessionId,
+        artifact_id: &ArtifactId,
+        query: ArtifactLinesQuery,
+    ) -> Result<ArtifactLinesPage, ClientError> {
+        self.inner
+            .read_artifact_lines(session_id, artifact_id, query)
+            .await
+    }
+
+    /// Exports a session as Markdown or structured JSON (`GET /v1/sessions/{sessionId}/export`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on `session_not_found`, `invalid_request`, or transport failure.
+    pub async fn export_session(
+        &self,
+        session_id: &SessionId,
+        query: ExportSessionQuery,
+    ) -> Result<ExportedSession, ClientError> {
+        self.inner.export_session(session_id, query).await
+    }
+
+    /// Runs session garbage collection (`POST /v1/sessions/gc`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on I/O, authentication, or transport failure.
+    pub async fn gc_sessions(&self, opts: GcOptions) -> Result<GcReport, ClientError> {
+        self.inner.gc_sessions(opts).await
+    }
+
+    /// Repairs corrupted session JSONL tails or metadata caches (`POST /v1/sessions/repair`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on `session_not_found`, `session_locked`, or transport failure.
+    pub async fn repair_sessions(&self, target: RepairTarget) -> Result<RepairReport, ClientError> {
+        self.inner.repair_sessions(target).await
     }
 
     /// Creates and loads a new session (`POST /v1/sessions`).
@@ -851,6 +957,50 @@ impl RpiClient for Client {
         query: ListSessionsQuery,
     ) -> BoxFuture<'_, Result<ListPage<Session>, ClientError>> {
         self.inner.list_sessions(query)
+    }
+
+    fn resolve_session_prefix<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<ResolveSessionPrefixResponse, ClientError>> {
+        self.inner.resolve_session_prefix(prefix)
+    }
+
+    fn read_artifact_bytes<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        artifact_id: &'a ArtifactId,
+    ) -> BoxFuture<'a, Result<ArtifactBytes, ClientError>> {
+        self.inner.read_artifact_bytes(session_id, artifact_id)
+    }
+
+    fn read_artifact_lines<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        artifact_id: &'a ArtifactId,
+        query: ArtifactLinesQuery,
+    ) -> BoxFuture<'a, Result<ArtifactLinesPage, ClientError>> {
+        self.inner
+            .read_artifact_lines(session_id, artifact_id, query)
+    }
+
+    fn export_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        query: ExportSessionQuery,
+    ) -> BoxFuture<'a, Result<ExportedSession, ClientError>> {
+        self.inner.export_session(session_id, query)
+    }
+
+    fn gc_sessions(&self, opts: GcOptions) -> BoxFuture<'_, Result<GcReport, ClientError>> {
+        self.inner.gc_sessions(opts)
+    }
+
+    fn repair_sessions(
+        &self,
+        target: RepairTarget,
+    ) -> BoxFuture<'_, Result<RepairReport, ClientError>> {
+        self.inner.repair_sessions(target)
     }
 
     fn create_session(

@@ -145,7 +145,14 @@ async fn approval_is_durable_before_display_and_wait_does_not_block_controls() {
             done(),
         ],
     );
-    config.persistence = SessionPersistence::Jsonl(path.clone());
+    let store_root = root.path().join("sessions");
+    let sid = rpi_protocol::SessionId::try_new("ses_approve01").unwrap();
+    let events_path = store_root.join(sid.as_str()).join("events.jsonl");
+    let _ = &path;
+    config.session_id = Some(sid);
+    config.persistence = SessionPersistence::Persisted {
+        store_root: store_root.clone(),
+    };
     let session = runtime.create_session(config).await.unwrap();
     let run = session.submit(input()).await.unwrap();
     let request = pending(&session).await;
@@ -155,7 +162,7 @@ async fn approval_is_durable_before_display_and_wait_does_not_block_controls() {
     );
     assert!(!target.exists());
     assert!(session.tree(false).await.is_ok());
-    let journal = std::fs::read_to_string(&path).unwrap();
+    let journal = std::fs::read_to_string(&events_path).unwrap();
     let records: Vec<Value> = journal
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -168,7 +175,7 @@ async fn approval_is_durable_before_display_and_wait_does_not_block_controls() {
         audit["request"].get("arguments").is_none(),
         "audit references committed arguments"
     );
-    assert!(records.iter().all(|record| record["schema_version"] == 3));
+    assert!(records.iter().all(|record| record["schemaVersion"] == 4));
     let response = ApprovalReply {
         decision: ApprovalDecision::AllowOnce,
         reason: None,
@@ -191,7 +198,9 @@ async fn approval_is_durable_before_display_and_wait_does_not_block_controls() {
                 },
             )
             .await,
-        Err(SessionError::ApprovalConflict(_))
+        Err(SessionError::Store(
+            rpi_harness::StoreError::ApprovalConflict(_)
+        ))
     ));
     assert_eq!(
         session.wait(&run.id).await.unwrap().status,
@@ -199,7 +208,7 @@ async fn approval_is_durable_before_display_and_wait_does_not_block_controls() {
     );
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "created");
     runtime.shutdown().await.unwrap();
-    let records: Vec<Value> = std::fs::read_to_string(path)
+    let records: Vec<Value> = std::fs::read_to_string(&events_path)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -208,7 +217,7 @@ async fn approval_is_durable_before_display_and_wait_does_not_block_controls() {
         .iter()
         .find(|record| record["type"] == "tool_started")
         .unwrap();
-    let auth_seq = started["authorization_seq"]
+    let auth_seq = started["authorizationSeq"]
         .as_str()
         .unwrap()
         .parse::<usize>()
@@ -301,7 +310,14 @@ async fn file_session_grant_reuses_target_without_covering_sibling_or_new_proces
             done(),
         ],
     );
-    config.persistence = SessionPersistence::Jsonl(path.clone());
+    let store_root = root.path().join("sessions");
+    let sid = rpi_protocol::SessionId::try_new("ses_grant").unwrap();
+    let session_dir = store_root.join(sid.as_str());
+    let _ = &path;
+    config.session_id = Some(sid);
+    config.persistence = SessionPersistence::Persisted {
+        store_root: store_root.clone(),
+    };
     let session = runtime.create_session(config).await.unwrap();
     let run = session.submit(input()).await.unwrap();
     let first = pending(&session).await;
@@ -341,7 +357,7 @@ async fn file_session_grant_reuses_target_without_covering_sibling_or_new_proces
                     done(),
                 ],
             ),
-            path,
+            &session_dir,
         )
         .await
         .unwrap();
@@ -690,7 +706,9 @@ async fn pending_requests_and_responses_are_isolated_between_sessions() {
             },
         )
         .await,
-        Err(SessionError::UnknownApproval(_))
+        Err(SessionError::Store(
+            rpi_harness::StoreError::UnknownApproval(_)
+        ))
     ));
     respond(&a, &a_request, ApprovalDecision::AllowOnce).await;
     a.wait(&a_run.id).await.unwrap();

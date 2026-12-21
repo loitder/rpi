@@ -9,15 +9,16 @@ use rpi_ai::{
     stream::AdapterEvent,
 };
 use rpi_client::{
-    Client, ClientError, CloseMode, Endpoint, HttpClient, ListApprovalsQuery, ListItemsQuery,
-    ListRunsQuery, ListSessionsQuery, PageQuery, RpiClient, TreeItems,
+    Client, ClientError, CloseMode, Endpoint, ExportSessionQuery, HttpClient, ListApprovalsQuery,
+    ListItemsQuery, ListRunsQuery, ListSessionsQuery, PageQuery, RpiClient, TreeItems,
 };
 use rpi_protocol::{
     ApprovalDecision, ApprovalReply, CheckoutRequest, CompactSessionRequest, CreateSessionRequest,
-    ErrorCode, ExpandSkillRequest, ForkSessionRequest, Input, OpenSessionRequest,
-    PermissionEffectDto, PermissionModeDto, PermissionsConfigDto, PersistenceMode, PolicyRuleDto,
-    ResyncReason, RunStatus, Sequence, ServerEvent, ServerEventPayload, SessionId, StartRunRequest,
-    Timestamp, UpdateSessionRequest,
+    ErrorCode, ExpandSkillRequest, ExportFormat, ForkSessionRequest, GcOptions, Input,
+    OpenSessionRequest, PermissionEffectDto, PermissionModeDto, PermissionsConfigDto,
+    PolicyRuleDto, RepairTarget, ResyncReason, RunStatus, Sequence, ServerEvent,
+    ServerEventPayload, SessionId, SessionStorage, StartRunRequest, Timestamp,
+    UpdateSessionRequest,
 };
 use rpi_server::{
     AuthConfig, AuthToken, BoundAddr, HttpServer, ListenAddr, ModelProfile, ModelRegistry,
@@ -244,7 +245,7 @@ async fn run_contract_suite(client: Client, workspace: &Path, expected_local: bo
         .create_session(CreateSessionRequest {
             cwd: Some(workspace.display().to_string()),
             title: Some("Equivalence Contract".into()),
-            persistence: Some(PersistenceMode::Jsonl),
+            persistence: Some(SessionStorage::Persisted),
             permissions: Some(PermissionsConfigDto {
                 mode: PermissionModeDto::Auto,
                 rules: vec![PolicyRuleDto {
@@ -447,14 +448,19 @@ async fn run_contract_suite(client: Client, workspace: &Path, expected_local: bo
         .await
         .expect("session_tree omit");
     assert!(!tree_omit.nodes.is_empty());
-    assert!(tree_omit.nodes.iter().all(|n| n.item.is_none()));
+    assert!(tree_omit.nodes.iter().all(|n| n.items.is_empty()));
 
     let tree_include = client
         .session_tree(&session.id, TreeItems::Include)
         .await
         .expect("session_tree include");
     assert_eq!(tree_include.nodes.len(), tree_omit.nodes.len());
-    assert!(tree_include.nodes.iter().all(|n| n.item.is_some()));
+    assert!(
+        tree_include.nodes.iter().all(|n| {
+            n.node_kind == rpi_protocol::TreeNodeKind::ToolResult || !n.items.is_empty()
+        })
+    );
+    assert!(tree_include.nodes.iter().any(|n| !n.items.is_empty()));
 
     // Fork session.
     let forked = client
@@ -478,6 +484,50 @@ async fn run_contract_suite(client: Client, workspace: &Path, expected_local: bo
     assert!(sessions.data.iter().any(|s| s.id == session.id));
     assert!(sessions.data.iter().any(|s| s.id == forked.id));
 
+    // Prefix resolution, export, gc (dry-run), and repair equivalence.
+    let unique_prefix = &session.id.as_str()[..session.id.as_str().len().saturating_sub(1)];
+    let resolved = client
+        .resolve_session_prefix(unique_prefix)
+        .await
+        .expect("resolve_session_prefix");
+    assert_eq!(resolved.session_id, session.id);
+
+    let ambig_err = client
+        .resolve_session_prefix("ses_")
+        .await
+        .expect_err("common prefix must be ambiguous");
+    assert_eq!(ambig_err.known_code(), Some(ErrorCode::AmbiguousPrefix));
+
+    let exported = client
+        .export_session(
+            &session.id,
+            ExportSessionQuery {
+                format: ExportFormat::Markdown,
+                redact: true,
+            },
+        )
+        .await
+        .expect("export_session");
+    assert_eq!(exported.session_id, session.id);
+    assert!(exported.content.contains("Equivalence Contract"));
+
+    let gc_dry = client
+        .gc_sessions(GcOptions {
+            dry_run: true,
+            ..GcOptions::default()
+        })
+        .await
+        .expect("gc_sessions");
+    assert!(gc_dry.dry_run);
+
+    let repair_fork = client
+        .repair_sessions(RepairTarget::One {
+            session_id: forked.id.clone(),
+        })
+        .await
+        .expect("repair_sessions");
+    assert_eq!(repair_fork.scanned, 1);
+
     // Compact session.
     let first_item_id = items_page.data[0].id().clone();
     let last_item_id = items_page.data.last().expect("last item").id().clone();
@@ -487,6 +537,7 @@ async fn run_contract_suite(client: Client, workspace: &Path, expected_local: bo
             CompactSessionRequest {
                 summary: Some("Compacted summary".into()),
                 retained_from_item_id: Some(last_item_id),
+                instructions: None,
             },
         )
         .await

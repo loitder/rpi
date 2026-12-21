@@ -11,7 +11,7 @@ use tokio::{sync::Mutex, task::JoinHandle};
 #[derive(Default)]
 struct Registry {
     sessions: BTreeMap<SessionId, SessionHandle>,
-    tasks: Vec<Arc<SessionTask>>,
+    tasks: BTreeMap<SessionId, Arc<SessionTask>>,
 }
 
 /// Execution host owning every live session task until close or shutdown has joined it.
@@ -85,7 +85,7 @@ impl Runtime {
     /// Creates a new conversation and transfers it to its unique owner task.
     ///
     /// # Errors
-    /// Rejects invalid setup, existing log paths, duplicate identities, or shutdown.
+    /// Rejects invalid setup, existing session directories, duplicate identities, or shutdown.
     pub async fn create_session(
         &self,
         mut options: SessionOptions,
@@ -93,31 +93,35 @@ impl Runtime {
         self.ensure_open()?;
         let source = match std::mem::take(&mut options.persistence) {
             SessionPersistence::Memory => Source::Memory,
-            SessionPersistence::Jsonl(path) => Source::Create(path),
+            SessionPersistence::Draft { store_root } => Source::Draft(store_root),
+            SessionPersistence::Persisted { store_root } => Source::Persisted(store_root),
         };
         let session = Session::build(options, source).await?;
         self.register(session).await
     }
 
-    /// Recovers an existing log before registering its unique owner task.
+    /// Recovers an existing Schema v4 session directory (`<store_root>/<session_id>/`) before
+    /// registering its unique owner task.
     ///
-    /// Uses `path` regardless of the creation destination in `options.persistence`.
+    /// Uses `session_dir` regardless of `options.persistence`.
     ///
     /// # Errors
     /// Rejects locked/corrupt logs, unsafe recovery, invalid setup, or shutdown.
     pub async fn open_session(
         &self,
         options: SessionOptions,
-        path: impl AsRef<Path>,
+        session_dir: impl AsRef<Path>,
     ) -> Result<SessionHandle, RuntimeError> {
         self.ensure_open()?;
-        let session = Session::build(options, Source::Open(path.as_ref().to_owned())).await?;
+        let session =
+            Session::build(options, Source::Open(session_dir.as_ref().to_owned())).await?;
         self.register(session).await
     }
 
-    /// Closes and unloads a registered session, releasing its exclusive log write lock.
+    /// Closes and unloads a registered session, releasing its exclusive log write lock and
+    /// reclaiming its task registry entry.
     ///
-    /// When `force == false` and a run is active, returns `Err(RuntimeError::Session(SessionError::Busy { .. }))`
+    /// When `force == false` and a run is active, returns `Err(RuntimeError::Session(SessionError::Store(StoreError::Busy { .. })))`
     /// without closing or unloading the session.
     ///
     /// # Errors
@@ -146,6 +150,7 @@ impl Runtime {
             .is_some_and(|existing| existing.snapshot().session.status == SessionStatus::Closed)
         {
             registry.sessions.remove(id);
+            registry.tasks.remove(id);
         }
         Ok(())
     }
@@ -182,7 +187,7 @@ impl Runtime {
         let task = Arc::new(SessionTask::default());
         let (handle, join) = session.launch(self.shutdown.clone(), task.clone());
         task.state.lock().await.task = Some(join);
-        registry.tasks.push(task);
+        registry.tasks.insert(id.clone(), task);
         registry.sessions.insert(id, handle.clone());
         Ok(handle)
     }
@@ -230,13 +235,17 @@ impl Runtime {
     /// Reports a task that failed, after all other registered tasks have joined.
     pub async fn shutdown(&self) -> Result<(), RuntimeError> {
         self.shutdown.cancel();
-        let tasks = self.registry.lock().await.tasks.clone();
+        let tasks: Vec<Arc<SessionTask>> =
+            self.registry.lock().await.tasks.values().cloned().collect();
         let mut first = None;
         for task in tasks {
             if let Err(error) = task.join().await {
                 first.get_or_insert(RuntimeError::from(error));
             }
         }
+        let mut registry = self.registry.lock().await;
+        registry.tasks.clear();
+        registry.sessions.clear();
         first.map_or(Ok(()), Err)
     }
 }

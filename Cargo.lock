@@ -1904,6 +1904,7 @@ dependencies = [
  "rpi-ai",
  "rpi-policy",
  "rpi-protocol",
+ "rpi-session",
  "schemars",
  "serde",
  "serde_json",
@@ -1956,6 +1957,7 @@ dependencies = [
  "rpi-harness",
  "rpi-policy",
  "rpi-protocol",
+ "rpi-session",
  "serde",
  "serde_json",
  "sha2",
@@ -1967,6 +1969,18 @@ dependencies = [
  "tower",
  "tracing",
  "utoipa",
+]
+
+[[package]]
+name = "rpi-session"
+version = "0.1.0"
+dependencies = [
+ "rpi-protocol",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

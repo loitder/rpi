@@ -13,8 +13,8 @@ use rpi_client::{
 };
 use rpi_protocol::{
     ApprovalDecision, ApprovalReply, ContentPart, CreateSessionRequest, Input, Item, ItemStatus,
-    PermissionEffectDto, PermissionModeDto, PermissionsConfigDto, PersistenceMode, PolicyRuleDto,
-    RunStatus, StartRunRequest,
+    PermissionEffectDto, PermissionModeDto, PermissionsConfigDto, PolicyRuleDto, RunStatus,
+    SessionStorage, StartRunRequest,
 };
 use rpi_server::{
     AuthConfig, AuthToken, BoundAddr, HttpServer, ListenAddr, ModelProfile, ModelRegistry,
@@ -107,7 +107,7 @@ async fn run_sdk_approval_scenario(client: &Client, workspace: &std::path::Path,
         .create_session(CreateSessionRequest {
             cwd: Some(workspace.display().to_string()),
             title: Some("sdk-approval".into()),
-            persistence: Some(PersistenceMode::Memory),
+            persistence: Some(SessionStorage::Memory),
             permissions: Some(PermissionsConfigDto {
                 mode: PermissionModeDto::Auto,
                 rules: vec![PolicyRuleDto {

@@ -2,13 +2,14 @@
 
 `rpi` 是用 Rust（1.94 / Edition 2024）构建的轻量、可扩展 Coding Agent 引擎与统一控制面服务。本文是全仓常驻工程指南；深入设计与线协议以 `docs/` 为唯一真相源。
 
-## 1. 工作区结构与分层红线（9 Crates）
+## 1. 工作区结构与分层红线（10 Crates）
 
 ```text
-apps/rpi-cli          纯客户端入口（TUI / resume / attach / run / serve / session / doctor）
+apps/rpi-cli          纯客户端入口（TUI / resume / attach / run / serve / daemon / session / doctor）
   └─ crates/rpi-client   官方 Rust SDK 与双传输抽象（LocalClient / HttpClient）
        └─ crates/rpi-server    唯一控制面宿主（ServerHost / ServerCore / bootstrap / axum HTTP+SSE）
-            └─ crates/rpi-harness  多会话 Runtime、JSONL v3 持久化、SessionStore、Skills/MCP/内置工具
+            └─ crates/rpi-harness  多会话 Runtime、Skills/MCP/内置工具、上下文投影与审批屏障
+                 ├─ crates/rpi-session  纯同步会话域与 Schema v4 持久化（SessionLog / ArtifactStore / SessionStore / SessionTree）
                  └─ crates/rpi-agent    内存态 Run → Step 四阶段循环、工具调度、Hooks、队列、提交屏障
                       └─ crates/rpi-ai       OpenAI Chat / Anthropic Messages 流式适配与跨模型转换
 
@@ -19,19 +20,21 @@ apps/rpi-cli          纯客户端入口（TUI / resume / attach / run / serve /
 ```
 
 **依赖红线**：
-- `apps/rpi-cli` 及所有前端**只能**通过 `rpi-client` + `rpi-protocol` 访问控制面（本地宿主装配仅经 `rpi-server::bootstrap`，配置加载与离线诊断经 `rpi-config`），**禁止**直连 `rpi-harness`、`rpi-agent`、`rpi-ai`。
-- **纯注入边界**：全仓只有 `rpi-config` 读写配置文件与环境变量（`$RPI_HOME` / `$RPI_CONFIG` / `${ENV_VAR}`）；`rpi-policy`、`rpi-harness`、`rpi-server` 均不依赖 `toml`、不自动解析配置文件，完全靠注入。
+- `apps/rpi-cli` 及所有前端**只能**通过 `rpi-client` + `rpi-protocol` 访问控制面（本地宿主装配仅经 `rpi-server::bootstrap`，配置加载与离线诊断经 `rpi-config`），**禁止**直连 `rpi-session`、`rpi-harness`、`rpi-agent`、`rpi-ai`。
+- **纯同步存储边界**：`crates/rpi-session` 零 `tokio` / 零 `rpi-ai` / 零 `rpi-agent` / 零 `rpi-policy` / 零 `rpi-config` 依赖，专注目录型 Schema v4 存储（`ses_*/{events.jsonl,meta.json,artifacts/,backups/}`）、无锁查询、前缀解析、分叉、脱敏导出、GC 与修复。
+- **纯注入边界**：全仓只有 `rpi-config` 读写配置文件与环境变量（`$RPI_HOME` / `$RPI_CONFIG` / `${ENV_VAR}`）；`rpi-policy`、`rpi-session`、`rpi-harness`、`rpi-server` 均不依赖 `toml`、不自动解析配置文件，完全靠注入。
 - `rpi-protocol` 保持零运行时与 HTTP 框架依赖；`rpi-policy` 保持零 UI 与零 TOML 依赖。
 
 ## 2. 统一领域模型与词汇
 
 全仓代码、JSONL 日志、OpenAPI 3.1、SDK 与文档严格共用同一套概念与带前缀 ID：
 
-- **`Session (ses_*)` → `Run (run_*)` → `Step (1-based stepIndex)` → `Item (itm_*)`**：
-  - `Session`：长期对话容器与唯一真相源日志（区分 Persisted / Loaded / Subscribed）。
+- **`Session (ses_*)` → `Run (run_*)` → `Step (1-based stepIndex)` → `Item (itm_*)` / `Artifact (art_*)`**：
+  - `Session`：长期对话容器与唯一真相源日志（区分 Persisted / Loaded / Subscribed 与 `memory` / `draft` / `persisted` 存储态；默认 `draft` 延迟落盘至首次 Run，并支持 `draft_ttl` 与 `max_loaded_sessions` LRU 淘汰）。
   - `Run`：一次用户输入触发的异步任务（含 1..N 个 `Step`，有独立 `maxSteps`、取消与审批挂起）。
   - `Step`：一次「模型推理（含步内瞬态重试）→ 工具批次」迭代。
   - `Item`：`user_message` / `assistant_message` / `reasoning` / `tool_call` / `compaction` / `custom`。
+  - `Artifact`：大工具输出或媒体载荷的同会话外置文件（`ses_*/artifacts/art_*`）。
 - **`Approval (apr_*)` & 3 档权限模型**：
   - 全仓统一且仅保留 3 个权限模式：`read_only` / `auto`（默认，联动 OS 沙箱 `workspace-write`） / `full_access`（显式 `Deny` 仍不可绕过）。
   - 规则优先级严格为 **`Deny > Ask > Allow`**；无交互通道时所有 `Ask` 一律 **Fail-Closed 拒绝**（无头模式不伪装成额外权限档位）。
@@ -79,5 +82,6 @@ RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features --lock
 - 架构与核心接口：`docs/architecture.md`
 - 控制面 API 与线协议：`docs/api.md`
 - 权限与审批体系：`docs/permission-approval/README.md`
+- 会话管理架构与存储规范：`docs/session-management/README.md`
 - Rust 代码风格与 API 约定：`.agents/skills/rpi-rust-style/SKILL.md`（写/改/审 Rust 代码时加载）
 - 设计、多阶段协同、TUI 交互与提交清单：`.agents/skills/rpi-workflow/SKILL.md`（架构设计、重构、TUI 调整、文档收敛与提交时加载）

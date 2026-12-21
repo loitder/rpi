@@ -1,33 +1,41 @@
 //! The single owner of a conversation's state, persistence, and execution lifecycle.
 use super::{
     SessionHandle, SessionStatus, SessionView,
-    command::{Command, Reply},
-    identity::{fresh_event_id, fresh_session_id, item_id_for_number, now_utc},
-    input::{input_message, plain_message, validate_and_convert_input},
-    persistence::Storage,
-    record::{Fact, Record, SCHEMA_VERSION},
-    state::SessionState,
+    command::{Command, OpenSessionOverrides, Reply},
+    input::{
+        decode_input_envelope, input_message, plain_message, stored_parts_to_protocol_input,
+        validate_and_store_input,
+    },
 };
 use crate::{
     ContextProjection, PromptSnapshot, SessionError, SessionOptions, WorkspaceOptions, compaction,
     execution::{
-        self, ActiveRun, CommitFact, ContextSnapshot, Environment, Request, RunReport,
-        StepEndReport,
+        self, ActiveRun, CommitFact, CompactionCandidate, ContextSnapshot, Environment, Request,
+        RunReport, StepEndReport,
     },
     options::apply_model_options_patch,
     projection,
-    store::{paginate_items, paginate_runs, paginate_steps},
 };
+use base64::Engine as _;
 use rpi_agent::{AgentContext, AgentMessage, CancellationToken, LoopOutcome, ToolResultStage};
 use rpi_ai::{
     AssistantContent, Client, Message, Model, RequestOptions, StopReason, ToolResultMessage,
+    UserContent, message::ReplayMetadata,
 };
 use rpi_protocol::{
-    ApiErrorBody, ApprovalOutcome, ExpandSkillResponse, IncompleteDetails, IncompleteReason, Input,
-    InputDelivery, Item, ItemId, RecoverySummary, ResourceEntry, Run, RunId, RunStatus, Sequence,
-    ServerEvent, ServerEventPayload, Session as ProtocolSession, SessionCloseReason,
-    SessionModelRef, SessionResources, StepFinishReason, StepStatus, StepSummary, ToolDeclaration,
-    ToolOrigin, UpdateSessionRequest, Usage,
+    ApiErrorBody, ApprovalOutcome, ContextTrigger, ExpandSkillResponse, IncompleteDetails,
+    IncompleteReason, Input, InputDelivery, Item, ItemId, PageQuery, RecoverySummary,
+    ResourceEntry, Run, RunId, RunStatus, Sequence, ServerEvent, ServerEventPayload,
+    Session as ProtocolSession, SessionCloseReason, SessionId, SessionModelRef, SessionResources,
+    SessionStorage, StepFinishReason, StepStatus, StepSummary, Timestamp, TitleSource,
+    ToolDeclaration, ToolOrigin, UpdateSessionRequest, Usage,
+};
+use rpi_session::{
+    ArchiveUpdate, ArtifactStore, AssistantBlock, AssistantNode, CompactionNode,
+    CreateSessionOptions, HistoryNode, InputQueuedEvent, LiveSessionOverlay, LogEvent, ModelOrigin,
+    NodeKind, RunAcceptedEvent, RunQuery, SessionLog, SessionMetadataPatch, SessionState,
+    StepCompletedEvent, StoreError, StoredPart, TitleUpdate, ToolResultNode, ToolSettledEvent,
+    UserNode, WorkingSet, fresh_event_id, item_id_for_number,
 };
 use std::{
     collections::BTreeMap,
@@ -41,14 +49,15 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 pub(crate) enum Source {
     Memory,
-    Create(PathBuf),
+    Draft(PathBuf),
+    Persisted(PathBuf),
     Open(PathBuf),
 }
 
 pub(crate) struct Session {
-    pub(super) state: SessionState,
+    log: Option<SessionLog>,
+    artifacts: ArtifactStore,
     pub(super) approvals: super::approval::Approvals,
-    log: Storage,
     fault: Option<String>,
     pub(super) settings: WorkspaceOptions,
     pub(super) resources: PromptSnapshot,
@@ -74,11 +83,11 @@ pub(crate) struct Session {
     display_tx: broadcast::Sender<ServerEventPayload>,
     display: broadcast::Receiver<ServerEventPayload>,
     #[cfg(test)]
-    fail_at: Option<u64>,
+    pub(super) fail_at: Option<u64>,
     #[cfg(test)]
-    fail_after_write_at: Option<u64>,
+    pub(super) fail_after_write_at: Option<u64>,
     #[cfg(test)]
-    crash_after: Option<u64>,
+    pub(super) crash_after: Option<u64>,
 }
 
 impl Session {
@@ -133,32 +142,39 @@ impl Session {
             id: options.model.key.id.clone(),
             provider: Some(options.model.key.provider.clone()),
         };
-        let initial_title = options.title.clone();
-        let initial_metadata = options.metadata.clone();
-        let initial_parent = options.parent_session_id.clone();
-        let (state, log, truncated_tail_bytes) = tokio::task::spawn_blocking(move || {
-            Self::load(
-                &source,
-                &cwd,
-                model_ref,
-                initial_title,
-                initial_metadata,
-                initial_parent,
-            )
-        })
-        .await
-        .map_err(task_error)??;
+        let create_opts = CreateSessionOptions {
+            session_id: options.session_id.clone(),
+            cwd: cwd.clone(),
+            workspace: None,
+            model: model_ref,
+            origin: options.origin.clone(),
+            title: options.title.clone(),
+            metadata: options.metadata.clone(),
+            memory_artifact_limit_bytes: None,
+        };
+        let (log, recovered) =
+            tokio::task::spawn_blocking(move || Self::load_log(source, &cwd, create_opts))
+                .await
+                .map_err(task_error)??;
 
+        let artifacts = log.artifacts();
+        let state = log.state();
         let item_id_seq = Arc::new(AtomicU64::new(state.next_item_num()));
-        let initial_session =
-            state.session_snapshot(true, SessionStatus::Idle, Some(Sequence::ZERO), None);
+        let initial_session = state.session_snapshot(LiveSessionOverlay {
+            loaded: true,
+            storage: log.storage(),
+            status: SessionStatus::Idle,
+            event_seq: Some(Sequence::ZERO),
+            active_subscribers: 0,
+            last_error: None,
+        });
         let initial = SessionView {
             session: initial_session,
             items: state.active_items(),
             pending_approvals: Vec::new(),
-            head_item_id: state.head_item_id(),
+            head_item_id: state.tree().head().cloned(),
             latest_run: state.latest_run(false),
-            recovered: None,
+            recovered: recovered.clone(),
         };
         let (snapshots, _) = watch::channel(initial);
         let (events, _) = broadcast::channel(256);
@@ -168,12 +184,12 @@ impl Session {
             options.approval,
             registry,
             policy_snapshot,
-            state.session_id.as_str(),
+            state.session_id().as_str(),
         );
-        let mut session = Self {
-            state,
+        let session = Self {
+            log: Some(log),
+            artifacts,
             approvals,
-            log,
             fault: None,
             settings: options.workspace,
             resources,
@@ -187,7 +203,7 @@ impl Session {
             item_id_seq,
             current_step_retries: 0,
             pending_failed_step: None,
-            recovered: None,
+            recovered,
             revision: 0,
             event_seq: Sequence::ZERO,
             closing: false,
@@ -210,97 +226,52 @@ impl Session {
             #[cfg(test)]
             crash_after: None,
         };
-        session.recover(truncated_tail_bytes).await?;
         session.publish();
         Ok(session)
     }
 
-    fn load(
-        source: &Source,
+    fn load_log(
+        source: Source,
         cwd: &Path,
-        model: SessionModelRef,
-        title: Option<String>,
-        metadata: BTreeMap<String, String>,
-        parent_session_id: Option<rpi_protocol::SessionId>,
-    ) -> Result<(SessionState, Storage, u64), SessionError> {
-        let (mut log, loaded) = match source {
-            Source::Memory => (Storage::Memory, None),
-            Source::Create(path) => (Storage::create(path)?, None),
-            Source::Open(path) => {
-                let (log, loaded) = Storage::open(path)?;
-                (log, Some(loaded))
+        create_opts: CreateSessionOptions,
+    ) -> Result<(SessionLog, Option<RecoverySummary>), SessionError> {
+        match source {
+            Source::Memory => Ok((SessionLog::create_memory(create_opts)?, None)),
+            Source::Draft(store_root) => {
+                Ok((SessionLog::create_draft(store_root, create_opts)?, None))
             }
-        };
-        let mut state = SessionState::new(fresh_session_id(), cwd.to_path_buf(), model.clone());
-        let mut truncated_tail_bytes = 0;
-        if let Some(loaded) = loaded {
-            for record in loaded.records {
-                if record.record_seq.value() == 1 {
-                    match &record.body {
-                        Fact::Header { cwd: stored, .. } if stored == cwd => {}
-                        Fact::Header { .. } => {
-                            return Err(SessionError::Invalid(
-                                "session cwd differs from saved cwd".into(),
-                            ));
-                        }
-                        _ => {
-                            return Err(SessionError::Corrupt {
-                                record_seq: 1,
-                                reason: "missing session header".into(),
-                            });
-                        }
-                    }
+            Source::Persisted(store_root) => {
+                Ok((SessionLog::create_persisted(store_root, create_opts)?, None))
+            }
+            Source::Open(session_dir) => {
+                let opened = SessionLog::open(&session_dir)?;
+                let expected_cwd = cwd.to_string_lossy();
+                if opened.log.state().cwd() != expected_cwd.as_ref() {
+                    let _ = opened.log.close();
+                    return Err(SessionError::Invalid(
+                        "session cwd differs from saved cwd".into(),
+                    ));
                 }
-                state
-                    .validate(&record.body)
-                    .map_err(|error| SessionError::Corrupt {
-                        record_seq: record.record_seq.value(),
-                        reason: error.to_string(),
-                    })?;
-                state.record_seq = record.record_seq;
-                state.apply(record.body, record.timestamp);
+                Ok((opened.log, opened.recovery))
             }
-            if state.record_seq == Sequence::ZERO {
-                return Err(SessionError::Corrupt {
-                    record_seq: 1,
-                    reason: "missing complete session header".into(),
-                });
-            }
-            truncated_tail_bytes = log.repair_tail(loaded.tail)?;
-        } else {
-            if let Source::Create(path) = source {
-                state.session_id = path
-                    .file_stem()
-                    .and_then(|value| value.to_str())
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or_else(fresh_session_id);
-            }
-            let created_at = now_utc();
-            let body = Fact::Header {
-                session_id: state.session_id.clone(),
-                cwd: cwd.into(),
-                model,
-                title,
-                metadata,
-                parent_session_id,
-                created_at: created_at.clone(),
-            };
-            state.validate(&body)?;
-            log.append(&Record {
-                schema_version: SCHEMA_VERSION,
-                record_seq: Sequence::new(1),
-                timestamp: created_at.clone(),
-                body: body.clone(),
-            })?;
-            log.sync_parent()?;
-            state.record_seq = Sequence::new(1);
-            state.apply(body, created_at);
         }
-        Ok((state, log, truncated_tail_bytes))
     }
 
-    pub(crate) fn id(&self) -> &rpi_protocol::SessionId {
-        &self.state.session_id
+    pub(super) fn state(&self) -> &SessionState {
+        self.log
+            .as_ref()
+            .expect("session log present while session is alive")
+            .state()
+    }
+
+    fn storage(&self) -> SessionStorage {
+        self.log
+            .as_ref()
+            .map_or(SessionStorage::Memory, SessionLog::storage)
+    }
+
+    pub(crate) fn id(&self) -> &SessionId {
+        self.state().session_id()
     }
 
     pub fn launch(
@@ -313,7 +284,8 @@ impl Session {
     ) {
         let (commands, receive) = mpsc::channel(128);
         let handle = SessionHandle {
-            session_id: self.state.session_id.clone(),
+            session_id: self.state().session_id().clone(),
+            artifacts: self.artifacts.clone(),
             commands,
             snapshot: self.snapshots.subscribe(),
             events: self.events.clone(),
@@ -347,7 +319,7 @@ impl Session {
         if let Some(reason) = &self.fault {
             return Err(SessionError::Faulted(reason.clone()));
         }
-        if self.closed {
+        if self.closed || self.log.is_none() {
             return Err(SessionError::Closed);
         }
         Ok(())
@@ -356,12 +328,12 @@ impl Session {
     pub(super) fn check_run(&self, run_id: &RunId) -> Result<(), SessionError> {
         self.check()?;
         if self.active.as_ref().map(|active| &active.id) != Some(run_id)
-            || self.state.active.as_ref() != Some(run_id)
+            || self.state().active_run_id() != Some(run_id)
         {
-            return Err(SessionError::StaleRun {
+            return Err(SessionError::Store(StoreError::StaleRun {
                 expected: self.active.as_ref().map(|active| active.id.clone()),
                 actual: run_id.clone(),
-            });
+            }));
         }
         Ok(())
     }
@@ -394,16 +366,18 @@ impl Session {
                 .as_ref()
                 .map(|msg| SessionError::Faulted(msg.clone()).to_api_error())
         });
-        self.state.session_snapshot(
-            !self.closed,
-            self.status(),
-            Some(self.event_seq),
+        self.state().session_snapshot(LiveSessionOverlay {
+            loaded: !self.closed,
+            storage: self.storage(),
+            status: self.status(),
+            event_seq: Some(self.event_seq),
+            active_subscribers: 0,
             last_error,
-        )
+        })
     }
 
-    fn projection(&self) -> ContextProjection {
-        let mut projection = self.state.projection();
+    fn projection(&self) -> Result<ContextProjection, SessionError> {
+        let mut projection = projection::project_state(self.state(), &self.artifacts)?;
         projection.system_prompt = self.environment.context.system_prompt().map(str::to_owned);
         projection.tools = self
             .environment
@@ -413,7 +387,7 @@ impl Session {
             .map(|tool| tool.declaration().clone())
             .collect();
         projection.instructions = self.resources.sources.clone();
-        projection
+        Ok(projection)
     }
 
     fn resources_view(&self) -> SessionResources {
@@ -453,21 +427,23 @@ impl Session {
     fn snapshot(&self) -> SessionView {
         SessionView {
             session: self.session_snapshot(),
-            items: self.state.active_items(),
+            items: self.state().active_items(),
             pending_approvals: self
                 .approvals
                 .pending
                 .values()
                 .map(|pending| pending.request.clone())
                 .collect(),
-            head_item_id: self.state.head_item_id(),
-            latest_run: self.state.latest_run(self.is_cancelling()),
+            head_item_id: self.state().tree().head().cloned(),
+            latest_run: self.state().latest_run(self.is_cancelling()),
             recovered: self.recovered.clone(),
         }
     }
 
     pub(super) fn publish(&self) {
-        self.snapshots.send_replace(self.snapshot());
+        if self.log.is_some() {
+            self.snapshots.send_replace(self.snapshot());
+        }
     }
 
     pub(super) fn emit(&mut self, payload: ServerEventPayload) {
@@ -475,10 +451,10 @@ impl Session {
         self.publish();
         let _ = self.events.send(ServerEvent::new(
             fresh_event_id(),
-            now_utc(),
-            self.state.session_id.clone(),
+            Timestamp::now_utc(),
+            self.state().session_id().clone(),
             self.event_seq,
-            self.state.record_seq,
+            self.state().record_seq(),
             payload,
         ));
     }
@@ -490,73 +466,71 @@ impl Session {
         });
     }
 
-    pub(super) async fn commit(&mut self, body: Fact) -> Result<Sequence, SessionError> {
+    pub(super) async fn commit(&mut self, event: LogEvent) -> Result<Sequence, SessionError> {
         self.check()?;
-        self.state.validate(&body)?;
-        let seq = self
-            .state
-            .record_seq
+        self.state().validate(&event)?;
+        let _seq = self
+            .state()
+            .record_seq()
             .checked_next()
             .ok_or_else(|| SessionError::Invalid("record sequence exhausted".into()))?;
         #[cfg(test)]
-        if self.fail_at == Some(seq.value()) {
+        if self.fail_at == Some(_seq.value()) {
             self.fault = Some("injected commit failure".into());
             self.publish();
-            return self.check().map(|()| seq);
+            return self.check().map(|()| _seq);
         }
-        let timestamp = now_utc();
-        let record = Record {
-            schema_version: SCHEMA_VERSION,
-            record_seq: seq,
-            timestamp: timestamp.clone(),
-            body,
-        };
-        let result = if matches!(self.log, Storage::Memory) {
-            Ok(())
+        let bumps_revision = matches!(
+            event,
+            LogEvent::HistoryNode { .. } | LogEvent::BranchSelected { .. }
+        );
+        let commit_result = if self.storage() == SessionStorage::Memory {
+            self.log
+                .as_mut()
+                .expect("session log present")
+                .commit(event)
+                .map_err(SessionError::from)
         } else {
-            let mut log = std::mem::replace(&mut self.log, Storage::Memory);
-            let record = record.clone();
+            let mut log = self.log.take().expect("session log present");
             match tokio::task::spawn_blocking(move || {
-                let result = log.append(&record);
+                let result = log.commit(event);
                 (log, result)
             })
             .await
             {
                 Ok((log, result)) => {
-                    self.log = log;
-                    result
+                    self.log = Some(log);
+                    result.map_err(SessionError::from)
                 }
                 Err(error) => Err(task_error(error)),
             }
         };
-        if let Err(error) = result {
-            self.fault.get_or_insert_with(|| error.to_string());
-            self.publish();
-            return Err(error);
-        }
+        let committed = match commit_result {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                self.fault.get_or_insert_with(|| error.to_string());
+                self.publish();
+                return Err(error);
+            }
+        };
         #[cfg(test)]
-        if self.fail_after_write_at == Some(seq.value()) {
+        if self.fail_after_write_at == Some(committed.record_seq.value()) {
             self.fault = Some("injected uncertain synchronization result".into());
             self.publish();
-            return self.check().map(|()| seq);
+            return self.check().map(|()| committed.record_seq);
         }
-        if matches!(
-            record.body,
-            Fact::Entry { .. } | Fact::BranchSelected { .. }
-        ) {
+        if bumps_revision {
             self.revision = self
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| SessionError::Invalid("context revision exhausted".into()))?;
         }
-        self.state.record_seq = seq;
-        self.state.apply(record.body, timestamp);
         self.publish();
         #[cfg(test)]
-        if self.crash_after == Some(seq.value()) {
+        if self.crash_after == Some(committed.record_seq.value()) {
             std::process::exit(99);
         }
-        Ok(seq)
+        Ok(committed.record_seq)
     }
 
     pub(super) async fn append_message(
@@ -564,113 +538,203 @@ impl Session {
         message: AgentMessage,
         preallocated_item_ids: &[ItemId],
         tool_origins: BTreeMap<String, ToolOrigin>,
-    ) -> Result<crate::SessionEntry, SessionError> {
-        let item_seq = self.item_id_seq.clone();
-        let fact = self.state.message_fact(
-            message,
-            preallocated_item_ids,
-            tool_origins,
-            now_utc(),
-            || {
-                let n = item_seq.fetch_add(1, Ordering::SeqCst);
-                item_id_for_number(n)
-            },
-        )?;
-        let Fact::Entry { ref entry } = fact else {
-            unreachable!("message_fact always produces Fact::Entry");
-        };
-        let entry_clone = entry.clone();
-        self.commit(fact).await?;
-        Ok(entry_clone)
+    ) -> Result<HistoryNode, SessionError> {
+        let node = self.build_history_node(message, preallocated_item_ids, tool_origins)?;
+        self.commit(LogEvent::HistoryNode { node: node.clone() })
+            .await?;
+        Ok(node)
     }
 
-    async fn recover(&mut self, truncated_tail_bytes: u64) -> Result<(), SessionError> {
-        let mut interrupted_runs = 0;
-        let mut expired_approvals = 0;
-        if let Some(run_id) = self.state.active.clone() {
-            interrupted_runs = 1;
-            let pending: Vec<_> = self.state.pending_approvals.values().cloned().collect();
-            for request in pending {
-                let entry_id = self
-                    .state
-                    .approval_entry_id(&request.id)
+    fn build_history_node(
+        &self,
+        message: AgentMessage,
+        preallocated_item_ids: &[ItemId],
+        tool_origins: BTreeMap<String, ToolOrigin>,
+    ) -> Result<HistoryNode, SessionError> {
+        let parent_id = self.state().tree().head().cloned();
+        let run_id = self.state().active_run_id().cloned();
+        let step_index = run_id
+            .as_ref()
+            .and_then(|rid| self.state().current_step_index(rid));
+        let created_at = Timestamp::now_utc();
+
+        match decode_input_envelope(message)? {
+            Ok(decoded) => {
+                let id = preallocated_item_ids
+                    .first()
                     .cloned()
-                    .unwrap_or_else(|| request.item_id.clone());
-                self.commit(Fact::PermissionDecided {
-                    run_id: run_id.clone(),
-                    entry_id,
-                    item_id: request.item_id,
-                    call_id: request.call_id,
-                    approval_id: Some(request.id),
-                    outcome: ApprovalOutcome::Expired,
-                    reason: "approval expired during recovery".into(),
-                    origin: request.origin,
-                    rule_id: request.rule_id,
-                    scope: None,
+                    .unwrap_or_else(|| self.next_item_id());
+                Ok(HistoryNode {
+                    id,
+                    parent_id,
+                    run_id,
+                    step_index,
+                    created_at,
+                    kind: NodeKind::User(UserNode {
+                        delivery: decoded.delivery,
+                        parts: decoded.parts,
+                        input_id: Some(decoded.input_id),
+                        skill: None,
+                        env_delta: None,
+                    }),
                 })
-                .await?;
-                expired_approvals += 1;
             }
-            for call_id in projection::pending_calls(&self.state.projection().messages)? {
-                let started = self.state.was_started(&run_id, &call_id);
-                let content = if started {
-                    "interrupted execution: tool side effects are unknown; this call was not replayed"
-                } else {
-                    "interrupted before tool execution; tool was not executed; this call was not replayed"
-                };
-                let result = self
-                    .state
-                    .tools
-                    .get(&(run_id.clone(), call_id.clone()))
+            Err(AgentMessage::Model(Message::User(user))) => {
+                let mut parts = Vec::with_capacity(user.content.len());
+                for part in user.content {
+                    match part {
+                        UserContent::Text(text) => parts.push(StoredPart::Text { text }),
+                        UserContent::Image { mime_type, data } => {
+                            let raw = base64::engine::general_purpose::STANDARD
+                                .decode(data.trim())
+                                .map_err(|err| {
+                                    SessionError::InvalidInput(format!(
+                                        "invalid base64 image payload: {err}"
+                                    ))
+                                })?;
+                            let art = self.artifacts.write_image(&mime_type, &raw)?;
+                            parts.push(StoredPart::Image {
+                                artifact_id: art.id,
+                                media_type: art.media_type,
+                                bytes: art.bytes,
+                            });
+                        }
+                    }
+                }
+                let id = preallocated_item_ids
+                    .first()
                     .cloned()
-                    .unwrap_or(ToolResultMessage {
-                        tool_call_id: call_id,
-                        content: content.into(),
-                        is_error: true,
-                    });
-                self.append_message(Message::ToolResult(result).into(), &[], BTreeMap::new())
-                    .await?;
+                    .unwrap_or_else(|| self.next_item_id());
+                Ok(HistoryNode {
+                    id,
+                    parent_id,
+                    run_id,
+                    step_index,
+                    created_at,
+                    kind: NodeKind::User(UserNode {
+                        delivery: InputDelivery::Prompt,
+                        parts,
+                        input_id: None,
+                        skill: None,
+                        env_delta: None,
+                    }),
+                })
             }
-            for mut step in self.state.unsettled_steps(&run_id) {
-                step.status = StepStatus::Cancelled;
-                step.finish_reason = Some(StepFinishReason::Cancelled);
-                step.completed_at = Some(now_utc());
-                self.commit(Fact::StepCompleted { summary: step }).await?;
+            Err(AgentMessage::Model(Message::Assistant(assistant))) => {
+                let mut blocks = Vec::with_capacity(assistant.content.len());
+                let mut item_ids = Vec::with_capacity(assistant.content.len());
+                for (idx, block) in assistant.content.into_iter().enumerate() {
+                    let item_id = preallocated_item_ids
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| self.next_item_id());
+                    item_ids.push(item_id);
+                    let stored_block = match block {
+                        AssistantContent::Text(text) => AssistantBlock::Text { text },
+                        AssistantContent::Thinking(thinking) => AssistantBlock::Thinking {
+                            thinking: thinking.text,
+                            signature: match thinking.replay {
+                                Some(ReplayMetadata::AnthropicSignature(sig)) => Some(sig),
+                                _ => None,
+                            },
+                        },
+                        AssistantContent::RedactedThinking(replay) => {
+                            let data = match replay {
+                                ReplayMetadata::AnthropicRedacted(data)
+                                | ReplayMetadata::AnthropicSignature(data) => data,
+                            };
+                            AssistantBlock::RedactedThinking { data }
+                        }
+                        AssistantContent::ToolCall(call) => AssistantBlock::ToolCall {
+                            id: call.id,
+                            name: call.name,
+                            arguments: serde_json::Value::Object(call.arguments),
+                        },
+                    };
+                    blocks.push(stored_block);
+                }
+                let id = item_ids
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| self.next_item_id());
+                let origin = ModelOrigin {
+                    provider: assistant.origin.provider,
+                    api: projection::api_kind_to_str(assistant.origin.api).to_owned(),
+                    model: assistant.origin.model,
+                    endpoint: (!assistant.origin.endpoint.is_empty())
+                        .then_some(assistant.origin.endpoint),
+                };
+                Ok(HistoryNode {
+                    id,
+                    parent_id,
+                    run_id,
+                    step_index,
+                    created_at,
+                    kind: NodeKind::Assistant(AssistantNode {
+                        origin,
+                        content: blocks,
+                        tool_origins,
+                        item_ids,
+                    }),
+                })
             }
-            let run_state = self
-                .state
-                .runs
-                .get(&run_id)
-                .cloned()
-                .expect("active run exists");
-            let settled_run = Run {
-                id: run_id,
-                session_id: self.state.session_id.clone(),
-                status: RunStatus::Incomplete,
-                max_steps: run_state.max_steps,
-                step_count: run_state.step_count,
-                current_step_index: None,
-                required_action: None,
-                output_text: None,
-                incomplete_details: Some(IncompleteDetails {
-                    reason: IncompleteReason::Interrupted,
-                }),
-                error: None,
-                usage: run_state.usage,
-                created_at: run_state.created_at,
-                started_at: run_state.started_at,
-                completed_at: Some(now_utc()),
-            };
-            self.commit(Fact::RunSettled { run: settled_run }).await?;
+            Err(AgentMessage::Model(Message::ToolResult(result))) => {
+                let id = preallocated_item_ids
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| self.next_item_id());
+                let call_state = run_id.as_ref().and_then(|rid| {
+                    self.state()
+                        .latest_tool_call_state(rid, &result.tool_call_id)
+                });
+                let settled = run_id
+                    .as_ref()
+                    .and_then(|rid| self.state().settled_tool(rid, &result.tool_call_id));
+                let tool_name = call_state
+                    .map(|rec| rec.tool_name.clone())
+                    .unwrap_or_else(|| "unknown".into());
+                let origin = call_state
+                    .map(|rec| rec.origin.clone())
+                    .unwrap_or(ToolOrigin::Dynamic);
+                let artifact_id = settled
+                    .and_then(|s| s.artifact_id.clone())
+                    .or_else(|| call_state.and_then(|rec| rec.artifact_id.clone()));
+                let details = settled
+                    .and_then(|s| s.details.clone())
+                    .or_else(|| call_state.and_then(|rec| rec.details.clone()));
+                let approval_id = call_state.and_then(|rec| rec.approval_id.clone());
+                let approval_outcome = call_state.and_then(|rec| rec.approval_outcome);
+                Ok(HistoryNode {
+                    id,
+                    parent_id,
+                    run_id,
+                    step_index,
+                    created_at,
+                    kind: NodeKind::ToolResult(ToolResultNode {
+                        call_id: result.tool_call_id,
+                        tool_name,
+                        origin,
+                        content: result.content,
+                        is_error: result.is_error,
+                        truncated: false,
+                        artifact_id,
+                        original_bytes: None,
+                        original_lines: None,
+                        target_path: None,
+                        details,
+                        approval_id,
+                        approval_outcome,
+                        discovered_instructions: Vec::new(),
+                    }),
+                })
+            }
+            Err(AgentMessage::Custom { kind, .. }) => Err(SessionError::Invalid(format!(
+                "unsupported custom message kind `{kind}` for history node"
+            ))),
+            Err(_) => Err(SessionError::Invalid(
+                "unsupported agent message variant for history node".into(),
+            )),
         }
-        if truncated_tail_bytes > 0 || interrupted_runs > 0 || expired_approvals > 0 {
-            self.recovered = Some(RecoverySummary {
-                truncated_tail_bytes,
-                interrupted_runs,
-                expired_approvals,
-            });
-        }
-        Ok(())
     }
 
     async fn serve(
@@ -748,12 +812,33 @@ impl Session {
                 SessionCloseReason::ClientClosed
             }
         });
-        // Writer ownership ends before publishing Closed or acknowledging close.
-        self.log = Storage::Memory;
+        let session_id = self.state().session_id().clone();
+        let final_record_seq = self.state().record_seq();
+        let mut final_view = self.snapshot();
+        // Writer ownership ends and final meta.json flushes BEFORE publishing Closed or acknowledging close.
+        if let Some(log) = self.log.take() {
+            if log.storage() == SessionStorage::Persisted {
+                let _ = tokio::task::spawn_blocking(move || log.close()).await;
+            } else {
+                let _ = log.close();
+            }
+        }
         self.closed = true;
-        self.emit(ServerEventPayload::SessionClosed {
-            reason: close_reason,
-        });
+        self.event_seq = Sequence::new(self.event_seq.value().saturating_add(1));
+        final_view.session.loaded = false;
+        final_view.session.status = SessionStatus::Closed;
+        final_view.session.event_seq = Some(self.event_seq);
+        self.snapshots.send_replace(final_view);
+        let _ = self.events.send(ServerEvent::new(
+            fresh_event_id(),
+            Timestamp::now_utc(),
+            session_id,
+            self.event_seq,
+            final_record_seq,
+            ServerEventPayload::SessionClosed {
+                reason: close_reason,
+            },
+        ));
         for reply in self.closing_replies {
             let _ = reply.send(Ok(()));
         }
@@ -788,16 +873,18 @@ impl Session {
         self.active
             .as_ref()
             .filter(|active| &active.id == run_id)
-            .ok_or_else(|| SessionError::StaleRun {
-                expected: self.active.as_ref().map(|active| active.id.clone()),
-                actual: run_id.clone(),
+            .ok_or_else(|| {
+                SessionError::Store(StoreError::StaleRun {
+                    expected: self.active.as_ref().map(|active| active.id.clone()),
+                    actual: run_id.clone(),
+                })
             })
     }
 
     pub(super) fn busy_error(&self) -> SessionError {
-        SessionError::Busy {
+        SessionError::Store(StoreError::Busy {
             active_run_id: self.active.as_ref().map(|active| active.id.clone()),
-        }
+        })
     }
 
     async fn command(&mut self, command: Command) {
@@ -811,13 +898,13 @@ impl Session {
                 let _ = reply.send(result);
             }
             Command::Approvals { status, reply } => {
-                let _ = reply.send(Ok(self.state.approvals_list(status)));
+                let _ = reply.send(Ok(self.state().approvals_list(status)));
             }
             Command::Approval { approval_id, reply } => {
                 let result = self
-                    .state
+                    .state()
                     .approval_by_id(&approval_id)
-                    .ok_or(SessionError::UnknownApproval(approval_id));
+                    .ok_or_else(|| SessionError::Store(StoreError::UnknownApproval(approval_id)));
                 let _ = reply.send(result);
             }
             Command::Submit {
@@ -836,7 +923,7 @@ impl Session {
                 let _ = reply.send(result);
             }
             Command::Wait { run_id, reply } => {
-                if let Some(run) = self.state.settled_run(&run_id) {
+                if let Some(run) = self.state().settled_run(&run_id) {
                     let _ = reply.send(Ok(run.clone()));
                 } else if self
                     .active
@@ -849,14 +936,14 @@ impl Session {
                 } else if let Some(error) = self.errors.get(&run_id) {
                     let _ = reply.send(Err(SessionError::RunFailed(error.clone())));
                 } else {
-                    let _ = reply.send(Err(SessionError::UnknownRun(run_id)));
+                    let _ = reply.send(Err(SessionError::Store(StoreError::UnknownRun(run_id))));
                 }
             }
             Command::Run { run_id, reply } => {
                 let result = self
-                    .state
+                    .state()
                     .run_snapshot(&run_id, self.is_cancelling())
-                    .ok_or(SessionError::UnknownRun(run_id));
+                    .ok_or_else(|| SessionError::Store(StoreError::UnknownRun(run_id)));
                 let _ = reply.send(result);
             }
             Command::Runs {
@@ -865,8 +952,17 @@ impl Session {
                 limit,
                 reply,
             } => {
-                let runs = self.state.all_runs(order, self.is_cancelling());
-                let result = paginate_runs(runs, cursor.as_deref(), limit, self.state.record_seq);
+                let result = self
+                    .state()
+                    .query_runs_with_cancelling(
+                        RunQuery {
+                            order,
+                            cursor,
+                            limit,
+                        },
+                        self.is_cancelling(),
+                    )
+                    .map_err(SessionError::from);
                 let _ = reply.send(result);
             }
             Command::Steps {
@@ -875,21 +971,21 @@ impl Session {
                 limit,
                 reply,
             } => {
-                let result = self.state.run_steps(&run_id).and_then(|steps| {
-                    paginate_steps(steps, cursor.as_deref(), limit, self.state.record_seq)
-                });
+                let result = self
+                    .state()
+                    .query_steps(&run_id, PageQuery { cursor, limit })
+                    .map_err(SessionError::from);
                 let _ = reply.send(result);
             }
             Command::Items { query, reply } => {
-                let result =
-                    paginate_items(self.state.active_items(), query, self.state.record_seq);
+                let result = self.state().query_items(query).map_err(SessionError::from);
                 let _ = reply.send(result);
             }
             Command::Error { run_id, reply } => {
-                let result = if self.state.has_run(&run_id) {
+                let result = if self.state().has_run(&run_id) {
                     Ok(self.errors.get(&run_id).cloned())
                 } else {
-                    Err(SessionError::UnknownRun(run_id))
+                    Err(SessionError::Store(StoreError::UnknownRun(run_id)))
                 };
                 let _ = reply.send(result);
             }
@@ -916,9 +1012,9 @@ impl Session {
                     self.emit_session_updated();
                 }
                 let response = result.and_then(|()| {
-                    self.state
+                    self.state()
                         .run_snapshot(&run_id, self.is_cancelling())
-                        .ok_or(SessionError::UnknownRun(run_id))
+                        .ok_or_else(|| SessionError::Store(StoreError::UnknownRun(run_id)))
                 });
                 let _ = reply.send(response);
             }
@@ -926,13 +1022,19 @@ impl Session {
                 include_items,
                 reply,
             } => {
-                let _ = reply.send(Ok(self.state.tree_view(include_items)));
+                let _ = reply.send(Ok(self.state().tree_view(include_items)));
             }
             Command::Projection { reply } => {
-                let _ = reply.send(Ok(self.projection()));
+                let _ = reply.send(self.projection());
             }
             Command::Pending { reply } => {
-                let _ = reply.send(Ok(self.state.unconsumed_inputs()));
+                let pending = self
+                    .state()
+                    .unconsumed_inputs()
+                    .into_iter()
+                    .map(|queued| stored_parts_to_protocol_input(&queued.parts))
+                    .collect();
+                let _ = reply.send(Ok(pending));
             }
             Command::Resources { reply } => {
                 let _ = reply.send(Ok(self.resources_view()));
@@ -992,26 +1094,31 @@ impl Session {
                 let result = self.update_metadata(patch, model_switch).await;
                 let _ = reply.send(result);
             }
+            Command::ApplyOpenOverrides { overrides, reply } => {
+                let result = self.apply_open_overrides(overrides).await;
+                let _ = reply.send(result);
+            }
             Command::Checkout { item_id, reply } => {
                 let result = if self.active.is_some() {
                     Err(self.busy_error())
                 } else {
-                    match self.state.resolve_boundary_entry(item_id.as_ref(), false) {
-                        Ok(target_entry) => self
-                            .commit(Fact::BranchSelected {
-                                head_entry_id: target_entry,
+                    match self.state().resolve_boundary_node(item_id.as_ref(), false) {
+                        Ok(target_node) => self
+                            .commit(LogEvent::BranchSelected {
+                                head_node_id: target_node,
                             })
                             .await
                             .map(|seq| {
                                 self.emit_session_updated();
-                                (self.state.head_item_id(), seq)
+                                (self.state().tree().head().cloned(), seq)
                             }),
-                        Err(err) => Err(err),
+                        Err(err) => Err(err.into()),
                     }
                 };
                 let _ = reply.send(result);
             }
             Command::Compact {
+                instructions,
                 summary,
                 retained_from_item_id,
                 reply,
@@ -1019,7 +1126,8 @@ impl Session {
                 let result = if self.active.is_some() {
                     Err(self.busy_error())
                 } else {
-                    self.manual_compact(summary, retained_from_item_id).await
+                    self.manual_compact(instructions, summary, retained_from_item_id)
+                        .await
                 };
                 let _ = reply.send(result);
             }
@@ -1090,28 +1198,27 @@ impl Session {
             || patch.archived.is_some()
             || new_model_ref.is_some();
         if metadata_changed {
-            let new_title = patch.title.or_else(|| self.state.title.clone());
-            let new_metadata = patch
-                .metadata
-                .unwrap_or_else(|| self.state.metadata.clone());
-            let updated_at = now_utc();
-            let new_archived_at = match patch.archived {
-                Some(true) => Some(
-                    self.state
-                        .archived_at
-                        .clone()
-                        .unwrap_or_else(|| updated_at.clone()),
-                ),
-                Some(false) => None,
-                None => self.state.archived_at.clone(),
-            };
-            self.commit(Fact::SessionMetadataUpdated {
-                title: new_title,
-                metadata: new_metadata,
-                archived_at: new_archived_at,
+            let updated_at = Timestamp::now_utc();
+            let title = patch.title.map(|value| TitleUpdate {
+                value,
+                source: TitleSource::User,
+            });
+            let archive = patch.archived.map(|archived| {
+                if archived {
+                    ArchiveUpdate::Archive {
+                        at: updated_at.clone(),
+                    }
+                } else {
+                    ArchiveUpdate::Unarchive
+                }
+            });
+            self.commit(LogEvent::SessionMetadataUpdated(SessionMetadataPatch {
+                title,
+                metadata: patch.metadata,
+                archive,
                 model: new_model_ref,
                 updated_at,
-            })
+            }))
             .await?;
         }
         if let Some((client, model, opts)) = model_switch {
@@ -1127,6 +1234,79 @@ impl Session {
         Ok(self.session_snapshot())
     }
 
+    async fn apply_open_overrides(
+        &mut self,
+        overrides: OpenSessionOverrides,
+    ) -> Result<ProtocolSession, SessionError> {
+        self.check()?;
+        if overrides.is_empty() {
+            return Ok(self.session_snapshot());
+        }
+        if self.active.is_some() {
+            return Err(self.busy_error());
+        }
+        if let Some(max_steps) = overrides.max_steps
+            && max_steps == 0
+        {
+            return Err(SessionError::Invalid("max_steps must be positive".into()));
+        }
+        if let Some(timeout) = overrides.approval_timeout
+            && (timeout.is_zero() || tokio::time::Instant::now().checked_add(timeout).is_none())
+        {
+            return Err(SessionError::Invalid(
+                "approval timeout must be positive and representable".into(),
+            ));
+        }
+        if let Some((_, ref model, _)) = overrides.model_switch
+            && !model.capabilities.tool_calling
+        {
+            return Err(SessionError::Invalid(
+                "model must support tool calling".into(),
+            ));
+        }
+
+        if let Some(mode) = overrides.permission_mode {
+            self.set_permission_mode(mode)?;
+        }
+        if let Some(max_steps) = overrides.max_steps {
+            self.settings.max_steps = max_steps;
+        }
+        if let Some(timeout) = overrides.approval_timeout {
+            self.approvals.options.timeout = Some(timeout);
+        }
+
+        let mut model_changed = false;
+        if let Some((client, model, opts)) = overrides.model_switch {
+            let new_model_ref = SessionModelRef {
+                id: model.key.id.clone(),
+                provider: Some(model.key.provider.clone()),
+            };
+            if &new_model_ref != self.state().model() {
+                self.commit(LogEvent::SessionMetadataUpdated(SessionMetadataPatch {
+                    title: None,
+                    metadata: None,
+                    archive: None,
+                    model: Some(new_model_ref),
+                    updated_at: Timestamp::now_utc(),
+                }))
+                .await?;
+                model_changed = true;
+            }
+            self.environment.client = client;
+            self.environment.model = model;
+            self.environment.options = opts;
+        } else if let Some(ref opts) = overrides.options {
+            self.environment.options = apply_model_options_patch(&self.environment.options, opts);
+        }
+
+        if model_changed {
+            self.emit_session_updated();
+        } else {
+            self.publish();
+        }
+        Ok(self.session_snapshot())
+    }
+
     async fn submit(
         &mut self,
         input: Input,
@@ -1134,45 +1314,62 @@ impl Session {
         options_override: Option<RequestOptions>,
     ) -> Result<Run, SessionError> {
         self.check()?;
-        validate_and_convert_input(&input)?;
         let effective_max_steps = max_steps.unwrap_or(self.settings.max_steps);
         if effective_max_steps == 0 {
             return Err(SessionError::Invalid("max_steps must be positive".into()));
         }
-        let had_title = self.state.title.is_some();
-        let run_id = self.state.next_run_id()?;
-        let created_at = now_utc();
-        self.commit(Fact::RunAccepted {
-            run_id: run_id.clone(),
-            input,
-            max_steps: effective_max_steps,
-            created_at,
-        })
-        .await?;
-        if !had_title && self.state.title.is_some() {
+        let (parts, user_content) = validate_and_store_input(&input, &self.artifacts)?;
+        let had_title = self.state().title().is_some();
+        let run_id = self.state().next_run_id();
+        let created_at = Timestamp::now_utc();
+        let accepted_seq = self
+            .commit(LogEvent::RunAccepted(RunAcceptedEvent {
+                run_id: run_id.clone(),
+                parts: parts.clone(),
+                max_steps: effective_max_steps,
+                created_at,
+            }))
+            .await?;
+        if !had_title && self.state().title().is_some() {
             self.emit_session_updated();
         }
         let created_run = self
-            .state
+            .state()
             .run_snapshot(&run_id, false)
             .expect("accepted run exists");
         self.emit(ServerEventPayload::RunCreated {
             run: Box::new(created_run.clone()),
         });
-        let input_msg = self.state.input(&run_id)?;
+        let input_msg = input_message(
+            accepted_seq.to_string(),
+            InputDelivery::Prompt,
+            parts,
+            user_content,
+        );
         self.last_error = None;
         self.current_step_retries = 0;
         self.pending_failed_step = None;
         let tool_origins = self.current_tool_origins();
+        let projection = match self.projection() {
+            Ok(proj) => proj,
+            Err(error) => {
+                self.settle(run_id.clone(), Err(error), false).await;
+                self.publish();
+                return Ok(self
+                    .state()
+                    .run_snapshot(&run_id, self.is_cancelling())
+                    .unwrap_or(created_run));
+            }
+        };
         match execution::prepare(
-            self.state.session_id.clone(),
+            self.state().session_id().clone(),
             run_id.clone(),
             input_msg,
             &self.environment,
             &self.settings,
             effective_max_steps,
             options_override,
-            self.projection(),
+            projection,
             self.request_tx.clone(),
             self.display_tx.clone(),
             self.item_id_seq.clone(),
@@ -1185,7 +1382,7 @@ impl Session {
         }
         self.publish();
         let snapshot = self
-            .state
+            .state()
             .run_snapshot(&run_id, self.is_cancelling())
             .unwrap_or(created_run);
         Ok(snapshot)
@@ -1197,23 +1394,28 @@ impl Session {
         input: Input,
         delivery: InputDelivery,
     ) -> Result<Sequence, SessionError> {
-        validate_and_convert_input(&input)?;
         let active = self.current(run_id)?;
         if self.closing || active.cancellation.is_cancelled() {
-            return Err(SessionError::StaleRun {
+            return Err(SessionError::Store(StoreError::StaleRun {
                 expected: None,
                 actual: run_id.clone(),
-            });
+            }));
         }
         let control = active.control.clone();
+        let (parts, user_content) = validate_and_store_input(&input, &self.artifacts)?;
+        let input_id = format!(
+            "inp_{}",
+            fresh_event_id().as_str().trim_start_matches("evt_")
+        );
         let seq = self
-            .commit(Fact::InputQueued {
+            .commit(LogEvent::InputQueued(InputQueuedEvent {
                 run_id: run_id.clone(),
-                input: input.clone(),
+                input_id: input_id.clone(),
+                parts: parts.clone(),
                 delivery,
-            })
+            }))
             .await?;
-        let msg = input_message(seq.value(), delivery, input);
+        let msg = input_message(input_id, delivery, parts, user_content);
         match delivery {
             InputDelivery::Steer => control.steer(msg),
             InputDelivery::FollowUp | InputDelivery::Prompt => control.follow_up(msg),
@@ -1233,12 +1435,12 @@ impl Session {
             Request::Start { run_id, reply } => {
                 let result = async {
                     self.check_run(&run_id)?;
-                    self.commit(Fact::RunStarted {
+                    self.commit(LogEvent::RunStarted {
                         run_id: run_id.clone(),
-                        started_at: now_utc(),
+                        started_at: Timestamp::now_utc(),
                     })
                     .await?;
-                    if let Some(run) = self.state.run_snapshot(&run_id, false) {
+                    if let Some(run) = self.state().run_snapshot(&run_id, false) {
                         self.emit(ServerEventPayload::RunStarted { run: Box::new(run) });
                         self.emit_session_updated();
                     }
@@ -1255,14 +1457,14 @@ impl Session {
             } => {
                 let result = async {
                     self.check_run(&run_id)?;
-                    if !self.state.step_started(&run_id, step_index) {
+                    if !self.state().step_started(&run_id, step_index) {
                         self.current_step_retries = 0;
                         self.pending_failed_step = None;
-                        self.commit(Fact::StepStarted {
+                        self.commit(LogEvent::StepStarted {
                             run_id: run_id.clone(),
                             step_index,
                             model_id: model_id.clone(),
-                            started_at: now_utc(),
+                            started_at: Timestamp::now_utc(),
                         })
                         .await?;
                         self.emit(ServerEventPayload::StepStarted {
@@ -1320,10 +1522,14 @@ impl Session {
                 let _ = reply.send(self.check_run(&run_id));
             }
             Request::Context { run_id, reply } => {
-                let result = self.check_run(&run_id).map(|()| ContextSnapshot {
-                    projection: self.projection(),
-                    revision: self.revision,
-                    request: self.environment.request(self.state.projection().messages),
+                let result = self.check_run(&run_id).and_then(|()| {
+                    let projection = self.projection()?;
+                    let messages = projection.messages.clone();
+                    Ok(ContextSnapshot {
+                        projection,
+                        revision: self.revision,
+                        request: self.environment.request(messages),
+                    })
                 });
                 let _ = reply.send(result);
             }
@@ -1347,12 +1553,12 @@ impl Session {
             Request::Compact {
                 run_id,
                 revision,
-                message,
+                candidate,
                 budget,
                 reply,
             } => {
                 let result = self
-                    .accept_summary(&run_id, revision, message, budget)
+                    .accept_summary(&run_id, revision, candidate, budget)
                     .await;
                 let _ = reply.send(result);
             }
@@ -1365,36 +1571,38 @@ impl Session {
         report: StepEndReport,
     ) -> Result<(), SessionError> {
         let existing = self
-            .state
-            .runs
-            .get(&run_id)
-            .and_then(|run| run.steps.get(&report.step_index))
+            .state()
+            .step_summary(&run_id, report.step_index)
             .cloned();
+        let now = Timestamp::now_utc();
         let summary = if let Some(mut step) = existing {
             step.status = report.status;
             step.finish_reason = Some(report.finish_reason);
             step.usage = report.usage;
             step.retry_count = self.current_step_retries;
-            step.completed_at = Some(now_utc());
+            step.completed_at = Some(now);
             step
         } else {
             StepSummary {
                 step_index: report.step_index,
                 run_id: run_id.clone(),
-                session_id: self.state.session_id.clone(),
+                session_id: self.state().session_id().clone(),
                 status: report.status,
                 model_id: self.environment.model.key.id.clone(),
                 usage: report.usage,
                 finish_reason: Some(report.finish_reason),
                 item_ids: Vec::new(),
                 retry_count: self.current_step_retries,
-                started_at: now_utc(),
-                completed_at: Some(now_utc()),
+                started_at: now.clone(),
+                completed_at: Some(now),
             }
         };
-        self.commit(Fact::StepCompleted {
+        let head_before = self.state().tree().head().cloned();
+        self.commit(LogEvent::StepCompleted(StepCompletedEvent {
             summary: summary.clone(),
-        })
+            head_before,
+            context: None,
+        }))
         .await?;
         self.emit(ServerEventPayload::StepCompleted {
             step: Box::new(summary),
@@ -1409,7 +1617,8 @@ impl Session {
         context: rpi_agent::RequestContext,
     ) -> Result<(), SessionError> {
         self.check_run(run_id)?;
-        if context.context.messages() != self.state.projection().messages {
+        let projected = self.projection()?;
+        if !projection::same_committed_messages(context.context.messages(), &projected.messages) {
             return Err(SessionError::Invalid(
                 "persistent hooks must not replace committed history; use temporary context transforms".into(),
             ));
@@ -1463,11 +1672,11 @@ impl Session {
                     } else {
                         BTreeMap::new()
                     };
-                let entry = self
+                let node = self
                     .append_message(message, &preallocated, tool_origins)
                     .await?;
-                let step_index = entry.step_index.unwrap_or(1);
-                let items = self.state.project_entry_items(&entry);
+                let step_index = node.step_index.unwrap_or(1);
+                let items = self.state().project_node_items(&node);
                 for item in items {
                     match &item {
                         Item::ToolCall { call_id, id, .. } => {
@@ -1511,20 +1720,29 @@ impl Session {
                 result,
                 stage,
             } => {
-                self.commit(Fact::ToolSettled {
+                let details = result.details.map(|val| match val {
+                    serde_json::Value::Object(map) => map,
+                    other => {
+                        let mut map = serde_json::Map::new();
+                        map.insert("value".into(), other);
+                        map
+                    }
+                });
+                self.commit(LogEvent::ToolSettled(ToolSettledEvent {
                     run_id: run_id.clone(),
                     call_id: call.id.clone(),
                     content: result.content.clone(),
-                    details: result.details.clone(),
+                    artifact_id: None,
+                    details,
                     is_error: result.is_error,
                     final_result: stage == ToolResultStage::Final,
-                })
+                }))
                 .await?;
                 if stage == ToolResultStage::Final
-                    && let Some(rec) = self.state.latest_tool_call_record(run_id, &call.id)
-                    && let Some(item) = self.state.build_tool_call_item(&rec.entry_id, &call.id)
+                    && let Some(rec) = self.state().latest_tool_call_state(run_id, &call.id)
+                    && let Some(item) = self.state().build_tool_call_item(&rec.node_id, &call.id)
                 {
-                    let step_index = self.state.current_step_index(run_id).unwrap_or(1);
+                    let step_index = self.state().current_step_index(run_id).unwrap_or(1);
                     self.emit(ServerEventPayload::ItemCompleted {
                         run_id: run_id.clone(),
                         step_index,
@@ -1538,14 +1756,24 @@ impl Session {
 
     async fn manual_compact(
         &mut self,
+        instructions: Option<String>,
         summary: Option<String>,
         retained_from_item_id: Option<ItemId>,
     ) -> Result<(Item, Sequence), SessionError> {
         self.check()?;
-        let (retained_idx, retained_entry_id, retained_item_id) = self
-            .state
+        let (summarized_through, retained_from) = self
+            .state()
             .resolve_compaction_boundary(retained_from_item_id.as_ref())?;
-        let projection = self.state.projection();
+        let projection = self.projection()?;
+        let retained_idx = projection
+            .sources
+            .iter()
+            .position(|id| id == &retained_from)
+            .ok_or_else(|| {
+                SessionError::Store(StoreError::InvalidCompactionBoundary(
+                    "retention node is not present in projected context".into(),
+                ))
+            })?;
         let text = match summary {
             Some(text) => {
                 if text.trim().is_empty() {
@@ -1560,43 +1788,48 @@ impl Session {
                     &self.environment.client,
                     &self.environment.model,
                     &projection.messages[..retained_idx],
+                    instructions.as_deref(),
                     CancellationToken::new(),
                 )
                 .await?
             }
         };
-        let data = serde_json::to_value(projection::Summary {
-            text,
-            retained_from: retained_entry_id,
-            retained_from_item_id: retained_item_id,
-            summarized_through: projection.sources[retained_idx - 1].clone(),
-        })
-        .map_err(|error| SessionError::Invalid(error.to_string()))?;
-        let entry = self
-            .append_message(
-                AgentMessage::Custom {
-                    kind: "rpi.summary".into(),
-                    data,
-                },
-                &[],
-                BTreeMap::new(),
-            )
+        let node = HistoryNode {
+            id: self.next_item_id(),
+            parent_id: self.state().tree().head().cloned(),
+            run_id: None,
+            step_index: None,
+            created_at: Timestamp::now_utc(),
+            kind: NodeKind::Compaction(CompactionNode {
+                trigger: ContextTrigger::Manual,
+                summarized_through,
+                retained_from,
+                is_split_run: false,
+                summary: text,
+                focus_instructions: instructions,
+                working_set: WorkingSet::default(),
+                tokens_before: None,
+                tokens_after: None,
+            }),
+        };
+        let seq = self
+            .commit(LogEvent::HistoryNode { node: node.clone() })
             .await?;
         let compaction_item = self
-            .state
-            .project_entry_items(&entry)
+            .state()
+            .project_node_items(&node)
             .into_iter()
             .next()
-            .expect("compaction entry projects one item");
+            .expect("compaction node projects one item");
         self.emit_session_updated();
-        Ok((compaction_item, self.state.record_seq))
+        Ok((compaction_item, seq))
     }
 
     async fn accept_summary(
         &mut self,
         run_id: &RunId,
         revision: u64,
-        message: AgentMessage,
+        candidate: CompactionCandidate,
         budget: usize,
     ) -> Result<ContextProjection, SessionError> {
         self.check_run(run_id)?;
@@ -1612,30 +1845,36 @@ impl Session {
         if self.revision != revision {
             return Err(SessionError::Invalid("compaction context changed".into()));
         }
-        if !matches!(&message, AgentMessage::Custom { kind, .. } if kind == "rpi.summary") {
-            return Err(SessionError::Invalid("invalid summary candidate".into()));
-        }
-        let candidate_id = self.next_item_id();
-        let fact = self.state.message_fact(
-            message,
-            std::slice::from_ref(&candidate_id),
-            BTreeMap::new(),
-            now_utc(),
-            || self.next_item_id(),
-        )?;
-        self.state.validate(&fact)?;
-        let mut candidate = self.state.clone();
-        candidate.record_seq = candidate.record_seq.next();
-        candidate.apply(fact.clone(), now_utc());
-        let bytes = execution::model_messages_bytes(&candidate.projection().messages)
+        let node = HistoryNode {
+            id: self.next_item_id(),
+            parent_id: self.state().tree().head().cloned(),
+            run_id: Some(run_id.clone()),
+            step_index: self.state().current_step_index(run_id),
+            created_at: Timestamp::now_utc(),
+            kind: NodeKind::Compaction(CompactionNode {
+                trigger: ContextTrigger::Auto,
+                summarized_through: candidate.summarized_through,
+                retained_from: candidate.retained_from,
+                is_split_run: false,
+                summary: candidate.summary,
+                focus_instructions: candidate.focus_instructions,
+                working_set: WorkingSet::default(),
+                tokens_before: None,
+                tokens_after: None,
+            }),
+        };
+        let event = LogEvent::HistoryNode { node };
+        let simulated = self.state().simulate_event(event.clone())?;
+        let simulated_projection = projection::project_state(&simulated, &self.artifacts)?;
+        let bytes = execution::model_messages_bytes(&simulated_projection.messages)
             .map_err(|error| SessionError::Invalid(error.to_string()))?;
         if bytes > budget {
             return Err(SessionError::Invalid(
                 "generated summary still exceeds context budget".into(),
             ));
         }
-        self.commit(fact).await?;
-        Ok(self.projection())
+        self.commit(event).await?;
+        self.projection()
     }
 
     async fn finish(&mut self, mut report: Result<RunReport, SessionError>) {
@@ -1665,7 +1904,7 @@ impl Session {
             report = Err(error);
         }
         if self.fault.is_none() {
-            let unsettled = self.state.unsettled_steps(&run_id);
+            let unsettled = self.state().unsettled_steps(&run_id);
             for step in unsettled {
                 let status = if active.cancellation.is_cancelled() {
                     StepStatus::Cancelled
@@ -1708,30 +1947,37 @@ impl Session {
     }
 
     async fn pair_unsettled_calls(&mut self, run_id: &RunId) -> Result<(), SessionError> {
-        for call_id in projection::pending_calls(&self.state.projection().messages)? {
-            let result = if let Some(result) =
-                self.state.tools.get(&(run_id.clone(), call_id.clone()))
-            {
-                result.clone()
+        let pending = self
+            .state()
+            .tree()
+            .pending_calls_at(self.state().tree().head())?;
+        for call_id in pending {
+            let result = if let Some(settled) = self.state().settled_tool(run_id, &call_id) {
+                ToolResultMessage {
+                    tool_call_id: call_id,
+                    content: settled.content.clone(),
+                    is_error: settled.is_error,
+                }
             } else {
-                let content = if self.state.was_started(run_id, &call_id) {
+                let content = if self.state().was_tool_started(run_id, &call_id) {
                     "execution stopped after tool start; side effects may have occurred; call was not replayed"
                 } else {
                     "execution stopped before tool start; tool was not executed"
                 };
-                self.commit(Fact::ToolSettled {
+                self.commit(LogEvent::ToolSettled(ToolSettledEvent {
                     run_id: run_id.clone(),
                     call_id: call_id.clone(),
                     content: content.into(),
+                    artifact_id: None,
                     details: None,
                     is_error: true,
                     final_result: true,
-                })
+                }))
                 .await?;
-                if let Some(rec) = self.state.latest_tool_call_record(run_id, &call_id)
-                    && let Some(item) = self.state.build_tool_call_item(&rec.entry_id, &call_id)
+                if let Some(rec) = self.state().latest_tool_call_state(run_id, &call_id)
+                    && let Some(item) = self.state().build_tool_call_item(&rec.node_id, &call_id)
                 {
-                    let step_index = self.state.current_step_index(run_id).unwrap_or(1);
+                    let step_index = self.state().current_step_index(run_id).unwrap_or(1);
                     self.emit(ServerEventPayload::ItemCompleted {
                         run_id: run_id.clone(),
                         step_index,
@@ -1756,27 +2002,37 @@ impl Session {
         report: Result<RunReport, SessionError>,
         override_cancelled: bool,
     ) {
+        let mut assistant_from_result: Option<rpi_ai::AssistantMessage> = None;
         let (mut status, mut incomplete_details, mut diagnostic) = match report {
-            Ok(report) if report.reached_max_steps => (
-                RunStatus::Incomplete,
-                Some(IncompleteDetails {
-                    reason: IncompleteReason::MaxSteps,
-                }),
-                None,
-            ),
+            Ok(report) if report.reached_max_steps => {
+                if let Ok(ref res) = report.result {
+                    assistant_from_result = execution::final_assistant(&res.new_messages).cloned();
+                }
+                (
+                    RunStatus::Incomplete,
+                    Some(IncompleteDetails {
+                        reason: IncompleteReason::MaxSteps,
+                    }),
+                    None,
+                )
+            }
             Ok(report) => match report.result {
-                Ok(result) => match result.outcome {
-                    LoopOutcome::Completed => (RunStatus::Completed, None, None),
-                    LoopOutcome::Cancelled => (RunStatus::Cancelled, None, None),
-                    _ => (
-                        RunStatus::Failed,
-                        None,
-                        Some(SessionError::Incomplete {
-                            run_id: run_id.clone(),
-                            reason: "run ended by hook before completion".into(),
-                        }),
-                    ),
-                },
+                Ok(result) => {
+                    assistant_from_result =
+                        execution::final_assistant(&result.new_messages).cloned();
+                    match result.outcome {
+                        LoopOutcome::Completed => (RunStatus::Completed, None, None),
+                        LoopOutcome::Cancelled => (RunStatus::Cancelled, None, None),
+                        _ => (
+                            RunStatus::Failed,
+                            None,
+                            Some(SessionError::Incomplete {
+                                run_id: run_id.clone(),
+                                reason: "run ended by hook before completion".into(),
+                            }),
+                        ),
+                    }
+                }
                 Err(source) => (
                     RunStatus::Failed,
                     None,
@@ -1795,24 +2051,41 @@ impl Session {
             diagnostic = None;
         }
 
-        let projection = self.state.projection();
-        let messages: Vec<_> = projection
-            .messages
-            .into_iter()
-            .zip(projection.sources)
-            .filter(|(_, id)| {
-                self.state
-                    .tree
-                    .entries
-                    .iter()
-                    .any(|entry| &entry.id == id && entry.run_id.as_ref() == Some(&run_id))
-            })
-            .map(|(message, _)| message)
-            .collect();
-        let assistant = execution::final_assistant(&messages);
-        let text = assistant.map_or_else(String::new, |message| message.text());
+        // Fall back to committed nodes for this run if `RunResult` wasn't returned.
+        let text = if let Some(ref message) = assistant_from_result {
+            message.text()
+        } else {
+            self.state()
+                .active_nodes()
+                .into_iter()
+                .rev()
+                .find_map(|node| {
+                    if node.run_id.as_ref() != Some(&run_id) {
+                        return None;
+                    }
+                    let NodeKind::Assistant(assistant) = &node.kind else {
+                        return None;
+                    };
+                    if assistant
+                        .content
+                        .iter()
+                        .any(|b| matches!(b, AssistantBlock::ToolCall { .. }))
+                    {
+                        return None;
+                    }
+                    let mut out = String::new();
+                    for block in &assistant.content {
+                        if let AssistantBlock::Text { text } = block {
+                            out.push_str(text);
+                        }
+                    }
+                    Some(out)
+                })
+                .unwrap_or_default()
+        };
+
         if status == RunStatus::Completed {
-            match assistant {
+            match assistant_from_result.as_ref() {
                 Some(message) if message.stop_reason == StopReason::Length => {
                     status = RunStatus::Incomplete;
                     incomplete_details = Some(IncompleteDetails {
@@ -1840,32 +2113,30 @@ impl Session {
             }
         }
 
-        let run_state = self
-            .state
-            .runs
-            .get(&run_id)
-            .cloned()
+        let run_snap = self
+            .state()
+            .run_snapshot(&run_id, false)
             .expect("accepted run exists");
         let error_body = diagnostic.as_ref().map(SessionError::to_api_error);
         let settled_run = Run {
             id: run_id.clone(),
-            session_id: self.state.session_id.clone(),
+            session_id: self.state().session_id().clone(),
             status,
-            max_steps: run_state.max_steps,
-            step_count: run_state.step_count,
+            max_steps: run_snap.max_steps,
+            step_count: run_snap.step_count,
             current_step_index: None,
             required_action: None,
             output_text: (!text.is_empty()).then_some(text),
             incomplete_details,
             error: error_body.clone(),
-            usage: run_state.usage,
-            created_at: run_state.created_at,
-            started_at: run_state.started_at,
-            completed_at: Some(now_utc()),
+            usage: run_snap.usage,
+            created_at: run_snap.created_at,
+            started_at: run_snap.started_at,
+            completed_at: Some(Timestamp::now_utc()),
         };
 
         let settlement = match self
-            .commit(Fact::RunSettled {
+            .commit(LogEvent::RunSettled {
                 run: settled_run.clone(),
             })
             .await

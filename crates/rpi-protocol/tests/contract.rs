@@ -3,20 +3,23 @@
 use rpi_protocol::{
     ApiErrorBody, ApiErrorEnvelope, ApprovalDecision, ApprovalId, ApprovalKind, ApprovalOutcome,
     ApprovalReply, ApprovalRequest, ApprovalScope, ApprovalStatus, ApprovalStatusFilter,
-    ArchivedFilter, CheckoutRequest, CheckoutResponse, ClearInputsResponse, CloseSessionRequest,
-    CloseSessionResponse, CompactSessionRequest, CompactSessionResponse, ContentPart,
-    CreateSessionRequest, EnqueueInputRequest, EnqueueInputResponse, ErrorCode, ErrorType,
-    EventEnvelope, ExpandSkillRequest, ExpandSkillResponse, ForkSessionRequest, HealthResponse,
-    IncompleteDetails, IncompleteReason, Input, InputDelivery, Item, ItemDelta, ItemId, ItemStatus,
-    ListMeta, ListPage, MessagePhase, ModelCapabilitiesDto, ModelInfo, ModelOptionsPatch,
-    OpenSessionRequest, OpenSessionResponse, ParseIdError, ParseSequenceError, ParseTimestampError,
-    PermissionEffectDto, PermissionModeDto, PermissionsConfigDto, PersistenceMode, PolicyRuleDto,
-    PublicConfig, ReadyResponse, ReasoningEffort, RecoverySummary, RequiredAction, ResourceEntry,
-    ResyncReason, RiskLevelDto, Run, RunId, RunStatus, Sequence, ServerEvent, ServerEventPayload,
-    ServerInfo, Session, SessionCloseReason, SessionId, SessionModelRef, SessionResources,
-    SessionScopeFilter, SessionStatus, SessionTreeNode, SessionTreeView, SortOrder,
-    StartRunRequest, StepFinishReason, StepStatus, StepSummary, Timestamp, ToolDeclaration,
-    ToolOrigin, UpdateSessionRequest, Usage,
+    ArchivedFilter, ArtifactId, ArtifactLinesPage, CheckoutRequest, CheckoutResponse,
+    ClearInputsResponse, CloseSessionRequest, CloseSessionResponse, CompactSessionRequest,
+    CompactSessionResponse, ContentPart, ContextTrigger, CreateSessionRequest, EnqueueInputRequest,
+    EnqueueInputResponse, ErrorCode, ErrorType, EventEnvelope, ExpandSkillRequest,
+    ExpandSkillResponse, ExportFormat, ExportedSession, ForkSessionRequest, GcOptions, GcReport,
+    HealthResponse, IncompleteDetails, IncompleteReason, Input, InputDelivery, Item, ItemDelta,
+    ItemId, ItemStatus, ListMeta, ListPage, MessagePhase, ModelCapabilitiesDto, ModelInfo,
+    ModelOptionsPatch, OpenSessionRequest, OpenSessionResponse, PageQuery, ParseIdError,
+    ParseSequenceError, ParseTimestampError, PermissionEffectDto, PermissionModeDto,
+    PermissionsConfigDto, PolicyRuleDto, PublicConfig, ReadyResponse, ReasoningEffort,
+    RecoverySummary, RepairReport, RepairTarget, RequiredAction, ResolveSessionPrefixResponse,
+    ResourceEntry, ResyncReason, RiskLevelDto, Run, RunId, RunStatus, Sequence, ServerEvent,
+    ServerEventPayload, ServerInfo, Session, SessionCloseReason, SessionId, SessionKind,
+    SessionModelRef, SessionOrigin, SessionResources, SessionScopeFilter, SessionStatus,
+    SessionStorage, SessionTreeNode, SessionTreeView, SortOrder, StartRunRequest, StepFinishReason,
+    StepStatus, StepSummary, Timestamp, TitleSource, ToolDeclaration, ToolOrigin, TreeNodeKind,
+    UpdateSessionRequest, Usage, WorkspaceIdentity,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -94,18 +97,32 @@ fn sample_session() -> Session {
     Session {
         id: ses_id(),
         title: Some("Refactor protocol".into()),
+        title_source: Some(TitleSource::User),
+        origin: SessionOrigin::Fork {
+            source_session_id: SessionId::try_new("ses_parent").expect("valid parent id"),
+            source_item_id: Some(item_id()),
+        },
         cwd: "/workspace/rpi".into(),
+        workspace: WorkspaceIdentity {
+            project_id: "git:9a4f2c10e8b1".into(),
+            repo_root: Some("/workspace/rpi".into()),
+            git_branch: Some("main".into()),
+        },
         loaded: true,
+        storage: SessionStorage::Persisted,
         status: SessionStatus::RequiresAction,
         model: SessionModelRef {
             id: "claude-sonnet-4".into(),
             provider: Some("anthropic".into()),
         },
-        parent_session_id: Some(SessionId::try_new("ses_parent").expect("valid parent id")),
         active_run_id: Some(run_id()),
         record_seq: Sequence(12),
         event_seq: Some(Sequence(42)),
+        run_count: 1,
+        item_count: 3,
+        active_subscribers: 2,
         usage: sample_usage(),
+        last_message_preview: Some("Inspecting protocol types".into()),
         metadata,
         last_error: None,
         created_at: ts(),
@@ -161,6 +178,7 @@ fn prefixed_ids_validate_prefix_and_charset_across_constructors_and_serde() {
     let run = RunId::from_suffix("01").expect("valid run id");
     let item = ItemId::from_suffix("01").expect("valid item id");
     let approval = ApprovalId::from_suffix("01").expect("valid approval id");
+    let artifact = ArtifactId::from_suffix("0001").expect("valid artifact id");
 
     assert_eq!(
         serde_json::to_value(&session).unwrap(),
@@ -169,6 +187,7 @@ fn prefixed_ids_validate_prefix_and_charset_across_constructors_and_serde() {
     assert_eq!(serde_json::to_value(&run).unwrap(), json!("run_01"));
     assert_eq!(serde_json::to_value(&item).unwrap(), json!("itm_01"));
     assert_eq!(serde_json::to_value(&approval).unwrap(), json!("apr_01"));
+    assert_eq!(serde_json::to_value(&artifact).unwrap(), json!("art_0001"));
 
     // Empty and prefix-only rejections
     assert!(matches!(
@@ -424,7 +443,15 @@ fn core_models_round_trip_with_exact_camel_and_snake_case_keys() {
     let session_json = serde_json::to_value(&session).unwrap();
     assert_eq!(session_json["id"], "ses_01");
     assert_eq!(session_json["status"], "requires_action");
-    assert_eq!(session_json["parentSessionId"], "ses_parent");
+    assert_eq!(session_json["titleSource"], "user");
+    assert_eq!(session_json["storage"], "persisted");
+    assert_eq!(session_json["origin"]["type"], "fork");
+    assert_eq!(session_json["origin"]["sourceSessionId"], "ses_parent");
+    assert_eq!(session_json["origin"]["sourceItemId"], "itm_01");
+    assert_eq!(session_json["workspace"]["projectId"], "git:9a4f2c10e8b1");
+    assert_eq!(session_json["runCount"], 1);
+    assert_eq!(session_json["itemCount"], 3);
+    assert_eq!(session_json["activeSubscribers"], 2);
     assert_eq!(session_json["activeRunId"], "run_01");
     assert_eq!(session_json["recordSeq"], "12");
     assert_eq!(session_json["eventSeq"], "42");
@@ -433,6 +460,17 @@ fn core_models_round_trip_with_exact_camel_and_snake_case_keys() {
     assert_eq!(
         serde_json::from_value::<Session>(session_json).unwrap(),
         session
+    );
+    assert_eq!(session.origin.kind(), SessionKind::Primary);
+    assert_eq!(
+        SessionOrigin::Subagent {
+            parent_session_id: ses_id(),
+            parent_run_id: run_id(),
+            parent_call_id: "call_1".into(),
+            role: Some("research".into()),
+        }
+        .kind(),
+        SessionKind::Subagent
     );
 
     // Run
@@ -576,6 +614,7 @@ fn all_six_item_variants_and_four_deltas_match_wire_contract() {
             },
             arguments: tool_args,
             output: Some(vec![ContentPart::text("ok")]),
+            artifact_id: Some(ArtifactId::from_suffix("0002").unwrap()),
             metadata: Some(tool_meta),
             is_error: Some(false),
             approval_id: Some(apr_id()),
@@ -951,6 +990,13 @@ fn error_codes_cover_all_design_codes_and_envelope_round_trips() {
             false,
         ),
         (
+            ErrorCode::ArtifactNotFound,
+            "artifact_not_found",
+            ErrorType::NotFoundError,
+            404,
+            false,
+        ),
+        (
             ErrorCode::WaitTimeout,
             "wait_timeout",
             ErrorType::TimeoutError,
@@ -993,6 +1039,20 @@ fn error_codes_cover_all_design_codes_and_envelope_round_trips() {
             false,
         ),
         (
+            ErrorCode::AmbiguousPrefix,
+            "ambiguous_prefix",
+            ErrorType::ConflictError,
+            409,
+            false,
+        ),
+        (
+            ErrorCode::UnsupportedMediaType,
+            "unsupported_media_type",
+            ErrorType::InvalidRequestError,
+            415,
+            false,
+        ),
+        (
             ErrorCode::InvalidApprovalDecision,
             "invalid_approval_decision",
             ErrorType::InvalidRequestError,
@@ -1009,6 +1069,13 @@ fn error_codes_cover_all_design_codes_and_envelope_round_trips() {
         (
             ErrorCode::InvalidCompactionBoundary,
             "invalid_compaction_boundary",
+            ErrorType::InvalidRequestError,
+            422,
+            false,
+        ),
+        (
+            ErrorCode::NonTextArtifact,
+            "non_text_artifact",
             ErrorType::InvalidRequestError,
             422,
             false,
@@ -1057,7 +1124,7 @@ fn error_codes_cover_all_design_codes_and_envelope_round_trips() {
         ),
     ];
 
-    assert_eq!(cases.len(), 29);
+    assert_eq!(cases.len(), 33);
     for (code, wire, err_type, status, retryable) in cases {
         assert_eq!(code.as_str(), wire);
         assert_eq!(wire.parse::<ErrorCode>().unwrap(), code);
@@ -1119,7 +1186,8 @@ fn api_dtos_tree_and_resources_round_trip_in_camel_case() {
         title: Some("Demo".into()),
         cwd: Some("/workspace/rpi".into()),
         model_id: Some("claude-sonnet-4".into()),
-        persistence: Some(PersistenceMode::Jsonl),
+        persistence: Some(SessionStorage::Persisted),
+        origin: None,
         options: Some(ModelOptionsPatch {
             temperature: Some(0.25),
             max_tokens: Some(4096),
@@ -1246,12 +1314,13 @@ fn api_dtos_tree_and_resources_round_trip_in_camel_case() {
         nodes: vec![SessionTreeNode {
             item_id: item_id(),
             parent_item_id: None,
-            item_type: "user_message".into(),
+            node_kind: TreeNodeKind::User,
             run_id: Some(run_id()),
             step_index: Some(1),
             on_active_path: true,
             created_at: ts(),
-            item: None,
+            preview: Some("hello".into()),
+            items: Vec::new(),
         }],
     };
     let resources = SessionResources {
@@ -1447,6 +1516,7 @@ fn openapi_feature_generates_valid_openapi_3_1_document_for_all_types() {
         RunId,
         ItemId,
         ApprovalId,
+        ArtifactId,
         Sequence,
         Timestamp,
         ErrorType,
@@ -1459,6 +1529,7 @@ fn openapi_feature_generates_valid_openapi_3_1_document_for_all_types() {
         Usage,
         SortOrder,
         ListMeta,
+        PageQuery,
         ListPage<Session>,
         ListPage<Run>,
         ListPage<StepSummary>,
@@ -1466,6 +1537,13 @@ fn openapi_feature_generates_valid_openapi_3_1_document_for_all_types() {
         ListPage<ApprovalRequest>,
         ListPage<ModelInfo>,
         SessionStatus,
+        WorkspaceIdentity,
+        SessionOrigin,
+        SessionKind,
+        TitleSource,
+        SessionStorage,
+        ContextTrigger,
+        TreeNodeKind,
         SessionModelRef,
         Session,
         SessionTreeNode,
@@ -1506,7 +1584,6 @@ fn openapi_feature_generates_valid_openapi_3_1_document_for_all_types() {
         ModelInfo,
         SessionScopeFilter,
         ArchivedFilter,
-        PersistenceMode,
         ReasoningEffort,
         ModelOptionsPatch,
         PermissionModeDto,
@@ -1532,6 +1609,14 @@ fn openapi_feature_generates_valid_openapi_3_1_document_for_all_types() {
         EnqueueInputResponse,
         ClearInputsResponse,
         ApprovalStatusFilter,
+        ArtifactLinesPage,
+        ResolveSessionPrefixResponse,
+        ExportFormat,
+        ExportedSession,
+        GcOptions,
+        GcReport,
+        RepairTarget,
+        RepairReport,
     )))]
     struct ProtocolApiDoc;
 

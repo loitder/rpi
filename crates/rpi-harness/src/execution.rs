@@ -12,8 +12,8 @@ use rpi_agent::{
 };
 use rpi_ai::{Client, Message, Model, RequestOptions, ToolCall};
 use rpi_protocol::{
-    ApiErrorBody, RunId, ServerEventPayload, SessionId, StepFinishReason, StepStatus, ToolOrigin,
-    Usage,
+    ApiErrorBody, ItemId, RunId, ServerEventPayload, SessionId, StepFinishReason, StepStatus,
+    ToolOrigin, Usage,
 };
 use std::{
     collections::BTreeMap,
@@ -37,6 +37,14 @@ pub(crate) struct StepEndReport {
     pub finish_reason: StepFinishReason,
     pub usage: Usage,
     pub may_retry: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CompactionCandidate {
+    pub summarized_through: ItemId,
+    pub retained_from: ItemId,
+    pub summary: String,
+    pub focus_instructions: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -102,7 +110,7 @@ pub(crate) enum Request {
     Compact {
         run_id: RunId,
         revision: u64,
-        message: AgentMessage,
+        candidate: CompactionCandidate,
         budget: usize,
         reply: Reply<ContextProjection>,
     },
@@ -254,7 +262,7 @@ impl RunPort {
     pub async fn compact(
         &self,
         revision: u64,
-        message: AgentMessage,
+        candidate: CompactionCandidate,
         budget: usize,
     ) -> Result<ContextProjection, SessionError> {
         let (reply, receive) = oneshot::channel();
@@ -262,7 +270,7 @@ impl RunPort {
             Request::Compact {
                 run_id: self.run_id.clone(),
                 revision,
-                message,
+                candidate,
                 budget,
                 reply,
             },

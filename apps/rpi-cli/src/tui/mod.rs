@@ -11,7 +11,9 @@ mod skills;
 mod terminal;
 mod tool_block;
 mod transcript;
+mod tree;
 mod trust_prompt;
 mod view;
 
 pub(crate) use app::run;
+pub(crate) use sessions::SessionScope;

@@ -1,10 +1,11 @@
-//! Interactive `/sessions` modal picker for switching, creating, renaming, archiving, and deleting sessions.
+//! Interactive `/sessions` modal picker for searching, switching, forking, creating, renaming, archiving, and deleting sessions.
 
 use super::{
     input::Action,
     transcript::sanitize,
     view::{ACCENT, MUTED},
 };
+use crate::session_cmd::format_relative_time;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui::{
     Frame,
@@ -14,15 +15,42 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph},
 };
 use ratatui_textarea::{CursorMove, TextArea};
-use rpi_protocol::{Session, SessionId, SessionStatus};
+use rpi_protocol::{Session, SessionId, SessionOrigin, SessionStatus};
 use std::path::Path;
 
-const PANEL_WIDTH: u16 = 104;
+const PANEL_WIDTH: u16 = 108;
+
+/// 3-way workspace filtering scope in the `/sessions` modal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SessionScope {
+    /// Aggregate across the current git repository / project root (default).
+    #[default]
+    Project,
+    /// Match only the exact current working directory.
+    ExactCwd,
+    /// Show sessions across all workspaces.
+    Global,
+}
+
+impl SessionScope {
+    /// Advances to the next scope in the 3-way cycle (`Project -> ExactCwd -> Global -> Project`).
+    #[must_use]
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::Project => Self::ExactCwd,
+            Self::ExactCwd => Self::Global,
+            Self::Global => Self::Project,
+        }
+    }
+}
 
 #[derive(Default)]
 enum PanelMode {
     #[default]
     Browse,
+    Search {
+        input: Box<TextArea<'static>>,
+    },
     Rename {
         session_id: SessionId,
         input: Box<TextArea<'static>>,
@@ -39,17 +67,25 @@ pub(super) struct SessionsPanel {
     sessions: Vec<Session>,
     selected: usize,
     scroll: usize,
-    global: bool,
+    scope: SessionScope,
     include_archived: bool,
+    query: String,
     mode: PanelMode,
     notice: Option<String>,
 }
 
 impl SessionsPanel {
-    pub fn open(&mut self, sessions: Vec<Session>, global: bool, include_archived: bool) {
+    pub fn open(
+        &mut self,
+        sessions: Vec<Session>,
+        scope: SessionScope,
+        include_archived: bool,
+        query: Option<String>,
+    ) {
         self.open = true;
-        self.global = global;
+        self.scope = scope;
         self.include_archived = include_archived;
+        self.query = query.unwrap_or_default();
         self.mode = PanelMode::Browse;
         self.notice = None;
         self.sync(sessions);
@@ -77,12 +113,17 @@ impl SessionsPanel {
         self.open
     }
 
-    pub fn global(&self) -> bool {
-        self.global
+    pub fn scope(&self) -> SessionScope {
+        self.scope
     }
 
     pub fn include_archived(&self) -> bool {
         self.include_archived
+    }
+
+    pub fn query(&self) -> Option<String> {
+        let trimmed = self.query.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
 
     pub fn set_notice(&mut self, message: impl Into<String>) {
@@ -97,6 +138,14 @@ impl SessionsPanel {
             true
         } else {
             false
+        }
+    }
+
+    fn refresh_action(&self) -> Action {
+        Action::RefreshSessions {
+            scope: self.scope,
+            include_archived: self.include_archived,
+            query: self.query(),
         }
     }
 
@@ -121,12 +170,19 @@ impl SessionsPanel {
             };
         }
         if let Event::Paste(text) = event {
-            if let PanelMode::Rename { input, .. } = &mut self.mode {
-                let single_line = text.split(['\r', '\n']).next().unwrap_or_default();
-                input.insert_str(sanitize(single_line));
-                return Action::Changed;
+            let single_line = text.split(['\r', '\n']).next().unwrap_or_default();
+            match &mut self.mode {
+                PanelMode::Rename { input, .. } => {
+                    input.insert_str(sanitize(single_line));
+                    return Action::Changed;
+                }
+                PanelMode::Search { input } => {
+                    input.insert_str(sanitize(single_line));
+                    self.query = input.lines().join(" ");
+                    return self.refresh_action();
+                }
+                _ => return Action::None,
             }
-            return Action::None;
         }
         if matches!(event, Event::Resize(_, _)) {
             return Action::Changed;
@@ -140,6 +196,35 @@ impl SessionsPanel {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
 
         match &mut self.mode {
+            PanelMode::Search { input } => match key.code {
+                KeyCode::Esc => {
+                    self.mode = PanelMode::Browse;
+                    if !self.query.is_empty() {
+                        self.query.clear();
+                        return self.refresh_action();
+                    }
+                    Action::Changed
+                }
+                KeyCode::Char('c') if control => {
+                    self.mode = PanelMode::Browse;
+                    Action::Changed
+                }
+                KeyCode::Enter => {
+                    self.query = input.lines().join(" ");
+                    self.mode = PanelMode::Browse;
+                    self.refresh_action()
+                }
+                _ => {
+                    input.input(*key);
+                    let next = input.lines().join(" ");
+                    if next != self.query {
+                        self.query = next;
+                        self.refresh_action()
+                    } else {
+                        Action::Changed
+                    }
+                }
+            },
             PanelMode::Rename { session_id, input } => match key.code {
                 KeyCode::Esc => {
                     self.mode = PanelMode::Browse;
@@ -190,12 +275,29 @@ impl SessionsPanel {
                 _ => Action::None,
             },
             PanelMode::Browse => match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => {
+                KeyCode::Esc => {
+                    if !self.query.is_empty() {
+                        self.query.clear();
+                        return self.refresh_action();
+                    }
+                    self.close();
+                    Action::Changed
+                }
+                KeyCode::Char('q') => {
                     self.close();
                     Action::Changed
                 }
                 KeyCode::Char('c') if control => {
                     self.close();
+                    Action::Changed
+                }
+                KeyCode::Char('/') => {
+                    let mut input = TextArea::from([self.query.clone()]);
+                    input.move_cursor(CursorMove::End);
+                    self.mode = PanelMode::Search {
+                        input: Box::new(input),
+                    };
+                    self.notice = None;
                     Action::Changed
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -216,25 +318,30 @@ impl SessionsPanel {
                     self.close();
                     Action::ResumeSession(id)
                 }
+                KeyCode::Char('f') => {
+                    let Some(target) = self.sessions.get(self.selected) else {
+                        return Action::None;
+                    };
+                    let id = target.id.clone();
+                    self.close();
+                    Action::ForkSession {
+                        session_id: id,
+                        from_item_id: None,
+                    }
+                }
                 KeyCode::Char('n') => {
                     self.close();
                     Action::NewSession
                 }
-                KeyCode::Char('g') => {
-                    self.global = !self.global;
+                KeyCode::Char('g' | 's') | KeyCode::Tab => {
+                    self.scope = self.scope.cycle();
                     self.notice = None;
-                    Action::RefreshSessions {
-                        global: self.global,
-                        include_archived: self.include_archived,
-                    }
+                    self.refresh_action()
                 }
                 KeyCode::Char('a') => {
                     self.include_archived = !self.include_archived;
                     self.notice = None;
-                    Action::RefreshSessions {
-                        global: self.global,
-                        include_archived: self.include_archived,
-                    }
+                    self.refresh_action()
                 }
                 KeyCode::Char('r') => {
                     let Some(target) = self.sessions.get(self.selected) else {
@@ -294,26 +401,33 @@ impl SessionsPanel {
             return;
         }
         let area = modal_area(frame.area());
-        if area.width < 24 || area.height < 8 {
+        if area.width < 28 || area.height < 8 {
             return;
         }
         frame.render_widget(Clear, area);
 
-        let scope_label = if self.global {
-            "All workspaces".to_owned()
-        } else {
-            cwd.file_name()
-                .and_then(|n| n.to_str())
-                .map(sanitize)
-                .unwrap_or_else(|| sanitize(&cwd.display().to_string()))
+        let dir_name = cwd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(sanitize)
+            .unwrap_or_else(|| sanitize(&cwd.display().to_string()));
+        let scope_label = match self.scope {
+            SessionScope::Project => format!("Project ({dir_name})"),
+            SessionScope::ExactCwd => format!("Exact CWD ({dir_name})"),
+            SessionScope::Global => "All workspaces".to_owned(),
         };
         let archived_tag = if self.include_archived {
             " · +archived"
         } else {
             ""
         };
+        let filter_tag = if self.query.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" · /{}", sanitize(self.query.trim()))
+        };
         let title = format!(
-            " Sessions · {scope_label}{archived_tag} ({}) ",
+            " Sessions · {scope_label}{archived_tag}{filter_tag} ({}) ",
             self.sessions.len()
         );
         let block = Block::default()
@@ -331,7 +445,9 @@ impl SessionsPanel {
         let notice_height = u16::from(self.notice.is_some());
         let footer_height = match self.mode {
             PanelMode::Browse => 1,
-            PanelMode::Rename { .. } | PanelMode::ConfirmDelete { .. } => 2,
+            PanelMode::Search { .. }
+            | PanelMode::Rename { .. }
+            | PanelMode::ConfirmDelete { .. } => 2,
         };
         let rows = Layout::vertical([
             Constraint::Min(1),
@@ -344,10 +460,12 @@ impl SessionsPanel {
         self.ensure_scroll(visible_rows);
 
         if self.sessions.is_empty() {
-            let empty_msg = if self.global {
+            let empty_msg = if !self.query.trim().is_empty() {
+                "No sessions match your search. Press Esc to clear filter."
+            } else if self.scope == SessionScope::Global {
                 "No sessions found. Press n to create a new session."
             } else {
-                "No sessions in this workspace. Press g for all workspaces or n for a new session."
+                "No sessions in this scope. Press s/g to cycle scope or n for a new session."
             };
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
@@ -358,6 +476,7 @@ impl SessionsPanel {
             );
         } else {
             let list_width = rows[0].width as usize;
+            let show_cwd = self.scope == SessionScope::Global;
             let lines: Vec<Line<'static>> = self
                 .sessions
                 .iter()
@@ -369,7 +488,7 @@ impl SessionsPanel {
                         session,
                         index == self.selected,
                         &session.id == current_id,
-                        self.global,
+                        show_cwd,
                         list_width,
                     )
                 })
@@ -391,10 +510,31 @@ impl SessionsPanel {
             PanelMode::Browse => {
                 frame.render_widget(
                     Paragraph::new(Line::from(Span::styled(
-                        "↑↓ move · Enter switch · n new · r rename · x archive · d delete · g scope · a archived · Esc close",
+                        "↑↓ move · Enter open · f fork · / search · s scope · n new · r rename · x archive · d del · a arch · Esc",
                         Style::default().fg(MUTED),
                     ))),
                     rows[2],
+                );
+            }
+            PanelMode::Search { input } => {
+                let search_rows =
+                    Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(rows[2]);
+                let prompt_cols = Layout::horizontal([Constraint::Length(8), Constraint::Min(1)])
+                    .split(search_rows[0]);
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        "Search: ",
+                        Style::default().fg(ACCENT).bold(),
+                    ))),
+                    prompt_cols[0],
+                );
+                frame.render_widget(input.as_ref(), prompt_cols[1]);
+                frame.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        "Type to filter live · Enter confirm · Esc clear",
+                        Style::default().fg(MUTED),
+                    ))),
+                    search_rows[1],
                 );
             }
             PanelMode::Rename { input, .. } => {
@@ -489,18 +629,22 @@ fn format_session_row(
         ("○", MUTED)
     };
 
-    let raw_title = session
+    let mut raw_title = session
         .title
         .as_deref()
         .map(sanitize)
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| session.id.to_string());
+    if matches!(session.origin, SessionOrigin::Fork { .. }) {
+        raw_title.push_str(" [fork]");
+    }
+
     let short_model = session
         .model
         .id
         .split_once('/')
         .map_or(session.model.id.as_str(), |(_, m)| m);
-    let updated = compact_timestamp(session.updated_at.as_str());
+    let updated = format_relative_time(session.updated_at.as_str());
 
     let mut meta_parts = Vec::new();
     if is_current {
@@ -509,6 +653,12 @@ fn format_session_row(
     if session.archived_at.is_some() {
         meta_parts.push("archived".to_owned());
     }
+    if let Some(branch) = session.workspace.git_branch.as_deref() {
+        meta_parts.push(truncate_chars(&sanitize(branch), 16));
+    }
+    if session.run_count > 0 {
+        meta_parts.push(format!("{}r", session.run_count));
+    }
     if show_cwd {
         meta_parts.push(compact_cwd(&session.cwd));
     }
@@ -516,7 +666,6 @@ fn format_session_row(
     meta_parts.push(updated);
     let meta = format!("  {}", meta_parts.join(" · "));
 
-    // Reserve space for pointer + dot + spacing + meta, keeping the title readable.
     let prefix_len = 4; // "› ● "
     let meta_len = meta.chars().count();
     let title_budget = width.saturating_sub(prefix_len + meta_len).max(12);
@@ -543,15 +692,6 @@ fn format_session_row(
         Span::styled(title, title_style),
         Span::styled(meta, Style::default().fg(MUTED)),
     ])
-}
-
-fn compact_timestamp(ts: &str) -> String {
-    // ISO-8601 UTC `YYYY-MM-DDTHH:MM:SSZ` -> `MM-DD HH:MM`
-    if ts.len() >= 16 && ts.as_bytes()[10] == b'T' {
-        format!("{} {}", &ts[5..10], &ts[11..16])
-    } else {
-        sanitize(ts)
-    }
 }
 
 fn compact_cwd(cwd: &str) -> String {
@@ -591,7 +731,9 @@ mod tests {
     use super::*;
     use crossterm::event::KeyEvent;
     use ratatui::{Terminal, backend::TestBackend};
-    use rpi_protocol::{Sequence, SessionModelRef, Timestamp, Usage};
+    use rpi_protocol::{
+        Sequence, SessionModelRef, SessionStorage, Timestamp, TitleSource, Usage, WorkspaceIdentity,
+    };
     use std::collections::BTreeMap;
 
     fn sample_session(id: &str, title: Option<&str>, cwd: &str, archived: bool) -> Session {
@@ -599,18 +741,25 @@ mod tests {
         Session {
             id: id.parse().unwrap(),
             title: title.map(str::to_owned),
+            title_source: Some(TitleSource::User),
+            origin: SessionOrigin::User,
             cwd: cwd.into(),
+            workspace: WorkspaceIdentity::default(),
             status: SessionStatus::Idle,
             loaded: id == "ses_curr01",
+            storage: SessionStorage::Persisted,
             model: SessionModelRef {
                 id: "anthropic/claude-sonnet-4-5".into(),
                 provider: Some("anthropic".into()),
             },
             active_run_id: None,
-            parent_session_id: None,
             record_seq: Sequence::new(3),
             event_seq: None,
+            run_count: 2,
+            item_count: 4,
+            active_subscribers: 1,
             usage: Usage::default(),
+            last_message_preview: None,
             last_error: None,
             metadata: BTreeMap::new(),
             created_at: ts.clone(),
@@ -624,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn picker_navigation_scope_toggles_rename_archive_and_guarded_delete() {
+    fn picker_navigation_scope_cycle_search_fork_rename_archive_and_guarded_delete() {
         let current: SessionId = "ses_curr01".parse().unwrap();
         let other: SessionId = "ses_other2".parse().unwrap();
         let mut panel = SessionsPanel::default();
@@ -633,8 +782,9 @@ mod tests {
                 sample_session("ses_curr01", Some("Current Work"), "/work/rpi", false),
                 sample_session("ses_other2", Some("Auth Bugfix"), "/work/rpi", false),
             ],
+            SessionScope::Project,
             false,
-            false,
+            None,
         );
         assert!(panel.is_open());
 
@@ -660,21 +810,63 @@ mod tests {
             }
         );
 
-        // Toggle global scope (`g`) and archived filter (`a`).
+        // 3-way scope cycle (`s`/`g`) and archived filter (`a`).
+        assert_eq!(
+            panel.event(&key(KeyCode::Char('s')), &current),
+            Action::RefreshSessions {
+                scope: SessionScope::ExactCwd,
+                include_archived: false,
+                query: None,
+            }
+        );
         assert_eq!(
             panel.event(&key(KeyCode::Char('g')), &current),
             Action::RefreshSessions {
-                global: true,
-                include_archived: false
+                scope: SessionScope::Global,
+                include_archived: false,
+                query: None,
             }
         );
         assert_eq!(
             panel.event(&key(KeyCode::Char('a')), &current),
             Action::RefreshSessions {
-                global: true,
-                include_archived: true
+                scope: SessionScope::Global,
+                include_archived: true,
+                query: None,
             }
         );
+
+        // Live search (`/` -> type -> Enter -> Esc clears filter)
+        assert_eq!(
+            panel.event(&key(KeyCode::Char('/')), &current),
+            Action::Changed
+        );
+        assert_eq!(
+            panel.event(&key(KeyCode::Char('a')), &current),
+            Action::RefreshSessions {
+                scope: SessionScope::Global,
+                include_archived: true,
+                query: Some("a".into()),
+            }
+        );
+        assert_eq!(
+            panel.event(&key(KeyCode::Enter), &current),
+            Action::RefreshSessions {
+                scope: SessionScope::Global,
+                include_archived: true,
+                query: Some("a".into()),
+            }
+        );
+        // Esc in browse clears active query first before closing.
+        assert_eq!(
+            panel.event(&key(KeyCode::Esc), &current),
+            Action::RefreshSessions {
+                scope: SessionScope::Global,
+                include_archived: true,
+                query: None,
+            }
+        );
+        assert!(panel.is_open());
 
         // Inline rename updates title via RenameSession action.
         assert_eq!(
@@ -711,7 +903,28 @@ mod tests {
             Action::DeleteSession(other.clone())
         );
 
-        // Enter switches to selected session and closes panel.
+        // Fork (`f`) closes panel and emits ForkSession for the selected session.
+        assert_eq!(
+            panel.event(&key(KeyCode::Char('f')), &current),
+            Action::ForkSession {
+                session_id: other.clone(),
+                from_item_id: None,
+            }
+        );
+        assert!(!panel.is_open());
+
+        // Reopen and press Enter -> ResumeSession.
+        panel.open(
+            vec![sample_session(
+                "ses_other2",
+                Some("Auth Bugfix"),
+                "/work/rpi",
+                false,
+            )],
+            SessionScope::Project,
+            false,
+            None,
+        );
         assert_eq!(
             panel.event(&key(KeyCode::Enter), &current),
             Action::ResumeSession(other)
@@ -733,8 +946,9 @@ mod tests {
                 ),
                 sample_session("ses_other2", None, "/Users/dev/work/other-app", true),
             ],
+            SessionScope::Global,
             true,
-            true,
+            None,
         );
 
         let backend = TestBackend::new(100, 20);

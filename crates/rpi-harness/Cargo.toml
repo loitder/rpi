@@ -11,6 +11,7 @@ rpi-ai = { path = "../rpi-ai" }
 rpi-agent = { path = "../rpi-agent" }
 rpi-policy = { path = "../rpi-policy" }
 rpi-protocol = { path = "../rpi-protocol" }
+rpi-session = { path = "../rpi-session" }
 serde.workspace = true
 serde_json.workspace = true
 schemars = "1"

@@ -2,14 +2,11 @@
 mod approval;
 mod command;
 mod handle;
-pub(crate) mod identity;
-mod input;
+pub(crate) mod input;
 pub(crate) mod owner;
-pub(crate) mod persistence;
-pub(crate) mod record;
-pub(crate) mod state;
 mod view;
 
+pub use command::OpenSessionOverrides;
 pub use handle::SessionHandle;
 pub(crate) use input::{plain_message, plain_messages};
 pub(crate) use owner::Session;

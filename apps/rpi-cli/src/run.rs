@@ -25,8 +25,15 @@ pub(crate) async fn run(args: RunSubcommand) -> anyhow::Result<ExitCode> {
         // Non-interactive `rpi run` defaults to `read_only` when `--mode` is omitted,
         // and auto-denies any interactive approval prompts so headless runs fail closed.
         let session_target = match args.resume.as_deref() {
-            Some(id) => SessionTarget::OpenId(id),
-            None => SessionTarget::CreateNew,
+            Some(id) => SessionTarget::OpenId {
+                id_or_prefix: id,
+                fork: false,
+            },
+            None => SessionTarget::CreateNew {
+                persistence: args
+                    .ephemeral
+                    .then_some(rpi_protocol::SessionStorage::Memory),
+            },
         };
         let session = connect::resolve_session(
             &conn.client,

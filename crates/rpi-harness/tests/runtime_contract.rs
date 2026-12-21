@@ -173,12 +173,14 @@ async fn independent_sessions_have_live_snapshots_and_cancel_without_blocking_ea
     assert_eq!(runtime.list().await.len(), 2);
     assert!(matches!(
         a.submit(input("busy")).await,
-        Err(SessionError::Busy { .. })
+        Err(SessionError::Store(rpi_harness::StoreError::Busy { .. }))
     ));
     let wrong_run = RunId::try_new("run_999999").unwrap();
     assert!(matches!(
         a.cancel(&wrong_run).await,
-        Err(SessionError::StaleRun { .. })
+        Err(SessionError::Store(
+            rpi_harness::StoreError::StaleRun { .. }
+        ))
     ));
     a.cancel(&ar.id).await.unwrap();
     assert_eq!(a.wait(&ar.id).await.unwrap().status, RunStatus::Cancelled);
@@ -221,12 +223,15 @@ async fn steering_is_consumed_in_the_same_run_and_stale_controls_are_rejected() 
     }));
     assert!(matches!(
         session.steer(&run.id, input("too late")).await,
-        Err(SessionError::StaleRun { expected: None, .. })
+        Err(SessionError::Store(rpi_harness::StoreError::StaleRun {
+            expected: None,
+            ..
+        }))
     ));
     let unknown = RunId::try_new("run_000099").unwrap();
     assert!(matches!(
         session.wait(&unknown).await,
-        Err(SessionError::UnknownRun(_))
+        Err(SessionError::Store(rpi_harness::StoreError::UnknownRun(_)))
     ));
     runtime.shutdown().await.unwrap();
 }
@@ -401,12 +406,18 @@ async fn detaching_clients_does_not_cancel_work_and_close_does() {
 #[tokio::test]
 async fn acceptance_is_durable_and_close_releases_ownership_with_clients_attached() {
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("ses_durable.jsonl");
+    let store_root = root.path().join("sessions");
+    let sid = rpi_protocol::SessionId::try_new("ses_durable").unwrap();
+    let session_dir = store_root.join(sid.as_str());
+    let events_path = session_dir.join("events.jsonl");
     let runtime = Runtime::new();
     let (client, model, adapter) = client(vec![gated("pending", Arc::new(Notify::new()))]);
     let handle = runtime
         .create_session(SessionOptions {
-            persistence: SessionPersistence::Jsonl(path.clone()),
+            session_id: Some(sid),
+            persistence: SessionPersistence::Persisted {
+                store_root: store_root.clone(),
+            },
             workspace: unrestricted_workspace(root.path()),
             ..SessionOptions::new(client.clone(), model.clone())
         })
@@ -414,7 +425,7 @@ async fn acceptance_is_durable_and_close_releases_ownership_with_clients_attache
         .unwrap();
     let run = handle.submit(input("durable accepted text")).await.unwrap();
     // No event-stream delivery is needed to establish acceptance durability.
-    let journal = std::fs::read_to_string(&path).unwrap();
+    let journal = std::fs::read_to_string(&events_path).unwrap();
     assert!(journal.contains("durable accepted text"));
     assert!(
         journal
@@ -435,7 +446,7 @@ async fn acceptance_is_durable_and_close_releases_ownership_with_clients_attache
                 workspace: unrestricted_workspace(root.path()),
                 ..SessionOptions::new(client, model)
             },
-            &path,
+            &session_dir,
         )
         .await
         .unwrap();
@@ -478,7 +489,11 @@ async fn checkout_and_compaction_update_the_active_projection_and_preserve_branc
     assert!(!requested.contains("second task"));
     let retained = tree.nodes[4].item_id.clone();
     let (compaction_item, _) = session
-        .compact(Some("completed the first task".into()), Some(retained))
+        .compact(
+            None,
+            Some("completed the first task".into()),
+            Some(retained),
+        )
         .await
         .unwrap();
     assert!(matches!(compaction_item, Item::Compaction { .. }));
@@ -601,7 +616,9 @@ async fn token_traffic_cannot_starve_cancellation_or_reliable_settlement() {
 #[tokio::test]
 async fn concurrent_close_and_shutdown_join_before_releasing_the_writer() {
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("ses_joined.jsonl");
+    let store_root = root.path().join("sessions");
+    let sid = rpi_protocol::SessionId::try_new("ses_joined").unwrap();
+    let session_dir = store_root.join(sid.as_str());
     let runtime = Runtime::new();
     let (client, model, adapter) = client(vec![gated("pending", Arc::new(Notify::new()))]);
     let options = SessionOptions {
@@ -610,7 +627,10 @@ async fn concurrent_close_and_shutdown_join_before_releasing_the_writer() {
     };
     let session = runtime
         .create_session(SessionOptions {
-            persistence: SessionPersistence::Jsonl(path.clone()),
+            session_id: Some(sid),
+            persistence: SessionPersistence::Persisted {
+                store_root: store_root.clone(),
+            },
             ..options.clone()
         })
         .await
@@ -630,7 +650,10 @@ async fn concurrent_close_and_shutdown_join_before_releasing_the_writer() {
         RunStatus::Cancelled
     );
     let next_runtime = Runtime::new();
-    let reopened = next_runtime.open_session(options, &path).await.unwrap();
+    let reopened = next_runtime
+        .open_session(options, &session_dir)
+        .await
+        .unwrap();
     assert_eq!(reopened.session_id(), session.session_id());
     assert_eq!(session.snapshot().session.status, SessionStatus::Closed);
     next_runtime.shutdown().await.unwrap();

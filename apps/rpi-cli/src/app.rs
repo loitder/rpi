@@ -37,11 +37,14 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<ExitCode> {
             let conn =
                 connect::connect_remote(&endpoint, attach_args.token, attach_args.cwd.as_deref())?;
             let target = if attach_args.new_session {
-                SessionTarget::CreateNew
+                SessionTarget::CreateNew { persistence: None }
             } else if let Some(id) = session_id.as_deref() {
-                SessionTarget::OpenId(id)
+                SessionTarget::OpenId {
+                    id_or_prefix: id,
+                    fork: false,
+                }
             } else {
-                SessionTarget::AttachLatestOrCreate
+                SessionTarget::AttachLatestOrCreate { exact_cwd: false }
             };
             let session = connect::resolve_session(
                 &conn.client,
@@ -57,8 +60,14 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<ExitCode> {
             ensure_terminal()?;
             let conn = connect::connect_local(&resume_args.local).await?;
             let target = match resume_args.session_id.as_deref() {
-                Some(id) => SessionTarget::OpenId(id),
-                None => SessionTarget::ResumeLatest,
+                Some(id) => SessionTarget::OpenId {
+                    id_or_prefix: id,
+                    fork: resume_args.fork,
+                },
+                None => SessionTarget::ResumeLatest {
+                    exact_cwd: resume_args.exact_cwd,
+                    fork: resume_args.fork,
+                },
             };
             let session_result = connect::resolve_session(
                 &conn.client,
@@ -82,7 +91,9 @@ pub(crate) async fn run(args: Args) -> anyhow::Result<ExitCode> {
             let conn = connect::connect_local(&args.local).await?;
             let session_result = connect::resolve_session(
                 &conn.client,
-                SessionTarget::CreateNew,
+                SessionTarget::CreateNew {
+                    persistence: Some(rpi_protocol::SessionStorage::Draft),
+                },
                 &args.options,
                 None,
                 &conn.cwd,

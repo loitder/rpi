@@ -2,8 +2,10 @@
 
 use rpi_harness::{RuntimeError, SessionError};
 use rpi_protocol::{
-    ApiErrorBody, ApiErrorEnvelope, ApprovalId, ErrorCode, ErrorType, ItemId, RunId, SessionId,
+    ApiErrorBody, ApiErrorEnvelope, ApprovalId, ArtifactId, ErrorCode, ErrorType, ItemId, RunId,
+    SessionId,
 };
+use rpi_session::StoreError;
 use std::path::PathBuf;
 
 /// Error parsing a [`crate::ListenAddr`] from a CLI flag or configuration string.
@@ -113,6 +115,23 @@ pub enum ServerError {
     /// Requested skill is not available in the session workspace.
     #[error("skill not found: {0}")]
     SkillNotFound(String),
+    /// Requested session artifact does not exist.
+    #[error("artifact not found: {0}")]
+    ArtifactNotFound(ArtifactId),
+    /// Requested line-based reading on a non-text artifact (such as an image).
+    #[error("artifact is not a UTF-8 text artifact: {0}")]
+    NonTextArtifact(ArtifactId),
+    /// Supplied media type is not in the supported whitelist.
+    #[error("unsupported media type: {0}")]
+    UnsupportedMediaType(String),
+    /// Session ID prefix matched more than one candidate session.
+    #[error("ambiguous session prefix `{prefix}` matched {} candidates", candidates.len())]
+    AmbiguousPrefix {
+        /// Caller-supplied session ID prefix.
+        prefix: String,
+        /// Matching candidate session IDs.
+        candidates: Vec<SessionId>,
+    },
     /// Requested HTTP route does not exist.
     #[error("endpoint not found: {0}")]
     RouteNotFound(String),
@@ -204,16 +223,20 @@ impl ServerError {
             | Self::ApprovalNotFound(_)
             | Self::ModelNotFound(_)
             | Self::SkillNotFound(_)
+            | Self::ArtifactNotFound(_)
             | Self::RouteNotFound(_) => 404,
             Self::WaitTimeout { .. } => 408,
             Self::SessionBusy { .. }
             | Self::SessionAlreadyExists(_)
             | Self::StaleRun { .. }
             | Self::ApprovalConflict(_)
-            | Self::IdempotencyConflict => 409,
+            | Self::IdempotencyConflict
+            | Self::AmbiguousPrefix { .. } => 409,
+            Self::UnsupportedMediaType(_) => 415,
             Self::InvalidApprovalDecision(_)
             | Self::InvalidCursor(_)
-            | Self::InvalidCompactionBoundary(_) => 422,
+            | Self::InvalidCompactionBoundary(_)
+            | Self::NonTextArtifact(_) => 422,
             Self::SessionLocked(_) => 423,
             Self::ServerOverloaded { .. } => 429,
             Self::SessionFaulted(_) | Self::SessionCorrupt(_) | Self::Internal(_) => 500,
@@ -271,6 +294,31 @@ impl ServerError {
             }
             Self::SkillNotFound(_) => {
                 ApiErrorBody::new(ErrorCode::SkillNotFound, self.to_string()).with_param("name")
+            }
+            Self::ArtifactNotFound(_) => {
+                ApiErrorBody::new(ErrorCode::ArtifactNotFound, self.to_string())
+            }
+            Self::NonTextArtifact(_) => {
+                ApiErrorBody::new(ErrorCode::NonTextArtifact, self.to_string())
+            }
+            Self::UnsupportedMediaType(_) => {
+                ApiErrorBody::new(ErrorCode::UnsupportedMediaType, self.to_string())
+            }
+            Self::AmbiguousPrefix { prefix, candidates } => {
+                let mut details = serde_json::Map::new();
+                details.insert("prefix".into(), serde_json::Value::String(prefix.clone()));
+                details.insert(
+                    "candidates".into(),
+                    serde_json::Value::Array(
+                        candidates
+                            .iter()
+                            .map(|id| serde_json::Value::String(id.to_string()))
+                            .collect(),
+                    ),
+                );
+                ApiErrorBody::new(ErrorCode::AmbiguousPrefix, self.to_string())
+                    .with_param("prefix")
+                    .with_details(details)
             }
             Self::RouteNotFound(msg) => {
                 ApiErrorBody::custom(ErrorType::NotFoundError, "not_found", msg.clone(), false)
@@ -352,9 +400,51 @@ impl ServerError {
     }
 }
 
+impl From<StoreError> for ServerError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::NotFound(id) => Self::SessionNotFound(id),
+            StoreError::Locked(path) => Self::SessionLocked(path.display().to_string()),
+            StoreError::Corrupt { record_seq, reason } => {
+                Self::SessionCorrupt(format!("record {record_seq}: {reason}"))
+            }
+            StoreError::UnsupportedSchemaVersion { found, expected } => Self::SessionCorrupt(
+                format!("unsupported session schema version {found} (expected {expected})"),
+            ),
+            StoreError::Invalid(msg) => Self::InvalidParameter {
+                param: None,
+                message: msg,
+            },
+            StoreError::InvalidCursor(msg) => Self::InvalidCursor(msg),
+            StoreError::InvalidCompactionBoundary(msg) => Self::InvalidCompactionBoundary(msg),
+            StoreError::UnknownRun(id) => Self::RunNotFound(id),
+            StoreError::UnknownItem(id) => Self::ItemNotFound(id),
+            StoreError::UnknownApproval(id) => Self::ApprovalNotFound(id),
+            StoreError::ApprovalConflict(id) => Self::ApprovalConflict(id),
+            StoreError::Busy { active_run_id } => Self::SessionBusy { active_run_id },
+            StoreError::StaleRun { expected, actual } => Self::StaleRun { expected, actual },
+            StoreError::ArtifactNotFound(id) => Self::ArtifactNotFound(id),
+            StoreError::NonTextArtifact(id) => Self::NonTextArtifact(id),
+            StoreError::UnsupportedMediaType(mt) => Self::UnsupportedMediaType(mt),
+            StoreError::ArtifactLimitExceeded { limit_bytes } => Self::InvalidParameter {
+                param: None,
+                message: format!("memory artifact quota exceeded ({limit_bytes} bytes)"),
+            },
+            StoreError::AmbiguousPrefix { prefix, candidates } => {
+                Self::AmbiguousPrefix { prefix, candidates }
+            }
+            StoreError::Io { path, source } => {
+                Self::Internal(format!("I/O error accessing {}: {source}", path.display()))
+            }
+            other => Self::Internal(other.to_string()),
+        }
+    }
+}
+
 impl From<SessionError> for ServerError {
     fn from(error: SessionError) -> Self {
         match error {
+            SessionError::Store(err) => Self::from(err),
             SessionError::BlankInput => Self::BlankInput,
             SessionError::InvalidInput(msg) => Self::InvalidParameter {
                 param: Some("input".into()),
@@ -364,21 +454,8 @@ impl From<SessionError> for ServerError {
                 param: None,
                 message: msg,
             },
-            SessionError::InvalidCursor(msg) => Self::InvalidCursor(msg),
-            SessionError::InvalidCompactionBoundary(msg) => Self::InvalidCompactionBoundary(msg),
             SessionError::InvalidApprovalDecision(msg) => Self::InvalidApprovalDecision(msg),
-            SessionError::NotFound(id) => Self::SessionNotFound(id),
-            SessionError::UnknownRun(id) => Self::RunNotFound(id),
-            SessionError::UnknownItem(id) => Self::ItemNotFound(id),
-            SessionError::UnknownApproval(id) => Self::ApprovalNotFound(id),
             SessionError::UnknownSkill(name) => Self::SkillNotFound(name),
-            SessionError::ApprovalConflict(id) => Self::ApprovalConflict(id),
-            SessionError::Busy { active_run_id } => Self::SessionBusy { active_run_id },
-            SessionError::StaleRun { expected, actual } => Self::StaleRun { expected, actual },
-            SessionError::Corrupt { record_seq, reason } => {
-                Self::SessionCorrupt(format!("record {record_seq}: {reason}"))
-            }
-            SessionError::Locked(path) => Self::SessionLocked(path.display().to_string()),
             SessionError::Faulted(msg) => Self::SessionFaulted(msg),
             SessionError::Closed => Self::SessionFaulted("session is closed".into()),
             SessionError::ShuttingDown => Self::ServerShuttingDown,
@@ -389,25 +466,31 @@ impl From<SessionError> for ServerError {
             SessionError::Incomplete { reason, .. } => Self::Internal(reason),
             SessionError::Run { source, .. } => Self::Internal(source.to_string()),
             SessionError::RunFailed(inner) => match inner.as_ref() {
+                SessionError::Store(err) => Self::from(match err {
+                    StoreError::NotFound(id) => StoreError::NotFound(id.clone()),
+                    StoreError::Locked(path) => StoreError::Locked(path.clone()),
+                    StoreError::Corrupt { record_seq, reason } => StoreError::Corrupt {
+                        record_seq: *record_seq,
+                        reason: reason.clone(),
+                    },
+                    StoreError::UnknownRun(id) => StoreError::UnknownRun(id.clone()),
+                    StoreError::UnknownItem(id) => StoreError::UnknownItem(id.clone()),
+                    StoreError::UnknownApproval(id) => StoreError::UnknownApproval(id.clone()),
+                    StoreError::ApprovalConflict(id) => StoreError::ApprovalConflict(id.clone()),
+                    StoreError::Busy { active_run_id } => StoreError::Busy {
+                        active_run_id: active_run_id.clone(),
+                    },
+                    StoreError::StaleRun { expected, actual } => StoreError::StaleRun {
+                        expected: expected.clone(),
+                        actual: actual.clone(),
+                    },
+                    StoreError::ArtifactNotFound(id) => StoreError::ArtifactNotFound(id.clone()),
+                    StoreError::NonTextArtifact(id) => StoreError::NonTextArtifact(id.clone()),
+                    other => StoreError::Invalid(other.to_string()),
+                }),
                 SessionError::BlankInput => Self::BlankInput,
-                SessionError::NotFound(id) => Self::SessionNotFound(id.clone()),
-                SessionError::UnknownRun(id) => Self::RunNotFound(id.clone()),
-                SessionError::UnknownItem(id) => Self::ItemNotFound(id.clone()),
-                SessionError::UnknownApproval(id) => Self::ApprovalNotFound(id.clone()),
                 SessionError::UnknownSkill(name) => Self::SkillNotFound(name.clone()),
-                SessionError::ApprovalConflict(id) => Self::ApprovalConflict(id.clone()),
-                SessionError::Busy { active_run_id } => Self::SessionBusy {
-                    active_run_id: active_run_id.clone(),
-                },
-                SessionError::StaleRun { expected, actual } => Self::StaleRun {
-                    expected: expected.clone(),
-                    actual: actual.clone(),
-                },
-                SessionError::Locked(path) => Self::SessionLocked(path.display().to_string()),
                 SessionError::ShuttingDown => Self::ServerShuttingDown,
-                SessionError::Corrupt { record_seq, reason } => {
-                    Self::SessionCorrupt(format!("record {record_seq}: {reason}"))
-                }
                 SessionError::Faulted(msg) => Self::SessionFaulted(msg.clone()),
                 other => Self::Internal(other.to_string()),
             },

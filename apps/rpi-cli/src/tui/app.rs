@@ -5,10 +5,11 @@ use super::{
     input::{Action, Editor},
     notify,
     permissions::PermissionsPanel,
-    sessions::SessionsPanel,
+    sessions::{SessionScope, SessionsPanel},
     skills::Skills,
     terminal::Terminal,
     transcript::Transcript,
+    tree::TreePanel,
     trust_prompt::TrustPrompt,
     view::{self, DrawPhase},
 };
@@ -94,6 +95,7 @@ pub(super) struct UiSession {
     pub permissions: Option<SessionPermissionsView>,
     pub permissions_panel: PermissionsPanel,
     pub sessions_panel: SessionsPanel,
+    pub tree_panel: TreePanel,
     pub trust_prompt: TrustPrompt,
     pub editor: Editor,
     pub transcript: Transcript,
@@ -115,6 +117,7 @@ impl UiSession {
             permissions: None,
             permissions_panel: PermissionsPanel::default(),
             sessions_panel: SessionsPanel::default(),
+            tree_panel: TreePanel::default(),
             trust_prompt: TrustPrompt::default(),
             editor: Editor::default(),
             transcript,
@@ -173,6 +176,9 @@ impl UiSession {
         }
         if self.sessions_panel.is_open() {
             return self.sessions_panel.event(&event, &self.session.id);
+        }
+        if self.tree_panel.is_open() {
+            return self.tree_panel.event(&event, &self.session.id);
         }
         if self.skills.panel_open() {
             return self
@@ -418,17 +424,18 @@ impl App {
                     .get(&self.current)
                     .is_some_and(|s| s.sessions_panel.is_open());
                 if panel_open {
-                    let (global, include_archived) = self
+                    let (scope, include_archived, query) = self
                         .states
                         .get(&self.current)
                         .map(|s| {
                             (
-                                s.sessions_panel.global(),
+                                s.sessions_panel.scope(),
                                 s.sessions_panel.include_archived(),
+                                s.sessions_panel.query(),
                             )
                         })
-                        .unwrap_or((false, false));
-                    self.dispatch_refresh_sessions(global, include_archived);
+                        .unwrap_or((SessionScope::Project, false, None));
+                    self.dispatch_refresh_sessions(scope, include_archived, query);
                 } else {
                     for line in notice {
                         self.notice(&sid, &line);
@@ -437,23 +444,36 @@ impl App {
             }
             Ok(Outcome::SessionsPanel {
                 sessions,
-                global,
+                scope,
                 include_archived,
+                query,
             }) => {
                 if let Some(state) = self.states.get_mut(&id) {
                     state.transcript.leave_browse();
                     state.skills.close();
                     state.permissions_panel.close();
+                    state.tree_panel.close();
                     if state.sessions_panel.is_open()
-                        && state.sessions_panel.global() == global
+                        && state.sessions_panel.scope() == scope
                         && state.sessions_panel.include_archived() == include_archived
+                        && state.sessions_panel.query() == query
                     {
                         state.sessions_panel.sync(sessions);
                     } else {
                         state
                             .sessions_panel
-                            .open(sessions, global, include_archived);
+                            .open(sessions, scope, include_archived, query);
                     }
+                    state.unread |= id != self.current;
+                }
+            }
+            Ok(Outcome::Tree(tree)) => {
+                if let Some(state) = self.states.get_mut(&id) {
+                    state.transcript.leave_browse();
+                    state.skills.close();
+                    state.permissions_panel.close();
+                    state.sessions_panel.close();
+                    state.tree_panel.open(tree);
                     state.unread |= id != self.current;
                 }
             }
@@ -462,9 +482,10 @@ impl App {
                 if let Some(state) = self.states.get_mut(&self.current) {
                     state.set_toast(format!("Deleted session {deleted_id}"));
                     if state.sessions_panel.is_open() {
-                        let global = state.sessions_panel.global();
+                        let scope = state.sessions_panel.scope();
                         let include_archived = state.sessions_panel.include_archived();
-                        self.dispatch_refresh_sessions(global, include_archived);
+                        let query = state.sessions_panel.query();
+                        self.dispatch_refresh_sessions(scope, include_archived, query);
                     }
                 }
             }
@@ -472,6 +493,7 @@ impl App {
                 if let Some(state) = self.states.get_mut(&id) {
                     state.transcript.leave_browse();
                     state.sessions_panel.close();
+                    state.tree_panel.close();
                     state.skills.open(skills);
                     state.unread |= id != self.current;
                 }
@@ -481,6 +503,7 @@ impl App {
                     state.transcript.leave_browse();
                     state.skills.close();
                     state.sessions_panel.close();
+                    state.tree_panel.close();
                     state.permissions_panel.open(&view);
                     state.permissions = Some(*view);
                     state.unread |= id != self.current;
@@ -830,10 +853,53 @@ impl App {
                 }
             }
             Action::RefreshSessions {
-                global,
+                scope,
                 include_archived,
+                query,
             } => {
-                self.dispatch_refresh_sessions(global, include_archived);
+                self.dispatch_refresh_sessions(scope, include_archived, query);
+            }
+            Action::ForkSession {
+                session_id,
+                from_item_id,
+            } => {
+                let client = self.client.clone();
+                let current_id = self.current.clone();
+                self.operations.push(
+                    async move {
+                        let result = async {
+                            let forked = client
+                                .fork_session(
+                                    &session_id,
+                                    rpi_protocol::ForkSessionRequest {
+                                        from_item_id,
+                                        title: None,
+                                        metadata: None,
+                                    },
+                                )
+                                .await?;
+                            let opened = client
+                                .open_session(
+                                    &forked.id,
+                                    rpi_protocol::OpenSessionRequest::default(),
+                                )
+                                .await?;
+                            Ok::<Outcome, anyhow::Error>(Outcome::Switched(Box::new(
+                                opened.session,
+                            )))
+                        }
+                        .await;
+                        (current_id, false, result)
+                    }
+                    .boxed(),
+                );
+            }
+            Action::CheckoutNode(item_id) => {
+                let target = item_id
+                    .as_ref()
+                    .map_or_else(|| "root".to_owned(), ToString::to_string);
+                let input = Input::parse(&format!("/checkout {target}"))?;
+                self.enqueue(self.current.clone(), input);
             }
             Action::RenameSession { session_id, title } => {
                 let client = self.client.clone();
@@ -960,7 +1026,12 @@ impl App {
         Ok(())
     }
 
-    fn dispatch_refresh_sessions(&mut self, global: bool, include_archived: bool) {
+    fn dispatch_refresh_sessions(
+        &mut self,
+        scope: SessionScope,
+        include_archived: bool,
+        text_query: Option<String>,
+    ) {
         let client = self.client.clone();
         let id = self.current.clone();
         let cwd = self
@@ -976,16 +1047,26 @@ impl App {
                     ArchivedFilter::False
                 };
                 let mut query = ListSessionsQuery::new().with_archived(archived);
-                if !global {
-                    query = query.with_cwd(cwd);
+                match scope {
+                    SessionScope::Project => {
+                        query = query.with_project_cwd(cwd);
+                    }
+                    SessionScope::ExactCwd => {
+                        query = query.with_cwd(cwd);
+                    }
+                    SessionScope::Global => {}
+                }
+                if let Some(ref q) = text_query {
+                    query = query.with_query(q.clone());
                 }
                 let result = client
                     .list_sessions(query)
                     .await
                     .map(|page| Outcome::SessionsPanel {
                         sessions: page.data,
-                        global,
+                        scope,
                         include_archived,
+                        query: text_query,
                     })
                     .map_err(Into::into);
                 (id, false, result)
@@ -1025,6 +1106,7 @@ impl App {
         if state.pending_approvals.is_empty()
             && (state.permissions_panel.close()
                 || state.sessions_panel.close()
+                || state.tree_panel.close()
                 || state.skills.close())
         {
             self.frames.dirty = true;
@@ -1686,7 +1768,7 @@ tool = "write"
         }
         assert_ne!(app.current, current_id);
         assert_eq!(
-            app.states[&app.current].session.parent_session_id.as_ref(),
+            app.states[&app.current].session.origin.parent_session_id(),
             Some(&current_id)
         );
 

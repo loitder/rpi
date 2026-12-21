@@ -7,13 +7,14 @@ use crate::{
 };
 use anyhow::{Context, bail};
 use rpi_client::{
-    Client, ListSessionsQuery,
+    Client, ClientError, ListSessionsQuery,
     daemon::{DEFAULT_IDLE_UNLOAD_SECONDS, DaemonSpec, connect_or_spawn},
 };
 use rpi_config::RpiHome;
 use rpi_protocol::{
-    ArchivedFilter, CreateSessionRequest, ModelOptionsPatch, OpenSessionRequest, PermissionModeDto,
-    PermissionsConfigDto, Session, SessionId,
+    ArchivedFilter, CreateSessionRequest, ErrorCode, ForkSessionRequest, ModelOptionsPatch,
+    OpenSessionRequest, PermissionModeDto, PermissionsConfigDto, Session, SessionId,
+    SessionStorage,
 };
 use rpi_server::{BootstrapOverrides, ServerHost};
 use std::path::{Path, PathBuf};
@@ -45,14 +46,48 @@ impl ConnectedClient {
 
 /// Strategy for selecting or creating the initial session.
 pub(crate) enum SessionTarget<'a> {
-    /// Always create a fresh session.
-    CreateNew,
-    /// Open a specific session by ID (`ses_*`).
-    OpenId(&'a str),
-    /// Open the most recently updated non-archived session in `cwd`, or fail if none exists.
-    ResumeLatest,
-    /// Open the most recently updated non-archived session in `cwd`, or create a new one if none exists.
-    AttachLatestOrCreate,
+    /// Always create a fresh session with optional explicit storage mode.
+    CreateNew { persistence: Option<SessionStorage> },
+    /// Open a specific session by full ID or unique prefix (`ses_*`), optionally forking first.
+    OpenId { id_or_prefix: &'a str, fork: bool },
+    /// Open the most recently updated non-archived session in project/cwd, or fail if none exists.
+    ResumeLatest { exact_cwd: bool, fork: bool },
+    /// Open the most recently updated non-archived session in project/cwd, or create a new one if none exists.
+    AttachLatestOrCreate { exact_cwd: bool },
+}
+
+/// Resolves a full `ses_*` session ID or unique short prefix via the control plane,
+/// formatting candidate IDs nicely on `409 ambiguous_prefix`.
+pub(crate) async fn resolve_session_id(client: &Client, raw: &str) -> anyhow::Result<SessionId> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::invalid_arg("session id must not be blank").into());
+    }
+    match client.resolve_session_prefix(trimmed).await {
+        Ok(resolved) => Ok(resolved.session_id),
+        Err(ClientError::Api(body)) if body.known_code() == Some(ErrorCode::AmbiguousPrefix) => {
+            let candidates = body
+                .details
+                .as_ref()
+                .and_then(|d| d.get("candidates"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .map(|id| format!("  - {id}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            if candidates.is_empty() {
+                bail!("{}", body.message);
+            }
+            bail!(
+                "ambiguous session prefix `{trimmed}`; matching sessions:\n{candidates}\nSpecify a longer prefix."
+            );
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Resolves the canonical working directory from an optional CLI `-C/--cwd` path.
@@ -192,43 +227,67 @@ pub(crate) async fn resolve_session(
 
     let cwd_str = cwd.to_string_lossy().into_owned();
     match target {
-        SessionTarget::OpenId(raw_id) => {
-            let session_id: SessionId = raw_id.parse().map_err(|err| {
-                CliError::invalid_arg(format!("invalid session id `{raw_id}`: {err}"))
-            })?;
+        SessionTarget::OpenId { id_or_prefix, fork } => {
+            let mut session_id = resolve_session_id(client, id_or_prefix).await?;
+            if fork {
+                let forked = client
+                    .fork_session(&session_id, ForkSessionRequest::default())
+                    .await?;
+                session_id = forked.id;
+            }
             let opened = client.open_session(&session_id, open_request()).await?;
             Ok(opened.session)
         }
-        SessionTarget::ResumeLatest => {
-            let latest = find_latest_session(client, &cwd_str).await?;
+        SessionTarget::ResumeLatest { exact_cwd, fork } => {
+            let latest = find_latest_session(client, &cwd_str, exact_cwd).await?;
             let Some(latest) = latest else {
                 bail!("no previous session found for `{cwd_str}`; start a new session with `rpi`");
             };
-            let opened = client.open_session(&latest.id, open_request()).await?;
+            let mut target_id = latest.id;
+            if fork {
+                let forked = client
+                    .fork_session(&target_id, ForkSessionRequest::default())
+                    .await?;
+                target_id = forked.id;
+            }
+            let opened = client.open_session(&target_id, open_request()).await?;
             Ok(opened.session)
         }
-        SessionTarget::AttachLatestOrCreate => {
-            if let Some(latest) = find_latest_session(client, &cwd_str).await? {
+        SessionTarget::AttachLatestOrCreate { exact_cwd } => {
+            if let Some(latest) = find_latest_session(client, &cwd_str, exact_cwd).await? {
                 let opened = client.open_session(&latest.id, open_request()).await?;
                 return Ok(opened.session);
             }
-            create_session(client, cwd_str, options, model_options, permissions).await
+            create_session(client, cwd_str, options, model_options, permissions, None).await
         }
-        SessionTarget::CreateNew => {
-            create_session(client, cwd_str, options, model_options, permissions).await
+        SessionTarget::CreateNew { persistence } => {
+            create_session(
+                client,
+                cwd_str,
+                options,
+                model_options,
+                permissions,
+                persistence,
+            )
+            .await
         }
     }
 }
 
-async fn find_latest_session(client: &Client, cwd_str: &str) -> anyhow::Result<Option<Session>> {
-    let page = client
-        .list_sessions(
-            ListSessionsQuery::new()
-                .with_cwd(cwd_str.to_owned())
-                .with_archived(ArchivedFilter::False)
-                .with_limit(1),
-        )
-        .await?;
+async fn find_latest_session(
+    client: &Client,
+    cwd_str: &str,
+    exact_cwd: bool,
+) -> anyhow::Result<Option<Session>> {
+    let mut query = ListSessionsQuery::new()
+        .with_archived(ArchivedFilter::False)
+        .with_limit(1);
+    query = if exact_cwd {
+        query.with_cwd(cwd_str.to_owned())
+    } else {
+        query.with_project_cwd(cwd_str.to_owned())
+    };
+    let page = client.list_sessions(query).await?;
     Ok(page.data.into_iter().next())
 }
 
@@ -238,6 +297,7 @@ async fn create_session(
     options: &RunOptionsArgs,
     model_options: Option<ModelOptionsPatch>,
     permissions: Option<PermissionsConfigDto>,
+    persistence: Option<SessionStorage>,
 ) -> anyhow::Result<Session> {
     let session = client
         .create_session(CreateSessionRequest {
@@ -246,6 +306,7 @@ async fn create_session(
             options: model_options,
             permissions,
             max_steps: options.max_steps,
+            persistence,
             ..CreateSessionRequest::default()
         })
         .await?;

@@ -192,7 +192,7 @@ async fn hook_replaced_parallel_tools_still_execute_serially_and_commit_raw_and_
         ]),
         text("done"),
     ]);
-    let path = root.path().join("replacement.jsonl");
+    let path = root.path().join("ses_replacement.jsonl");
     let mut session = Fixture::create(client, model, settings, &path)
         .await
         .unwrap();
@@ -212,8 +212,12 @@ async fn hook_replaced_parallel_tools_still_execute_serially_and_commit_raw_and_
             .collect::<Vec<_>>(),
         ["final", "final"]
     );
+    let events_path = root
+        .path()
+        .join(session.session_id().as_str())
+        .join("events.jsonl");
     session.close().await.unwrap();
-    let records: Vec<Value> = std::fs::read_to_string(path)
+    let records: Vec<Value> = std::fs::read_to_string(events_path)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -223,8 +227,8 @@ async fn hook_replaced_parallel_tools_still_execute_serially_and_commit_raw_and_
         .filter(|record| record["type"] == "tool_settled")
         .map(|record| {
             (
-                record["call_id"].as_str().unwrap(),
-                record["final_result"].as_bool().unwrap(),
+                record["callId"].as_str().unwrap(),
+                record["finalResult"].as_bool().unwrap(),
                 record["content"].as_str().unwrap(),
             )
         })

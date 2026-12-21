@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use rpi_protocol::{ItemId, PermissionModeDto, ReasoningEffort, SessionId};
+use rpi_protocol::{ExportFormat, ItemId, PermissionModeDto, ReasoningEffort, SessionKind};
 use rpi_server::ListenAddr;
 use std::path::PathBuf;
 
@@ -99,9 +99,15 @@ pub(crate) struct RunOptionsArgs {
 /// Arguments for `rpi resume [SESSION_ID]`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct ResumeArgs {
-    /// Specific session ID (`ses_*`) to open; resumes the latest session in cwd when omitted
+    /// Specific session ID or unique prefix (`ses_*`) to open; resumes the latest project session when omitted
     #[arg(value_name = "SESSION_ID", value_parser = nonblank)]
     pub session_id: Option<String>,
+    /// Fork the resolved session into a new branch before opening it in the TUI
+    #[arg(long)]
+    pub fork: bool,
+    /// Match only the exact current working directory instead of aggregating by git repository root
+    #[arg(long)]
+    pub exact_cwd: bool,
     #[command(flatten)]
     pub local: LocalHostArgs,
     #[command(flatten)]
@@ -141,9 +147,12 @@ pub(crate) struct RunSubcommand {
     pub target: TargetArgs,
     #[command(flatten)]
     pub options: RunOptionsArgs,
-    /// Resume a specific session ID (`ses_*`) for multi-step script workflows
-    #[arg(long, value_name = "SESSION_ID", value_parser = nonblank)]
+    /// Resume a specific session ID or unique prefix (`ses_*`) for multi-step script workflows
+    #[arg(long, value_name = "SESSION_ID", value_parser = nonblank, conflicts_with = "ephemeral")]
     pub resume: Option<String>,
+    /// Run in a pure in-memory session without writing any files under `$RPI_HOME/sessions`
+    #[arg(long, conflicts_with = "resume")]
+    pub ephemeral: bool,
     /// Emit newline-delimited raw `rpi_protocol::ServerEvent` JSON frames on stdout
     #[arg(long)]
     pub json: bool,
@@ -263,30 +272,44 @@ pub(crate) struct SessionSubcommand {
 /// Control-plane session management actions under `rpi session`.
 #[derive(Debug, Subcommand)]
 pub(crate) enum SessionAction {
-    /// List sessions (defaults to current working directory, excludes archived)
+    /// List sessions (defaults to current git project root, excludes archived and empty drafts)
     Ls {
-        /// List sessions across all working directories instead of only the current cwd
-        #[arg(short = 'g', long)]
+        /// List sessions across all working directories
+        #[arg(short = 'g', long, conflicts_with = "exact_cwd")]
         global: bool,
+        /// Filter to exact current working directory instead of aggregating by project root
+        #[arg(long, conflicts_with = "global")]
+        exact_cwd: bool,
+        /// Case-insensitive substring filter over title, ID, cwd, and last message preview
+        #[arg(short = 'q', long, value_name = "TEXT", value_parser = nonblank)]
+        query: Option<String>,
         /// Include archived sessions
         #[arg(long)]
         all: bool,
+        /// Include empty / unmaterialized draft sessions
+        #[arg(long)]
+        include_empty: bool,
+        /// Filter by session kind (`primary` or `subagent`)
+        #[arg(long, value_enum)]
+        kind: Option<SessionKindArg>,
         /// Emit raw `ListPage<Session>` JSON
         #[arg(long)]
         json: bool,
     },
     /// Show the authoritative snapshot of a session
     Show {
-        /// Session identifier (`ses_*`)
-        session_id: SessionId,
+        /// Session identifier or unique prefix (`ses_*`)
+        #[arg(value_name = "SESSION_ID", value_parser = nonblank)]
+        session_id: String,
         /// Emit raw `Session` JSON
         #[arg(long)]
         json: bool,
     },
     /// Rename a session's display title (works for both loaded and unloaded sessions)
     Rename {
-        /// Session identifier (`ses_*`)
-        session_id: SessionId,
+        /// Session identifier or unique prefix (`ses_*`)
+        #[arg(value_name = "SESSION_ID", value_parser = nonblank)]
+        session_id: String,
         /// New non-empty session title
         #[arg(value_parser = nonblank)]
         title: String,
@@ -296,24 +319,27 @@ pub(crate) enum SessionAction {
     },
     /// Archive a session so it is hidden from default listings and `rpi resume`
     Archive {
-        /// Session identifier (`ses_*`)
-        session_id: SessionId,
+        /// Session identifier or unique prefix (`ses_*`)
+        #[arg(value_name = "SESSION_ID", value_parser = nonblank)]
+        session_id: String,
         /// Emit raw `Session` JSON
         #[arg(long)]
         json: bool,
     },
     /// Restore an archived session back into active listings
     Unarchive {
-        /// Session identifier (`ses_*`)
-        session_id: SessionId,
+        /// Session identifier or unique prefix (`ses_*`)
+        #[arg(value_name = "SESSION_ID", value_parser = nonblank)]
+        session_id: String,
         /// Emit raw `Session` JSON
         #[arg(long)]
         json: bool,
     },
     /// Fork a persisted session into a new independent child session
     Fork {
-        /// Source session identifier (`ses_*`)
-        session_id: SessionId,
+        /// Source session identifier or unique prefix (`ses_*`)
+        #[arg(value_name = "SESSION_ID", value_parser = nonblank)]
+        session_id: String,
         /// Inclusive item boundary to fork from (`itm_*`; defaults to active head)
         #[arg(long, value_name = "ITEM_ID")]
         from: Option<ItemId>,
@@ -324,10 +350,59 @@ pub(crate) enum SessionAction {
         #[arg(long)]
         json: bool,
     },
+    /// Export a persisted session transcript to Markdown or JSON (secrets redacted by default)
+    Export {
+        /// Session identifier or unique prefix (`ses_*`)
+        #[arg(value_name = "SESSION_ID", value_parser = nonblank)]
+        session_id: String,
+        /// Export format (`markdown` or `json`)
+        #[arg(long, value_enum, default_value_t = ExportFormatArg::Markdown)]
+        format: ExportFormatArg,
+        /// Disable automatic secret redaction before exporting
+        #[arg(long)]
+        no_redact: bool,
+        /// Write exported content to PATH instead of stdout
+        #[arg(short = 'o', long, value_name = "PATH")]
+        out: Option<PathBuf>,
+        /// Emit raw `ExportedSession` JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run garbage collection over archived sessions, orphaned temp files, and stale backups
+    Gc {
+        /// Preview reclaimable items without deleting any files
+        #[arg(long)]
+        dry_run: bool,
+        /// Delete archived sessions older than N days (never deletes active or unarchived sessions)
+        #[arg(long, value_name = "DAYS")]
+        older_than_days: Option<u32>,
+        /// Remove orphaned `.*.tmp` files in unlocked session directories
+        #[arg(long)]
+        clean_orphan_tmp: bool,
+        /// Remove crash tail backups under `backups/` older than N days
+        #[arg(long, value_name = "DAYS")]
+        clean_backups_older_than_days: Option<u32>,
+        /// Emit raw `GcReport` JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect and repair corrupted JSONL tails or stale `meta.json` caches
+    Repair {
+        /// Specific session identifier or unique prefix (`ses_*`) to repair
+        #[arg(value_name = "SESSION_ID", value_parser = nonblank, conflicts_with = "all")]
+        session_id: Option<String>,
+        /// Scan and repair all unlocked persisted sessions
+        #[arg(long, conflicts_with = "session_id")]
+        all: bool,
+        /// Emit raw `RepairReport` JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Close and unload a loaded session
     Close {
-        /// Session identifier (`ses_*`)
-        session_id: SessionId,
+        /// Session identifier or unique prefix (`ses_*`)
+        #[arg(value_name = "SESSION_ID", value_parser = nonblank)]
+        session_id: String,
         /// Force cancellation of an active run before closing
         #[arg(long)]
         force: bool,
@@ -335,10 +410,11 @@ pub(crate) enum SessionAction {
         #[arg(long)]
         json: bool,
     },
-    /// Permanently delete a session and its persisted JSONL log
+    /// Permanently delete a session and its persisted directory
     Rm {
-        /// Session identifier (`ses_*`)
-        session_id: SessionId,
+        /// Session identifier or unique prefix (`ses_*`)
+        #[arg(value_name = "SESSION_ID", value_parser = nonblank)]
+        session_id: String,
         /// Force cancellation if the session currently has an active run
         #[arg(long)]
         force: bool,
@@ -484,6 +560,38 @@ impl From<Reasoning> for ReasoningEffort {
             Reasoning::Low => Self::Low,
             Reasoning::Medium => Self::Medium,
             Reasoning::High => Self::High,
+        }
+    }
+}
+
+/// CLI selector for [`SessionKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum SessionKindArg {
+    Primary,
+    Subagent,
+}
+
+impl From<SessionKindArg> for SessionKind {
+    fn from(value: SessionKindArg) -> Self {
+        match value {
+            SessionKindArg::Primary => Self::Primary,
+            SessionKindArg::Subagent => Self::Subagent,
+        }
+    }
+}
+
+/// CLI selector for [`ExportFormat`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ExportFormatArg {
+    Markdown,
+    Json,
+}
+
+impl From<ExportFormatArg> for ExportFormat {
+    fn from(value: ExportFormatArg) -> Self {
+        match value {
+            ExportFormatArg::Markdown => Self::Markdown,
+            ExportFormatArg::Json => Self::Json,
         }
     }
 }
@@ -699,13 +807,88 @@ mod tests {
             other => panic!("unexpected session action: {other:?}"),
         }
 
-        // 6b. New session lifecycle subcommands (`ls -g --all`, `rename`, `archive`, `unarchive`, `rm`)
-        let ls = Args::try_parse_from(["rpi", "session", "ls", "-g", "--all", "--json"]).unwrap();
+        // 6b. New session lifecycle subcommands (`ls -g --all`, `rename`, `archive`, `unarchive`, `rm`, `export`, `gc`, `repair`)
+        let ls = Args::try_parse_from([
+            "rpi",
+            "session",
+            "ls",
+            "-g",
+            "--all",
+            "--include-empty",
+            "-q",
+            "auth",
+            "--kind",
+            "primary",
+            "--json",
+        ])
+        .unwrap();
         assert!(matches!(
             ls.command,
             Some(SubCommand::Session(SessionSubcommand {
                 action: SessionAction::Ls {
                     global: true,
+                    exact_cwd: false,
+                    query: Some(ref q),
+                    all: true,
+                    include_empty: true,
+                    kind: Some(SessionKindArg::Primary),
+                    json: true
+                },
+                ..
+            })) if q == "auth"
+        ));
+        let export = Args::try_parse_from([
+            "rpi",
+            "session",
+            "export",
+            "ses_01",
+            "--format",
+            "json",
+            "--no-redact",
+            "-o",
+            "out.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            export.command,
+            Some(SubCommand::Session(SessionSubcommand {
+                action: SessionAction::Export {
+                    format: ExportFormatArg::Json,
+                    no_redact: true,
+                    out: Some(_),
+                    ..
+                },
+                ..
+            }))
+        ));
+        let gc = Args::try_parse_from([
+            "rpi",
+            "session",
+            "gc",
+            "--dry-run",
+            "--older-than-days",
+            "30",
+            "--clean-orphan-tmp",
+        ])
+        .unwrap();
+        assert!(matches!(
+            gc.command,
+            Some(SubCommand::Session(SessionSubcommand {
+                action: SessionAction::Gc {
+                    dry_run: true,
+                    older_than_days: Some(30),
+                    clean_orphan_tmp: true,
+                    ..
+                },
+                ..
+            }))
+        ));
+        let repair = Args::try_parse_from(["rpi", "session", "repair", "--all", "--json"]).unwrap();
+        assert!(matches!(
+            repair.command,
+            Some(SubCommand::Session(SessionSubcommand {
+                action: SessionAction::Repair {
+                    session_id: None,
                     all: true,
                     json: true
                 },

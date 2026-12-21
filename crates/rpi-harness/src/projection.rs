@@ -1,11 +1,15 @@
-use crate::SessionError;
+//! Projection from `rpi-session` [`SessionState`] + [`ArtifactStore`] to `rpi-agent` model context.
+
+use crate::{SessionError, session::input::stored_parts_to_user_content};
 use rpi_agent::AgentMessage;
-use rpi_ai::{AssistantContent, Message, UserContent, UserMessage};
-use rpi_protocol::{
-    ApprovalId, ApprovalOutcome, InputDelivery, ItemId, RunId, Timestamp, ToolOrigin,
+use rpi_ai::{
+    ApiKind, AssistantContent, AssistantMessage, Message, StopReason, ToolCall, ToolResultMessage,
+    UserContent, UserMessage,
+    message::{MessageOrigin, ReplayMetadata, ThinkingContent},
 };
+use rpi_protocol::ItemId;
+use rpi_session::{ArtifactStore, AssistantBlock, HistoryNode, NodeKind, SessionState};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
 
 /// Converts an `rpi-ai` [`rpi_ai::Usage`] snapshot into a protocol [`rpi_protocol::Usage`].
 #[must_use]
@@ -20,59 +24,25 @@ pub(crate) fn protocol_usage(usage: &rpi_ai::Usage) -> rpi_protocol::Usage {
     }
 }
 
-/// An immutable conversation tree node; checkout never rolls back external effects.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SessionEntry {
-    /// Session-wide unique node identity (`itm_*`).
-    pub id: ItemId,
-    /// Previous node on this conversation path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_id: Option<ItemId>,
-    /// Complete lossless application or model message.
-    pub message: AgentMessage,
-    /// Execution run that produced this entry; absent for imported or forked entries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<RunId>,
-    /// One-based step index within the run, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step_index: Option<usize>,
-    /// Delivery channel for user messages (`prompt`, `steer`, `follow_up`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delivery: Option<InputDelivery>,
-    /// Durable input correlation sequence when this node materializes accepted input.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_id: Option<u64>,
-    /// Ordered item IDs assigned to projected protocol [`rpi_protocol::Item`]s of this entry.
-    ///
-    /// Empty for `ToolResult` entries (which merge into their preceding `ToolCall` item).
-    #[serde(default)]
-    pub item_ids: Vec<ItemId>,
-    /// Trusted provenance for each tool call block inside an `AssistantMessage`, keyed by `call_id`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub tool_origins: BTreeMap<String, ToolOrigin>,
-    /// Optional application-only tool metadata persisted on `ToolResult` entries (for fork fidelity).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_details: Option<serde_json::Value>,
-    /// Optional approval identity persisted on `ToolResult` entries (for fork fidelity).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval_id: Option<ApprovalId>,
-    /// Optional approval outcome persisted on `ToolResult` entries (for fork fidelity).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval_outcome: Option<ApprovalOutcome>,
-    /// UTC creation timestamp.
-    pub created_at: Timestamp,
+/// Converts [`ApiKind`] into its canonical string dialect stored in `ModelOrigin.api`.
+#[must_use]
+pub(crate) fn api_kind_to_str(api: ApiKind) -> &'static str {
+    match api {
+        ApiKind::OpenAiChat => "openai-chat",
+        ApiKind::AnthropicMessages => "anthropic-messages",
+    }
 }
 
-/// Full immutable history plus the current continuation position.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct SessionTree {
-    /// Nodes in append order, including inactive branches.
-    pub entries: Vec<SessionEntry>,
-    /// Last node in the active path, or `None` for the empty root.
-    pub cursor: Option<ItemId>,
+/// Parses a stored `ModelOrigin.api` string back into [`ApiKind`].
+#[must_use]
+fn parse_api_kind(raw: &str) -> ApiKind {
+    match raw {
+        "anthropic-messages" | "AnthropicMessages" => ApiKind::AnthropicMessages,
+        _ => ApiKind::OpenAiChat,
+    }
 }
 
-/// Effective active history with a source node for every projected message.
+/// Effective active history with a source node ID for every projected `rpi-agent` message.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContextProjection {
     /// Effective loaded system instruction; reloaded when opening a session.
@@ -84,153 +54,146 @@ pub struct ContextProjection {
     /// Loaded ancestor instructions with their source paths and contents.
     #[serde(default)]
     pub instructions: Vec<crate::InstructionSource>,
-    /// Messages to give the agent, in ancestor order.
+    /// Messages to give the agent, in chronological ancestor order.
     pub messages: Vec<AgentMessage>,
-    /// Original entry identity for each element of `messages`.
+    /// Original [`HistoryNode::id`] for each element of [`Self::messages`].
     pub sources: Vec<ItemId>,
-    /// Continuation position used to construct this view.
-    pub cursor: Option<ItemId>,
+    /// Active branch head node ID used to construct this projection.
+    pub head: Option<ItemId>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct Summary {
-    pub text: String,
-    pub retained_from: ItemId,
-    pub retained_from_item_id: ItemId,
-    pub summarized_through: ItemId,
-}
-
-impl SessionTree {
-    /// Walks the ancestor chain ending at `cursor` in chronological (root-to-leaf) order.
-    ///
-    /// # Errors
-    /// Rejects duplicate entry IDs, cycles, or missing nodes.
-    pub fn active_entries(
-        &self,
-        cursor: Option<&ItemId>,
-    ) -> Result<Vec<&SessionEntry>, SessionError> {
-        let by_id: BTreeMap<_, _> = self
-            .entries
-            .iter()
-            .map(|entry| (&entry.id, entry))
-            .collect();
-        if by_id.len() != self.entries.len() {
-            return Err(SessionError::Invalid("duplicate tree entry id".into()));
-        }
-        let mut visited = BTreeSet::new();
-        let mut path = Vec::new();
-        let mut next = cursor;
-        while let Some(id) = next {
-            if !visited.insert(id) {
-                return Err(SessionError::Invalid(
-                    "conversation tree contains a cycle".into(),
-                ));
+/// Compares two committed `AgentMessage` sequences for semantic equality, ignoring ephemeral
+/// provider telemetry (`AssistantMessage::usage`) which lives on `StepCompleted` rather than
+/// conversation tree nodes.
+#[must_use]
+pub(crate) fn same_committed_messages(left: &[AgentMessage], right: &[AgentMessage]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right.iter()).all(|(a, b)| match (a, b) {
+            (
+                AgentMessage::Model(Message::Assistant(lhs)),
+                AgentMessage::Model(Message::Assistant(rhs)),
+            ) => {
+                lhs.origin == rhs.origin
+                    && lhs.content == rhs.content
+                    && lhs.stop_reason == rhs.stop_reason
             }
-            let entry = by_id
-                .get(id)
-                .ok_or_else(|| SessionError::UnknownItem(id.clone()))?;
-            path.push(*entry);
-            next = entry.parent_id.as_ref();
-        }
-        path.reverse();
-        Ok(path)
-    }
-
-    /// Resolves an ancestor path into model context, rejecting missing nodes, cycles and invalid IDs.
-    ///
-    /// # Errors
-    /// Fails if the requested cursor does not identify a valid tree path.
-    pub fn project(&self, cursor: Option<&ItemId>) -> Result<ContextProjection, SessionError> {
-        let path = self.active_entries(cursor)?;
-        let mut projected = ContextProjection {
-            cursor: cursor.cloned(),
-            ..ContextProjection::default()
-        };
-        for entry in path {
-            if let AgentMessage::Custom { kind, data } = &entry.message
-                && kind == "rpi.summary"
-            {
-                let summary: Summary = serde_json::from_value(data.clone()).map_err(|error| {
-                    SessionError::InvalidCompactionBoundary(format!("invalid summary: {error}"))
-                })?;
-                let retained = projected
-                    .sources
-                    .iter()
-                    .position(|id| id == &summary.retained_from)
-                    .ok_or_else(|| {
-                        SessionError::InvalidCompactionBoundary(
-                            "summary retention node is outside active projection".into(),
-                        )
-                    })?;
-                if summary.text.trim().is_empty()
-                    || retained == 0
-                    || projected.sources[retained - 1] != summary.summarized_through
-                    || !pending_calls(&projected.messages[..retained])?.is_empty()
-                {
-                    return Err(SessionError::InvalidCompactionBoundary(
-                        "invalid summary text or retention boundary".into(),
-                    ));
-                }
-                let mut messages = vec![
-                    Message::User(UserMessage {
-                        content: vec![UserContent::Text(format!(
-                            "Earlier conversation summary:\n{}",
-                            summary.text
-                        ))],
-                    })
-                    .into(),
-                ];
-                messages.extend(projected.messages.drain(retained..));
-                let mut sources = vec![entry.id.clone()];
-                sources.extend(projected.sources.drain(retained..));
-                projected.messages = messages;
-                projected.sources = sources;
-            } else {
-                projected.messages.push(entry.message.clone());
-                projected.sources.push(entry.id.clone());
-            }
-        }
-        Ok(projected)
-    }
+            _ => a == b,
+        })
 }
 
-/// Validates all tool boundaries; returns calls still awaiting results.
-pub(crate) fn pending_calls(messages: &[AgentMessage]) -> Result<Vec<String>, SessionError> {
-    let mut pending = Vec::new();
-    for message in messages {
-        match message {
-            AgentMessage::Model(Message::Assistant(assistant)) => {
-                if !pending.is_empty() {
-                    return Err(SessionError::Invalid(
-                        "assistant before pending tools settled".into(),
-                    ));
-                }
-                for content in &assistant.content {
-                    if let AssistantContent::ToolCall(call) = content {
-                        if call.id.is_empty() || pending.contains(&call.id) {
-                            return Err(SessionError::Invalid(
-                                "empty or duplicate tool call id".into(),
-                            ));
-                        }
-                        pending.push(call.id.clone());
+/// Projects `state`'s effective active branch (post-compaction and post-pruning) into an
+/// `rpi-agent` [`ContextProjection`].
+///
+/// # Errors
+/// Returns [`SessionError`] if a referenced image artifact cannot be read back from `artifacts`.
+pub(crate) fn project_state(
+    state: &SessionState,
+    artifacts: &ArtifactStore,
+) -> Result<ContextProjection, SessionError> {
+    let effective = state.effective_active_nodes();
+    let prunes = state.effective_prunes();
+    let mut messages = Vec::with_capacity(effective.len());
+    let mut sources = Vec::with_capacity(effective.len());
+    for node in effective {
+        let message = node_to_agent_message(node, artifacts, prunes.get(&node.id).copied())?;
+        messages.push(message);
+        sources.push(node.id.clone());
+    }
+    Ok(ContextProjection {
+        messages,
+        sources,
+        head: state.tree().head().cloned(),
+        ..ContextProjection::default()
+    })
+}
+
+fn node_to_agent_message(
+    node: &HistoryNode,
+    artifacts: &ArtifactStore,
+    pruned: Option<&rpi_session::PruneTarget>,
+) -> Result<AgentMessage, SessionError> {
+    match &node.kind {
+        NodeKind::User(user) => {
+            let content = stored_parts_to_user_content(&user.parts, artifacts)?;
+            Ok(Message::User(UserMessage { content }).into())
+        }
+        NodeKind::Assistant(assistant) => {
+            let mut has_tool_calls = false;
+            let content = assistant
+                .content
+                .iter()
+                .map(|block| match block {
+                    AssistantBlock::Text { text } => AssistantContent::Text(text.clone()),
+                    AssistantBlock::Thinking {
+                        thinking,
+                        signature,
+                    } => AssistantContent::Thinking(ThinkingContent {
+                        text: thinking.clone(),
+                        replay: signature.clone().map(ReplayMetadata::AnthropicSignature),
+                    }),
+                    AssistantBlock::RedactedThinking { data } => {
+                        AssistantContent::RedactedThinking(ReplayMetadata::AnthropicRedacted(
+                            data.clone(),
+                        ))
                     }
-                }
-            }
-            AgentMessage::Model(Message::ToolResult(result)) => {
-                if pending.first() != Some(&result.tool_call_id) {
-                    return Err(SessionError::Invalid(
-                        "tool results must match call order".into(),
-                    ));
-                }
-                pending.remove(0);
-            }
-            AgentMessage::Model(Message::User(_)) if !pending.is_empty() => {
-                return Err(SessionError::Invalid(
-                    "user input splits a tool batch".into(),
-                ));
-            }
-            _ => {}
+                    AssistantBlock::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                    } => {
+                        has_tool_calls = true;
+                        AssistantContent::ToolCall(ToolCall {
+                            id: id.clone(),
+                            name: name.clone(),
+                            arguments: arguments.as_object().cloned().unwrap_or_default(),
+                        })
+                    }
+                })
+                .collect();
+            let stop_reason = if has_tool_calls {
+                StopReason::ToolUse
+            } else {
+                StopReason::Stop
+            };
+            Ok(Message::Assistant(AssistantMessage {
+                origin: MessageOrigin {
+                    provider: assistant.origin.provider.clone(),
+                    api: parse_api_kind(&assistant.origin.api),
+                    model: assistant.origin.model.clone(),
+                    endpoint: assistant.origin.endpoint.clone().unwrap_or_default(),
+                },
+                content,
+                usage: rpi_ai::Usage::default(),
+                stop_reason,
+            })
+            .into())
         }
+        NodeKind::ToolResult(result) => {
+            let content = if let Some(target) = pruned {
+                if let Some(art_id) = &target.artifact_id {
+                    format!(
+                        "[pruned: tool `{}` output folded; full output in artifact `{art_id}`]",
+                        result.tool_name
+                    )
+                } else {
+                    format!("[pruned: tool `{}` output folded]", result.tool_name)
+                }
+            } else {
+                result.content.clone()
+            };
+            Ok(Message::ToolResult(ToolResultMessage {
+                tool_call_id: result.call_id.clone(),
+                content,
+                is_error: result.is_error,
+            })
+            .into())
+        }
+        NodeKind::Compaction(compaction) => Ok(Message::User(UserMessage {
+            content: vec![UserContent::Text(format!(
+                "Earlier conversation summary:\n{}",
+                compaction.summary
+            ))],
+        })
+        .into()),
     }
-    Ok(pending)
 }

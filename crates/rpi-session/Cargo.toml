@@ -1,0 +1,18 @@
+[package]
+name = "rpi-session"
+description = "Pure synchronous Schema v4 session persistence, conversation tree, state machine, artifact store, and lock-free session store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+rpi-protocol = { path = "../rpi-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tempfile.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

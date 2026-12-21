@@ -1,4 +1,4 @@
-//! Long-lived session snapshots, conversation tree views, and loaded workspace resources.
+//! Long-lived session snapshots, provenance/workspace metadata, conversation tree views, and resources.
 
 use crate::{ApiErrorBody, Item, ItemId, RunId, Sequence, SessionId, Timestamp, ToolOrigin, Usage};
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,159 @@ pub enum SessionStatus {
     Closed,
 }
 
+/// Project affiliation orthogonal to the session's top-level `cwd`.
+///
+/// Aggregates sessions created across subdirectories and Git worktrees of the same repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceIdentity {
+    /// Stable project fingerprint (`git:<root_commit_12>` for Git repos, or `dir:<sha256_12>`).
+    pub project_id: String,
+    /// Canonical Git repository root path, or `None` outside a Git repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<String>,
+    /// Most recently observed Git branch name (display and filtering hint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+}
+
+/// Derived display/filter classification of a session (never stored separately from [`SessionOrigin`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    /// Top-level user or forked conversation shown in default session listings.
+    #[default]
+    Primary,
+    /// Child session spawned by a parent session's subagent tool call (hidden by default).
+    Subagent,
+}
+
+/// Single authoritative provenance of how a [`Session`] was created.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionOrigin {
+    /// Primary session created directly by a user or client.
+    #[default]
+    User,
+    /// Independent primary session forked from an existing session at an optional node boundary.
+    Fork {
+        /// Source session from which history was forked.
+        #[serde(rename = "sourceSessionId")]
+        source_session_id: SessionId,
+        /// Inclusive source history node boundary, if non-empty.
+        #[serde(
+            rename = "sourceItemId",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        source_item_id: Option<ItemId>,
+    },
+    /// Child subagent session spawned by a parent run and tool call.
+    Subagent {
+        /// Owning parent session identity.
+        #[serde(rename = "parentSessionId")]
+        parent_session_id: SessionId,
+        /// Parent run that spawned this subagent.
+        #[serde(rename = "parentRunId")]
+        parent_run_id: RunId,
+        /// Tool call identifier in the parent run that spawned this subagent.
+        #[serde(rename = "parentCallId")]
+        parent_call_id: String,
+        /// Optional subagent role label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+    },
+}
+
+impl SessionOrigin {
+    /// Derives the [`SessionKind`] strictly from this origin, preventing illegal combinations.
+    #[must_use]
+    pub const fn kind(&self) -> SessionKind {
+        match self {
+            Self::User | Self::Fork { .. } => SessionKind::Primary,
+            Self::Subagent { .. } => SessionKind::Subagent,
+        }
+    }
+
+    /// Returns the source/parent session identifier if this session originated from another session.
+    #[must_use]
+    pub const fn parent_session_id(&self) -> Option<&SessionId> {
+        match self {
+            Self::User => None,
+            Self::Fork {
+                source_session_id, ..
+            } => Some(source_session_id),
+            Self::Subagent {
+                parent_session_id, ..
+            } => Some(parent_session_id),
+        }
+    }
+}
+
+/// Provenance of a session's display title so automatic titles never overwrite user titles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TitleSource {
+    /// Deterministically truncated from the first user prompt (zero latency).
+    Fallback,
+    /// Generated asynchronously by an optional lightweight title summarizer.
+    Auto,
+    /// Explicitly supplied or renamed by the user; never overwritten automatically.
+    User,
+}
+
+/// Three-state mutually exclusive storage representation of a session.
+///
+/// Orthogonal to `Session::loaded`:
+/// - `loaded: true,  storage: Memory`    — ephemeral in-memory session (never touches disk).
+/// - `loaded: true,  storage: Draft`     — lazy-materialized draft in memory (zero disk residue if closed unused).
+/// - `loaded: true,  storage: Persisted` — live owner holding exclusive lock on `ses_*/events.jsonl`.
+/// - `loaded: false, storage: Persisted` — dormant on-disk session (lock-free read-only until opened).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStorage {
+    /// Purely in-memory ephemeral session (for example `rpi run --ephemeral`); never persisted.
+    Memory,
+    /// Lazily materialized draft held in memory until the first run, rename, or explicit materialization.
+    #[default]
+    Draft,
+    /// Durably materialized in `$RPI_HOME/sessions/<id>/`.
+    Persisted,
+}
+
+/// Trigger source for context governance actions (pruning and compaction).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ContextTrigger {
+    /// Triggered automatically by budget thresholds.
+    Auto,
+    /// Triggered explicitly by a user or client command.
+    Manual,
+    /// Triggered as emergency recovery after a provider context overflow error.
+    OverflowRecovery,
+}
+
+/// Kind of immutable node stored in a session's conversation tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TreeNodeKind {
+    /// User prompt, steer, or follow-up node.
+    User,
+    /// Assistant response node (may expand into reasoning, message, and tool-call items).
+    Assistant,
+    /// Tool execution result node.
+    ToolResult,
+    /// Non-destructive context compaction checkpoint node.
+    Compaction,
+}
+
 /// Model profile identifier bound to a [`Session`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -46,17 +199,26 @@ pub struct Session {
     /// Optional human-readable session title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Provenance of [`Self::title`], when a title is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_source: Option<TitleSource>,
+    /// Provenance of how this session was created (`user`, `fork`, or `subagent`).
+    #[serde(default)]
+    pub origin: SessionOrigin,
     /// Canonical working directory path bound to this session.
     pub cwd: String,
+    /// Stable project identity and Git workspace metadata orthogonal to `cwd`.
+    #[serde(default)]
+    pub workspace: WorkspaceIdentity,
     /// Whether an active in-memory session owner currently holds this session open.
     pub loaded: bool,
+    /// Storage lifecycle representation (`memory`, `draft`, or `persisted`).
+    #[serde(default)]
+    pub storage: SessionStorage,
     /// Current session lifecycle status.
     pub status: SessionStatus,
     /// Model reference configured for this session.
     pub model: SessionModelRef,
-    /// Source session identity if this session was created via `/fork`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_session_id: Option<SessionId>,
     /// Active run identity when the session is not idle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run_id: Option<RunId>,
@@ -65,8 +227,20 @@ pub struct Session {
     /// Ephemeral display event sequence number for the current loaded lifecycle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_seq: Option<Sequence>,
+    /// Total number of runs accepted in this session.
+    #[serde(default)]
+    pub run_count: u64,
+    /// Number of projected UI [`Item`]s on the currently active branch.
+    #[serde(default)]
+    pub item_count: u64,
+    /// Number of active live event subscribers (`0` when unloaded).
+    #[serde(default)]
+    pub active_subscribers: usize,
     /// Cumulative token usage across all runs in this session.
     pub usage: Usage,
+    /// Single-line preview (up to 120 chars) of the most recent active-branch message for list UIs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message_preview: Option<String>,
     /// Arbitrary string key-value metadata attached by clients.
     #[serde(default)]
     pub metadata: BTreeMap<String, String>,
@@ -87,13 +261,13 @@ pub struct Session {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionTreeNode {
-    /// Node item identity (`itm_*`).
+    /// Tree node identity (`itm_*`).
     pub item_id: ItemId,
-    /// Parent node item identity, or `None` for root nodes.
+    /// Parent node identity, or `None` for root nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_item_id: Option<ItemId>,
-    /// Wire-format item `type` discriminator (for example `"user_message"`).
-    pub item_type: String,
+    /// Strongly typed conversation tree node kind (`user`, `assistant`, `tool_result`, `compaction`).
+    pub node_kind: TreeNodeKind,
     /// Associated run identity, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<RunId>,
@@ -104,9 +278,12 @@ pub struct SessionTreeNode {
     pub on_active_path: bool,
     /// UTC timestamp when this node was created.
     pub created_at: Timestamp,
-    /// Full item payload, populated when `includeItems=true`.
+    /// Concise single-line preview (up to 120 chars) for tree UIs without expanding full items.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub item: Option<Item>,
+    pub preview: Option<String>,
+    /// Full projected UI items for this node, populated when `includeItems=true`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<Item>,
 }
 
 /// Immutable conversation tree and active branch head pointer for a session.
@@ -116,7 +293,7 @@ pub struct SessionTreeNode {
 pub struct SessionTreeView {
     /// Owning session identity (`ses_*`).
     pub session_id: SessionId,
-    /// Current active branch head item, or `None` for an empty context.
+    /// Current active branch head node item, or `None` for an empty context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_item_id: Option<ItemId>,
     /// Durable commit sequence at which this tree snapshot was read.

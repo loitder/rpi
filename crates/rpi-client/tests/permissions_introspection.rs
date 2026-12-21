@@ -12,7 +12,7 @@ use rpi_ai::{
 use rpi_client::{Client, Endpoint, ListApprovalsQuery};
 use rpi_protocol::{
     ApprovalDecision, ApprovalReply, ApprovalStatusFilter, CreateSessionRequest, Input,
-    PermissionModeDto, PermissionsConfigDto, PersistenceMode, RunStatus, StartRunRequest,
+    PermissionModeDto, PermissionsConfigDto, RunStatus, SessionStorage, StartRunRequest,
     UpdateSessionPermissionsRequest, WorkspaceTrustActionDto,
 };
 use rpi_server::{
@@ -134,7 +134,7 @@ async fn run_live_grant_revocation_flow(client: &Client, workspace: &std::path::
         .create_session(CreateSessionRequest {
             cwd: Some(workspace.display().to_string()),
             title: Some("permissions-live-revoke".into()),
-            persistence: Some(PersistenceMode::Memory),
+            persistence: Some(SessionStorage::Memory),
             permissions: Some(PermissionsConfigDto {
                 mode: PermissionModeDto::Auto,
                 rules: Vec::new(),

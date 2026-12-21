@@ -185,9 +185,14 @@ pub(crate) fn format_command_outcome(outcome: &Outcome) -> anyhow::Result<Vec<St
                 } else {
                     "  "
                 };
+                let preview = node
+                    .preview
+                    .as_deref()
+                    .map(|p| format!(" — {p}"))
+                    .unwrap_or_default();
                 lines.push(format!(
-                    "{marker}{} <- {parent} [{}]",
-                    node.item_id, node.item_type
+                    "{marker}{} <- {parent} [{:?}]{preview}",
+                    node.item_id, node.node_kind
                 ));
             }
             if tree.head_item_id.is_none() {
