@@ -732,7 +732,7 @@ mod tests {
     use crossterm::event::KeyEvent;
     use ratatui::{Terminal, backend::TestBackend};
     use rpi_protocol::{
-        Sequence, SessionModelRef, SessionStorage, Timestamp, TitleSource, Usage, WorkspaceIdentity,
+        ModelRef, Sequence, SessionStorage, Timestamp, TitleSource, Usage, WorkspaceIdentity,
     };
     use std::collections::BTreeMap;
 
@@ -748,7 +748,7 @@ mod tests {
             status: SessionStatus::Idle,
             loaded: id == "ses_curr01",
             storage: SessionStorage::Persisted,
-            model: SessionModelRef {
+            model: ModelRef {
                 id: "anthropic/claude-sonnet-4-5".into(),
                 provider: Some("anthropic".into()),
             },

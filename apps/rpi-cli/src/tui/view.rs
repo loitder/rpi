@@ -9,7 +9,7 @@ use ratatui::{
         ScrollbarState, Wrap,
     },
 };
-use rpi_protocol::{PermissionModeDto, SessionId, SessionStatus};
+use rpi_protocol::{PermissionMode, SessionId, SessionStatus};
 use std::{collections::BTreeMap, path::Path};
 use tokio::time::Instant;
 
@@ -365,13 +365,13 @@ fn status(status: SessionStatus) -> (&'static str, Color) {
 }
 
 pub(super) fn permission_mode_label(
-    mode: PermissionModeDto,
+    mode: PermissionMode,
     compact: bool,
 ) -> (&'static str, Color, bool) {
     match mode {
-        PermissionModeDto::ReadOnly => ("Read-only", Color::Cyan, false),
-        PermissionModeDto::Auto => ("Auto", Color::Green, false),
-        PermissionModeDto::FullAccess => (
+        PermissionMode::ReadOnly => ("Read-only", Color::Cyan, false),
+        PermissionMode::Auto => ("Auto", Color::Green, false),
+        PermissionMode::FullAccess => (
             if compact { "Full" } else { "Full Access" },
             Color::Red,
             true,
@@ -428,11 +428,11 @@ fn draw_status(
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn mode_accent_color(mode: PermissionModeDto) -> Color {
+fn mode_accent_color(mode: PermissionMode) -> Color {
     match mode {
-        PermissionModeDto::ReadOnly => Color::Cyan,
-        PermissionModeDto::Auto => ACCENT,
-        PermissionModeDto::FullAccess => Color::Red,
+        PermissionMode::ReadOnly => Color::Cyan,
+        PermissionMode::Auto => ACCENT,
+        PermissionMode::FullAccess => Color::Red,
     }
 }
 
@@ -473,8 +473,8 @@ fn draw_footer(
     if let Some(perms) = &state.permissions {
         // 1. Primary mode axis: silent in default Auto; vivid human phrase in Read-only or Full Access.
         match perms.mode {
-            PermissionModeDto::Auto => {}
-            PermissionModeDto::ReadOnly => {
+            PermissionMode::Auto => {}
+            PermissionMode::ReadOnly => {
                 spans.push(Span::styled(
                     "⏸ Read-only",
                     Style::default().fg(Color::Cyan).bold(),
@@ -483,7 +483,7 @@ fn draw_footer(
                     spans.push(Span::styled(" (Shift+Tab)", Style::default().fg(MUTED)));
                 }
             }
-            PermissionModeDto::FullAccess => {
+            PermissionMode::FullAccess => {
                 let text = if compact {
                     "⚠ Full Access"
                 } else {
@@ -507,7 +507,7 @@ fn draw_footer(
         }
 
         // 3. Exception-only safety indicators (normal enforced sandbox stays silent).
-        if perms.mode != PermissionModeDto::FullAccess && !perms.sandbox_active {
+        if perms.mode != PermissionMode::FullAccess && !perms.sandbox_active {
             if !spans.is_empty() {
                 spans.push(Span::styled("  ·  ", Style::default().fg(MUTED)));
             }
@@ -808,11 +808,11 @@ mod tests {
         quiet.permissions = Some(rpi_protocol::SessionPermissionsView {
             session_id: id.clone(),
             live: true,
-            mode: PermissionModeDto::Auto,
-            sandbox_mode: "workspace-write".into(),
+            mode: PermissionMode::Auto,
+            sandbox_mode: rpi_protocol::SandboxMode::WorkspaceWrite,
             sandbox_active: true,
             sandbox_unavailable_reason: None,
-            workspace_trust: "untrusted".into(),
+            workspace_trust: rpi_protocol::WorkspaceTrust::Untrusted,
             workspace_trust_known: false,
             ignored_untrusted_count: 0,
             repo_policy_summary: None,
@@ -839,18 +839,18 @@ mod tests {
         first.permissions = Some(rpi_protocol::SessionPermissionsView {
             session_id: id.clone(),
             live: true,
-            mode: PermissionModeDto::ReadOnly,
-            sandbox_mode: "read-only".into(),
+            mode: PermissionMode::ReadOnly,
+            sandbox_mode: rpi_protocol::SandboxMode::ReadOnly,
             sandbox_active: false,
             sandbox_unavailable_reason: Some("seatbelt disabled".into()),
-            workspace_trust: "untrusted".into(),
+            workspace_trust: rpi_protocol::WorkspaceTrust::Untrusted,
             workspace_trust_known: true,
             ignored_untrusted_count: 2,
             repo_policy_summary: None,
             allow_full_access: true,
             effective_rules: Vec::new(),
             shadowed_warnings: Vec::new(),
-            session_grants: vec![rpi_protocol::SessionGrantDto {
+            session_grants: vec![rpi_protocol::SessionGrant {
                 id: "grt_1".into(),
                 summary: "tool=bash".into(),
                 scope: rpi_protocol::ApprovalScope::Command {

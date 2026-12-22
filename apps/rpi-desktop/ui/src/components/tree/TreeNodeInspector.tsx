@@ -25,7 +25,7 @@ import type {
   Session,
   SessionTreeNode,
   StepSummary,
-  TreeNodeKind,
+  NodeKind,
 } from "../../protocol/types";
 import { useDesktopStore } from "../../store";
 
@@ -46,7 +46,7 @@ interface TreeNodeInspectorProps {
   onSelectNodeId: (nodeId: string) => void;
 }
 
-function nodeKindMeta(kind: TreeNodeKind): { label: string; color: string } {
+function nodeKindMeta(kind: NodeKind): { label: string; color: string } {
   switch (kind) {
     case "user":
       return { label: "user", color: BLOCK_COLORS.userMessages };

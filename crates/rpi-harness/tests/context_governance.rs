@@ -29,7 +29,7 @@ use rpi_harness::{
 };
 use rpi_protocol::{
     BudgetSource, ContextNodeStatus, ContextTrigger, ErrorCode, Input, Item, ItemStatus,
-    PruneReason, PruneSessionRequest, RunStatus, ServerEventPayload, SessionId, TreeNodeKind,
+    PruneReason, PruneSessionRequest, RunStatus, ServerEventPayload, SessionId, node::NodeKind,
 };
 use rpi_session::SessionStore;
 use serde_json::{Value, json};
@@ -592,7 +592,7 @@ async fn layer1_stage_b_five_tool_batch_folds_largest_first_under_96kb() {
     let tr_nodes: Vec<_> = ctx_view
         .nodes
         .iter()
-        .filter(|n| n.node_kind == TreeNodeKind::ToolResult)
+        .filter(|n| n.node_kind == NodeKind::ToolResult)
         .collect();
     assert_eq!(tr_nodes.len(), 5);
     assert_eq!(tr_nodes[0].status, ContextNodeStatus::Full);
@@ -877,7 +877,7 @@ async fn layer2_batch_prune_tiers_protections_checkout_invalidation_and_anthropi
     let tr_nodes: Vec<_> = view
         .nodes
         .iter()
-        .filter(|n| n.node_kind == TreeNodeKind::ToolResult)
+        .filter(|n| n.node_kind == NodeKind::ToolResult)
         .collect();
     // 1. SKILL.md read MUST remain `Full` (Rule 5 protection).
     let skill_node = tr_nodes[0];

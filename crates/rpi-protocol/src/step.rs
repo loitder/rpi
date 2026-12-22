@@ -1,6 +1,6 @@
 //! Per-step execution status, finish reasons, and durable step summaries.
 
-use crate::{BudgetSource, ItemId, RunId, SessionId, Timestamp, Usage};
+use crate::{BudgetSource, ContextBreakdownSummary, ItemId, RunId, SessionId, Timestamp, Usage};
 use serde::{Deserialize, Serialize};
 
 /// Lifecycle state of a single model-inference + tool-batch step inside a run.
@@ -90,22 +90,9 @@ pub struct StepContextSummary {
     /// Total estimated or anchored input tokens for this step.
     pub input_tokens: u64,
     /// Three-way token breakdown across system prompt, tool schemas, and history.
-    pub breakdown: ContextTokenBreakdown,
+    pub breakdown: ContextBreakdownSummary,
     /// Number of pruned tool outputs in this step's compiled context.
     pub pruned_count: usize,
     /// Number of prior thinking blocks stripped for cross-model or budget reasons.
     pub thinking_stripped_count: usize,
-}
-
-/// Three-way token distribution across prompt components recorded per step.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct ContextTokenBreakdown {
-    /// Tokens consumed by system prompt and instructions.
-    pub system: u64,
-    /// Tokens consumed by tool declarations and schemas.
-    pub tools: u64,
-    /// Tokens consumed by active conversation history and runtime context.
-    pub history: u64,
 }

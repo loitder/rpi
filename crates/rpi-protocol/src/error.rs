@@ -273,40 +273,6 @@ impl ErrorCode {
             Self::WaitTimeout | Self::ServerOverloaded | Self::ServerShuttingDown
         )
     }
-
-    /// Returns the default HTTP status code mapped by the `rpi-server` specification.
-    #[must_use]
-    pub const fn default_http_status(self) -> u16 {
-        match self {
-            Self::MalformedJson | Self::InvalidParameter | Self::BlankInput => 400,
-            Self::Unauthenticated | Self::InvalidToken => 401,
-            Self::Forbidden | Self::WorkspaceNotAllowed | Self::PolicyCeilingExceeded => 403,
-            Self::SessionNotFound
-            | Self::RunNotFound
-            | Self::ItemNotFound
-            | Self::ApprovalNotFound
-            | Self::ModelNotFound
-            | Self::SkillNotFound
-            | Self::ArtifactNotFound => 404,
-            Self::WaitTimeout => 408,
-            Self::SessionBusy
-            | Self::SessionAlreadyExists
-            | Self::StaleRun
-            | Self::ApprovalConflict
-            | Self::IdempotencyConflict
-            | Self::AmbiguousPrefix => 409,
-            Self::UnsupportedMediaType => 415,
-            Self::InvalidApprovalDecision
-            | Self::InvalidCursor
-            | Self::InvalidCompactionBoundary
-            | Self::ContextOverflow
-            | Self::NonTextArtifact => 422,
-            Self::SessionLocked => 423,
-            Self::ServerOverloaded => 429,
-            Self::SessionFaulted | Self::SessionCorrupt | Self::InternalError => 500,
-            Self::ServerShuttingDown => 503,
-        }
-    }
 }
 
 impl fmt::Display for ErrorCode {
@@ -434,20 +400,6 @@ impl ApiErrorBody {
     #[must_use]
     pub fn with_param(mut self, param: impl Into<String>) -> Self {
         self.param = Some(param.into());
-        self
-    }
-
-    /// Overrides the retryable flag.
-    #[must_use]
-    pub const fn with_retryable(mut self, retryable: bool) -> Self {
-        self.retryable = retryable;
-        self
-    }
-
-    /// Attaches the server request identifier.
-    #[must_use]
-    pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
-        self.request_id = Some(request_id.into());
         self
     }
 

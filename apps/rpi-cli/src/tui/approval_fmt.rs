@@ -8,7 +8,7 @@ use ratatui::{
     text::{Line, Span},
 };
 use rpi_protocol::{
-    ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalScope, RiskLevelDto, ToolOrigin,
+    ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalScope, RiskLevel, ToolOrigin,
 };
 use std::path::Path;
 
@@ -56,10 +56,10 @@ fn relativize(path: &str, cwd: &str) -> String {
 
 pub(crate) fn risk_color(request: &ApprovalRequest) -> Color {
     match request.risk_level {
-        Some(RiskLevelDto::Critical) => Color::Red,
-        Some(RiskLevelDto::High) => Color::Indexed(208),
-        Some(RiskLevelDto::Medium) => Color::Yellow,
-        Some(RiskLevelDto::Low) | None => ACCENT,
+        Some(RiskLevel::Critical) => Color::Red,
+        Some(RiskLevel::High) => Color::Indexed(208),
+        Some(RiskLevel::Medium) => Color::Yellow,
+        Some(RiskLevel::Low) | None => ACCENT,
     }
 }
 
@@ -67,10 +67,10 @@ pub(crate) fn risk_badge(request: &ApprovalRequest) -> Option<(String, Color)> {
     let color = risk_color(request);
     if let Some(level) = request.risk_level {
         let level_label = match level {
-            RiskLevelDto::Low => "LOW",
-            RiskLevelDto::Medium => "MEDIUM",
-            RiskLevelDto::High => "HIGH",
-            RiskLevelDto::Critical => "CRITICAL",
+            RiskLevel::Low => "LOW",
+            RiskLevel::Medium => "MEDIUM",
+            RiskLevel::High => "HIGH",
+            RiskLevel::Critical => "CRITICAL",
         };
         let label = if request.risk_badges.is_empty() {
             level_label.to_owned()
@@ -133,7 +133,7 @@ pub(crate) fn title_line(request: &ApprovalRequest) -> Line<'static> {
     )];
     if let Some((badge, color)) = risk_badge(request) {
         spans.push(Span::raw(" "));
-        let badge_style = if request.risk_level == Some(RiskLevelDto::Critical) {
+        let badge_style = if request.risk_level == Some(RiskLevel::Critical) {
             Style::default()
                 .fg(Color::White)
                 .bg(Color::Red)

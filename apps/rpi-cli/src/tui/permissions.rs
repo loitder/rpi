@@ -14,24 +14,25 @@ use ratatui::{
 };
 use ratatui_textarea::TextArea;
 use rpi_protocol::{
-    PermissionEffectDto, PermissionModeDto, SessionPermissionsView, WorkspaceTrustActionDto,
+    PermissionEffect, PermissionMode, SandboxMode, SessionPermissionsView, WorkspaceTrust,
+    WorkspaceTrustAction,
 };
 
 const PANEL_WIDTH: u16 = 104;
 
-const MODE_OPTIONS: &[(PermissionModeDto, &str, &str)] = &[
+const MODE_OPTIONS: &[(PermissionMode, &str, &str)] = &[
     (
-        PermissionModeDto::ReadOnly,
+        PermissionMode::ReadOnly,
         "Read-only",
         "Inspect files & run read-only commands; blocks all writes (read-only sandbox)",
     ),
     (
-        PermissionModeDto::Auto,
+        PermissionMode::Auto,
         "Auto",
         "Edit workspace & run sandboxed commands automatically; asks on external/sensitive ops",
     ),
     (
-        PermissionModeDto::FullAccess,
+        PermissionMode::FullAccess,
         "Full Access",
         "Unrestricted access with no OS sandbox or prompts; explicit deny rules still apply",
     ),
@@ -235,7 +236,7 @@ impl PermissionsPanel {
             Tab::Mode => match key.code {
                 KeyCode::Enter if key.modifiers.is_empty() => {
                     let (mode, _, _) = MODE_OPTIONS[self.mode_selected];
-                    if mode == PermissionModeDto::FullAccess && !view.allow_full_access {
+                    if mode == PermissionMode::FullAccess && !view.allow_full_access {
                         self.notice =
                             Some("Full Access is disabled by server policy ceiling.".into());
                         return Action::Changed;
@@ -243,10 +244,10 @@ impl PermissionsPanel {
                     return Action::SetPermissionMode(mode);
                 }
                 KeyCode::Char('t') if key.modifiers.is_empty() => {
-                    let action = if view.workspace_trust == "trusted" {
-                        WorkspaceTrustActionDto::Untrust
+                    let action = if view.workspace_trust == WorkspaceTrust::Trusted {
+                        WorkspaceTrustAction::Untrust
                     } else {
-                        WorkspaceTrustActionDto::Trust
+                        WorkspaceTrustAction::Trust
                     };
                     return Action::SetWorkspaceTrust(action);
                 }
@@ -426,11 +427,11 @@ impl PermissionsPanel {
             Style::default().fg(mode_color)
         };
 
-        let sandbox_span = if view.sandbox_mode == "unrestricted" {
+        let sandbox_span = if view.sandbox_mode == SandboxMode::Unrestricted {
             Span::styled("unrestricted (no sandbox)", Style::default().fg(Color::Red))
         } else if view.sandbox_active {
             Span::styled(
-                format!("{} (enforced)", sanitize(&view.sandbox_mode)),
+                format!("{} (enforced)", view.sandbox_mode),
                 Style::default().fg(Color::Green),
             )
         } else {
@@ -440,7 +441,7 @@ impl PermissionsPanel {
                 .map(|r| format!(" (inactive: {})", sanitize(r)))
                 .unwrap_or_else(|| " (inactive)".into());
             Span::styled(
-                format!("{}{suffix}", sanitize(&view.sandbox_mode)),
+                format!("{}{suffix}", view.sandbox_mode),
                 Style::default().fg(Color::Indexed(208)),
             )
         };
@@ -452,7 +453,7 @@ impl PermissionsPanel {
             sandbox_span,
         ];
         if view.repo_policy_summary.is_some() || view.ignored_untrusted_count > 0 {
-            let trust_span = if view.workspace_trust == "trusted" {
+            let trust_span = if view.workspace_trust == WorkspaceTrust::Trusted {
                 Span::styled("trusted", Style::default().fg(Color::Green))
             } else if view.ignored_untrusted_count > 0 {
                 Span::styled(
@@ -477,13 +478,13 @@ impl PermissionsPanel {
         for (idx, (mode, name, desc)) in MODE_OPTIONS.iter().enumerate() {
             let selected = idx == self.mode_selected;
             let active = *mode == view.mode;
-            let locked = *mode == PermissionModeDto::FullAccess && !view.allow_full_access;
+            let locked = *mode == PermissionMode::FullAccess && !view.allow_full_access;
             let prefix = if selected { "❯ " } else { "  " };
             let name_style = if locked {
                 Style::default().fg(MUTED)
             } else if selected {
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
-            } else if *mode == PermissionModeDto::FullAccess {
+            } else if *mode == PermissionMode::FullAccess {
                 Style::default().fg(Color::Red)
             } else {
                 Style::default()
@@ -605,7 +606,7 @@ impl PermissionsPanel {
                     Style::default().fg(color).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("({}, p={}) ", sanitize(&rule.tier), rule.priority),
+                    format!("({}, p={}) ", rule.tier, rule.priority),
                     Style::default().fg(MUTED),
                 ),
                 Span::raw(format!(
@@ -644,11 +645,11 @@ impl PermissionsPanel {
     }
 }
 
-fn effect_badge(effect: PermissionEffectDto) -> (&'static str, Color) {
+fn effect_badge(effect: PermissionEffect) -> (&'static str, Color) {
     match effect {
-        PermissionEffectDto::Allow => ("ALLOW", Color::Green),
-        PermissionEffectDto::Ask => ("ASK", Color::Yellow),
-        PermissionEffectDto::Deny => ("DENY", Color::Red),
+        PermissionEffect::Allow => ("ALLOW", Color::Green),
+        PermissionEffect::Ask => ("ASK", Color::Yellow),
+        PermissionEffect::Deny => ("DENY", Color::Red),
     }
 }
 
@@ -657,41 +658,41 @@ mod tests {
     use super::*;
     use crossterm::event::KeyEvent;
     use ratatui::{Terminal, backend::TestBackend};
-    use rpi_protocol::{ApprovalScope, EffectiveRuleDto, SessionGrantDto, SessionId};
+    use rpi_protocol::{ApprovalScope, EffectiveRule, PolicyTier, SessionGrant, SessionId};
 
     fn fixture_view() -> SessionPermissionsView {
         SessionPermissionsView {
             session_id: SessionId::try_new("ses_01").unwrap(),
             live: true,
-            mode: PermissionModeDto::Auto,
-            sandbox_mode: "workspace-write".into(),
+            mode: PermissionMode::Auto,
+            sandbox_mode: SandboxMode::WorkspaceWrite,
             sandbox_active: true,
             sandbox_unavailable_reason: None,
-            workspace_trust: "trusted".into(),
+            workspace_trust: WorkspaceTrust::Trusted,
             workspace_trust_known: true,
             ignored_untrusted_count: 0,
             repo_policy_summary: None,
             allow_full_access: false,
             effective_rules: vec![
-                EffectiveRuleDto {
-                    tier: "project_local".into(),
+                EffectiveRule {
+                    tier: PolicyTier::ProjectLocal,
                     id: "allow_cargo".into(),
-                    effect: PermissionEffectDto::Allow,
+                    effect: PermissionEffect::Allow,
                     priority: 10,
                     summary: "bash: cargo test *".into(),
                     shadowed_by: None,
                 },
-                EffectiveRuleDto {
-                    tier: "user_global".into(),
+                EffectiveRule {
+                    tier: PolicyTier::UserGlobal,
                     id: "deny_rm".into(),
-                    effect: PermissionEffectDto::Deny,
+                    effect: PermissionEffect::Deny,
                     priority: 100,
                     summary: "bash: rm -rf *".into(),
                     shadowed_by: None,
                 },
             ],
             shadowed_warnings: Vec::new(),
-            session_grants: vec![SessionGrantDto {
+            session_grants: vec![SessionGrant {
                 id: "grt_1".into(),
                 summary: "tool=bash (cmd_prefix=\"cargo test\")".into(),
                 scope: ApprovalScope::CommandPrefix {
@@ -726,7 +727,7 @@ mod tests {
         view.allow_full_access = true;
         assert_eq!(
             panel.event(&key(KeyCode::Enter), Some(&view)),
-            Action::SetPermissionMode(PermissionModeDto::FullAccess)
+            Action::SetPermissionMode(PermissionMode::FullAccess)
         );
 
         // Move up to ReadOnly (idx 0) and apply.
@@ -734,7 +735,7 @@ mod tests {
         panel.event(&key(KeyCode::Up), Some(&view));
         assert_eq!(
             panel.event(&key(KeyCode::Enter), Some(&view)),
-            Action::SetPermissionMode(PermissionModeDto::ReadOnly)
+            Action::SetPermissionMode(PermissionMode::ReadOnly)
         );
 
         // Switch to Grants tab and press 'd' to revoke grt_1.
@@ -772,7 +773,7 @@ mod tests {
         // 't' toggles trusted -> untrust.
         assert_eq!(
             panel.event(&key(KeyCode::Char('t')), Some(&view)),
-            Action::SetWorkspaceTrust(WorkspaceTrustActionDto::Untrust)
+            Action::SetWorkspaceTrust(WorkspaceTrustAction::Untrust)
         );
     }
 }

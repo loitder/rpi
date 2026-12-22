@@ -12,10 +12,9 @@ use rpi_policy::{
     inspect_policy_snapshot, redact_secrets, rule_config_from_draft,
 };
 use rpi_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalKind, ApprovalOutcome, ApprovalReply, ApprovalRequest,
-    ApprovalScope, ApprovalStatus, EffectiveRuleDto, ItemId, PermissionEffectDto,
-    RepoPolicySummaryDto, RiskLevelDto, RunId, Sequence, ServerEventPayload, SessionGrantDto,
-    SessionPermissionsView, Timestamp, ToolOrigin,
+    ApprovalDecision, ApprovalId, ApprovalKind, ApprovalReply, ApprovalRequest, ApprovalScope,
+    ApprovalStatus, EffectiveRule, ItemId, PermissionEffect, PolicyTier, RepoPolicySummary, RunId,
+    Sequence, ServerEventPayload, SessionGrant, SessionPermissionsView, Timestamp, ToolOrigin,
 };
 use rpi_session::{
     LogEvent, PermissionDecidedEvent, RecordedToolCall, StoreError, fresh_approval_id,
@@ -121,11 +120,38 @@ fn summarize_grant(grant: &Grant) -> String {
     format!("tool={} ({scope_desc})", grant.tool_name)
 }
 
-fn to_effect_dto(decision: PolicyDecision) -> PermissionEffectDto {
+fn to_effect_dto(decision: PolicyDecision) -> PermissionEffect {
     match decision {
-        PolicyDecision::Allow => PermissionEffectDto::Allow,
-        PolicyDecision::Ask => PermissionEffectDto::Ask,
-        PolicyDecision::Deny => PermissionEffectDto::Deny,
+        PolicyDecision::Allow => PermissionEffect::Allow,
+        PolicyDecision::Ask => PermissionEffect::Ask,
+        PolicyDecision::Deny => PermissionEffect::Deny,
+    }
+}
+
+fn to_policy_tier(tier: ConfigTier) -> PolicyTier {
+    match tier {
+        ConfigTier::RuntimeCli => PolicyTier::RuntimeCli,
+        ConfigTier::SessionMemory => PolicyTier::SessionMemory,
+        ConfigTier::WorkspaceLocal => PolicyTier::ProjectLocal,
+        ConfigTier::ProjectShared => PolicyTier::ProjectShared,
+        ConfigTier::UserGlobal => PolicyTier::UserGlobal,
+    }
+}
+
+pub(super) fn to_protocol_sandbox_mode(
+    mode: &rpi_policy::SandboxMode,
+) -> rpi_protocol::SandboxMode {
+    match mode {
+        rpi_policy::SandboxMode::ReadOnly => rpi_protocol::SandboxMode::ReadOnly,
+        rpi_policy::SandboxMode::WorkspaceWrite(_) => rpi_protocol::SandboxMode::WorkspaceWrite,
+        rpi_policy::SandboxMode::Unrestricted => rpi_protocol::SandboxMode::Unrestricted,
+    }
+}
+
+fn to_protocol_workspace_trust(trust: WorkspaceTrust) -> rpi_protocol::WorkspaceTrust {
+    match trust {
+        WorkspaceTrust::Trusted => rpi_protocol::WorkspaceTrust::Trusted,
+        WorkspaceTrust::Untrusted => rpi_protocol::WorkspaceTrust::Untrusted,
     }
 }
 
@@ -136,12 +162,12 @@ fn blocked(reason: String) -> ToolCallDecision {
     }
 }
 
-fn to_risk_level_dto(level: RiskLevel) -> RiskLevelDto {
+fn to_risk_level_dto(level: RiskLevel) -> rpi_protocol::RiskLevel {
     match level {
-        RiskLevel::Low => RiskLevelDto::Low,
-        RiskLevel::Medium => RiskLevelDto::Medium,
-        RiskLevel::High => RiskLevelDto::High,
-        RiskLevel::Critical => RiskLevelDto::Critical,
+        RiskLevel::Low => rpi_protocol::RiskLevel::Low,
+        RiskLevel::Medium => rpi_protocol::RiskLevel::Medium,
+        RiskLevel::High => rpi_protocol::RiskLevel::High,
+        RiskLevel::Critical => rpi_protocol::RiskLevel::Critical,
     }
 }
 
@@ -211,7 +237,7 @@ impl Session {
         trust: WorkspaceTrust,
         known: bool,
         policy_snapshot: PolicySnapshot,
-        repo_policy_summary: Option<RepoPolicySummaryDto>,
+        repo_policy_summary: Option<RepoPolicySummary>,
     ) -> Result<(), SessionError> {
         self.check()?;
         let previous_sandbox = crate::permissions::effective_sandbox_mode(
@@ -275,11 +301,11 @@ impl Session {
             self.approvals.session_rules.list(),
         );
 
-        let effective_rules: Vec<EffectiveRuleDto> = diag
+        let effective_rules: Vec<EffectiveRule> = diag
             .effective_rules
             .into_iter()
-            .map(|r| EffectiveRuleDto {
-                tier: r.tier.to_string(),
+            .map(|r| EffectiveRule {
+                tier: to_policy_tier(r.tier),
                 id: r.rule_id,
                 effect: to_effect_dto(r.effect),
                 priority: r.priority,
@@ -294,11 +320,11 @@ impl Session {
             .map(|w| w.reason)
             .collect();
 
-        let mut session_grants: Vec<SessionGrantDto> = self
+        let mut session_grants: Vec<SessionGrant> = self
             .approvals
             .grants
             .iter()
-            .map(|g| SessionGrantDto {
+            .map(|g| SessionGrant {
                 id: g.id.clone(),
                 summary: summarize_grant(g),
                 scope: g.scope.clone(),
@@ -325,7 +351,7 @@ impl Session {
                         arguments: serde_json::Map::new(),
                     }
                 };
-                session_grants.push(SessionGrantDto {
+                session_grants.push(SessionGrant {
                     id: entry.id.clone(),
                     summary: rpi_policy::summarize_compiled_rule(&entry.compiled),
                     scope,
@@ -336,10 +362,8 @@ impl Session {
             }
         }
 
-        let workspace_trust = match self.approvals.policy_snapshot.workspace_trust {
-            WorkspaceTrust::Trusted => "trusted",
-            WorkspaceTrust::Untrusted => "untrusted",
-        };
+        let workspace_trust =
+            to_protocol_workspace_trust(self.approvals.policy_snapshot.workspace_trust);
         let ignored_untrusted_count = diag.ignored_untrusted.len();
         let repo_policy_summary = self.settings.repo_policy_summary.clone();
 
@@ -347,11 +371,11 @@ impl Session {
             session_id: self.state().session_id().clone(),
             live: true,
             mode: self.settings.permissions.mode.to_dto(),
-            sandbox_mode: sandbox_mode.to_string(),
+            sandbox_mode: to_protocol_sandbox_mode(&sandbox_mode),
             sandbox_active,
             sandbox_unavailable_reason,
             allow_full_access: self.settings.allow_full_access,
-            workspace_trust: workspace_trust.to_owned(),
+            workspace_trust,
             workspace_trust_known: self.settings.workspace_trust_known,
             ignored_untrusted_count,
             repo_policy_summary,
@@ -476,9 +500,9 @@ impl Session {
                         &request,
                         None,
                         if allowed {
-                            ApprovalOutcome::Allowed
+                            ApprovalStatus::Allowed
                         } else {
-                            ApprovalOutcome::Denied
+                            ApprovalStatus::Denied
                         },
                         request.reason.clone(),
                         None,
@@ -686,7 +710,7 @@ impl Session {
         entry_id: &ItemId,
         request: &ApprovalRequest,
         approval_id: Option<ApprovalId>,
-        outcome: ApprovalOutcome,
+        outcome: ApprovalStatus,
         reason: String,
         scope: Option<ApprovalScope>,
     ) -> Result<Sequence, SessionError> {
@@ -706,7 +730,7 @@ impl Session {
             .await?;
         if let Some(id) = approval_id {
             let mut resolved = request.clone();
-            resolved.status = ApprovalStatus::from(outcome);
+            resolved.status = outcome;
             self.emit(ServerEventPayload::ApprovalResolved {
                 approval: Box::new(resolved),
             });
@@ -768,11 +792,11 @@ impl Session {
         let outcome = match reply.decision {
             ApprovalDecision::AllowOnce
             | ApprovalDecision::AllowSession
-            | ApprovalDecision::AllowAlways => ApprovalOutcome::Allowed,
-            ApprovalDecision::Deny | ApprovalDecision::DenyAlways => ApprovalOutcome::Denied,
-            ApprovalDecision::CancelRun => ApprovalOutcome::Cancelled,
+            | ApprovalDecision::AllowAlways => ApprovalStatus::Allowed,
+            ApprovalDecision::Deny | ApprovalDecision::DenyAlways => ApprovalStatus::Denied,
+            ApprovalDecision::CancelRun => ApprovalStatus::Cancelled,
         };
-        if outcome == ApprovalOutcome::Cancelled
+        if outcome == ApprovalStatus::Cancelled
             && let Some(active) = &self.active
         {
             active.cancellation.cancel();
@@ -805,7 +829,7 @@ impl Session {
         match committed {
             Ok(seq) => {
                 let mut should_reevaluate_pending = false;
-                if outcome == ApprovalOutcome::Allowed {
+                if outcome == ApprovalStatus::Allowed {
                     if let Some(scope) = scope {
                         let mut session_rule_id = None;
                         if reply.decision == ApprovalDecision::AllowSession
@@ -872,13 +896,13 @@ impl Session {
                     should_reevaluate_pending = true;
                 }
                 let mut resolved_request = pending.request;
-                resolved_request.status = ApprovalStatus::from(outcome);
+                resolved_request.status = outcome;
                 self.approvals
                     .resolved
                     .insert(approval_id, (reply.decision, resolved_request.clone()));
                 let _ = pending
                     .reply
-                    .send(Ok(if outcome == ApprovalOutcome::Allowed {
+                    .send(Ok(if outcome == ApprovalStatus::Allowed {
                         ToolCallDecision::Allow
                     } else {
                         blocked(reason)
@@ -888,8 +912,8 @@ impl Session {
                 }
                 self.publish();
                 self.emit_session_updated();
-                if outcome == ApprovalOutcome::Cancelled {
-                    self.clear_approvals(ApprovalOutcome::Cancelled).await;
+                if outcome == ApprovalStatus::Cancelled {
+                    self.clear_approvals(ApprovalStatus::Cancelled).await;
                 }
                 Ok(resolved_request)
             }
@@ -998,9 +1022,9 @@ impl Session {
             };
             let allowed = evaluation.effect == PolicyDecision::Allow;
             let outcome = if allowed {
-                ApprovalOutcome::Allowed
+                ApprovalStatus::Allowed
             } else {
-                ApprovalOutcome::Denied
+                ApprovalStatus::Denied
             };
             let decision_kind = if allowed {
                 ApprovalDecision::AllowSession
@@ -1040,7 +1064,7 @@ impl Session {
                         );
                     }
                     let mut resolved_request = pending.request;
-                    resolved_request.status = ApprovalStatus::from(outcome);
+                    resolved_request.status = outcome;
                     self.approvals
                         .resolved
                         .insert(id, (decision_kind, resolved_request));
@@ -1070,12 +1094,12 @@ impl Session {
             .map(|(id, _)| id.clone())
             .collect();
         for id in expired {
-            self.resolve_without_client(&id, ApprovalOutcome::Expired)
+            self.resolve_without_client(&id, ApprovalStatus::Expired)
                 .await;
         }
     }
 
-    async fn resolve_without_client(&mut self, id: &ApprovalId, outcome: ApprovalOutcome) {
+    async fn resolve_without_client(&mut self, id: &ApprovalId, outcome: ApprovalStatus) {
         if let Some(pending) = self.approvals.pending.remove(id) {
             let reason = format!("approval {outcome:?}; tool was not executed");
             let result = self
@@ -1095,7 +1119,7 @@ impl Session {
         }
     }
 
-    pub(super) async fn clear_approvals(&mut self, outcome: ApprovalOutcome) {
+    pub(super) async fn clear_approvals(&mut self, outcome: ApprovalStatus) {
         let ids: Vec<_> = self.approvals.pending.keys().cloned().collect();
         for id in ids {
             self.resolve_without_client(&id, outcome).await;

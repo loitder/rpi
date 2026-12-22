@@ -675,7 +675,10 @@ command_prefix = [["cargo", "test"]]
             .get_session_permissions(&session.id)
             .await
             .unwrap();
-        assert_eq!(before.workspace_trust, "untrusted");
+        assert_eq!(
+            before.workspace_trust,
+            rpi_protocol::WorkspaceTrust::Untrusted
+        );
         assert!(
             before
                 .effective_rules
@@ -695,12 +698,12 @@ command_prefix = [["cargo", "test"]]
                 &session.id,
                 rpi_protocol::UpdateSessionPermissionsRequest {
                     mode: None,
-                    workspace_trust: Some(rpi_protocol::WorkspaceTrustActionDto::Trust),
+                    workspace_trust: Some(rpi_protocol::WorkspaceTrustAction::Trust),
                 },
             )
             .await
             .unwrap();
-        assert_eq!(after.workspace_trust, "trusted");
+        assert_eq!(after.workspace_trust, rpi_protocol::WorkspaceTrust::Trusted);
         assert!(
             after
                 .effective_rules

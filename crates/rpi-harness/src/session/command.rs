@@ -1,11 +1,11 @@
 use crate::{ApprovalMode, ItemQuery, SessionError};
 use rpi_ai::{Client, Model, RequestOptions};
 use rpi_protocol::{
-    ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ExpandSkillResponse,
-    HistoryNode, Input, InputDelivery, Item, ItemId, ListPage, ModelOptionsPatch,
-    PruneSessionRequest, PruneSessionResponse, Run, RunId, Sequence, Session, SessionCloseReason,
-    SessionContextView, SessionPermissionsView, SessionResources, SessionTreeView, SortOrder,
-    StepSummary, UpdateSessionRequest,
+    ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ExpandSkillResponse, Input,
+    InputDelivery, Item, ItemId, ListPage, ModelOptionsPatch, PruneSessionRequest,
+    PruneSessionResponse, Run, RunId, Sequence, Session, SessionCloseReason, SessionContextView,
+    SessionPermissionsView, SessionResources, SessionTreeView, SortOrder, StepSummary,
+    UpdateSessionRequest, node::HistoryNode,
 };
 use rpi_session::StepQuery;
 use std::{sync::Arc, time::Duration};
@@ -145,7 +145,7 @@ pub(crate) enum Command {
         trust: rpi_policy::WorkspaceTrust,
         known: bool,
         policy_snapshot: rpi_policy::PolicySnapshot,
-        repo_policy_summary: Option<rpi_protocol::RepoPolicySummaryDto>,
+        repo_policy_summary: Option<rpi_protocol::RepoPolicySummary>,
         reply: Reply<()>,
     },
     PermissionsView {

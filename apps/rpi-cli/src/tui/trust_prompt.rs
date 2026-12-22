@@ -12,7 +12,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap},
 };
-use rpi_protocol::{SessionPermissionsView, WorkspaceTrustActionDto};
+use rpi_protocol::{SessionPermissionsView, WorkspaceTrustAction};
 use std::path::{Path, PathBuf};
 
 const CARD_WIDTH: u16 = 78;
@@ -40,7 +40,7 @@ impl TrustPrompt {
             && view
                 .repo_policy_summary
                 .as_ref()
-                .is_some_and(rpi_protocol::RepoPolicySummaryDto::has_trust_gated_entries);
+                .is_some_and(rpi_protocol::RepoPolicySummary::has_trust_gated_entries);
         if !needs_prompt {
             self.open = false;
             if view.workspace_trust_known {
@@ -90,7 +90,7 @@ impl TrustPrompt {
             KeyCode::Esc => {
                 self.open = false;
                 self.dismissed = true;
-                Action::SetWorkspaceTrust(WorkspaceTrustActionDto::SessionUntrusted)
+                Action::SetWorkspaceTrust(WorkspaceTrustAction::SessionUntrusted)
             }
             _ => Action::None,
         }
@@ -202,7 +202,7 @@ impl TrustPrompt {
 
 struct TrustOption {
     label: String,
-    action: WorkspaceTrustActionDto,
+    action: WorkspaceTrustAction,
 }
 
 fn non_root_parent(cwd: &Path) -> Option<PathBuf> {
@@ -214,7 +214,7 @@ fn non_root_parent(cwd: &Path) -> Option<PathBuf> {
 fn build_options(cwd: &Path) -> Vec<TrustOption> {
     let mut options = vec![TrustOption {
         label: "Yes, trust this folder".into(),
-        action: WorkspaceTrustActionDto::Trust,
+        action: WorkspaceTrustAction::Trust,
     }];
     if let Some(parent) = non_root_parent(cwd) {
         options.push(TrustOption {
@@ -222,12 +222,12 @@ fn build_options(cwd: &Path) -> Vec<TrustOption> {
                 "Yes, trust parent folder ({})",
                 sanitize(&parent.display().to_string())
             ),
-            action: WorkspaceTrustActionDto::TrustParent,
+            action: WorkspaceTrustAction::TrustParent,
         });
     }
     options.push(TrustOption {
         label: "No, continue in safe mode (untrusted)".into(),
-        action: WorkspaceTrustActionDto::Untrust,
+        action: WorkspaceTrustAction::Untrust,
     });
     options
 }
@@ -236,20 +236,17 @@ fn build_options(cwd: &Path) -> Vec<TrustOption> {
 mod tests {
     use super::*;
     use crossterm::event::KeyEvent;
-    use rpi_protocol::{PermissionModeDto, RepoPolicySummaryDto, SessionId};
+    use rpi_protocol::{PermissionMode, RepoPolicySummary, SandboxMode, SessionId, WorkspaceTrust};
 
-    fn sample_view(
-        known: bool,
-        repo_policy: Option<RepoPolicySummaryDto>,
-    ) -> SessionPermissionsView {
+    fn sample_view(known: bool, repo_policy: Option<RepoPolicySummary>) -> SessionPermissionsView {
         SessionPermissionsView {
             session_id: SessionId::try_new("ses_trust_test").unwrap(),
             live: true,
-            mode: PermissionModeDto::Auto,
-            sandbox_mode: "workspace-write".into(),
+            mode: PermissionMode::Auto,
+            sandbox_mode: SandboxMode::WorkspaceWrite,
             sandbox_active: true,
             sandbox_unavailable_reason: None,
-            workspace_trust: "untrusted".into(),
+            workspace_trust: WorkspaceTrust::Untrusted,
             workspace_trust_known: known,
             ignored_untrusted_count: usize::from(repo_policy.is_some()),
             repo_policy_summary: repo_policy,
@@ -260,8 +257,8 @@ mod tests {
         }
     }
 
-    fn trust_gated_repo() -> Option<RepoPolicySummaryDto> {
-        Some(RepoPolicySummaryDto {
+    fn trust_gated_repo() -> Option<RepoPolicySummary> {
+        Some(RepoPolicySummary {
             allow_rule_count: 2,
             mode_relaxations: Vec::new(),
         })
@@ -282,7 +279,7 @@ mod tests {
         let mut prompt = TrustPrompt::default();
         prompt.sync(&sample_view(
             false,
-            Some(RepoPolicySummaryDto {
+            Some(RepoPolicySummary {
                 allow_rule_count: 0,
                 mode_relaxations: Vec::new(),
             }),
@@ -302,7 +299,7 @@ mod tests {
         let cwd = Path::new("/Users/alice/workspace/rpi");
         assert_eq!(
             prompt.event(&key(KeyCode::Char('2')), cwd),
-            Action::SetWorkspaceTrust(WorkspaceTrustActionDto::TrustParent)
+            Action::SetWorkspaceTrust(WorkspaceTrustAction::TrustParent)
         );
         assert!(!prompt.is_open());
     }
@@ -316,7 +313,7 @@ mod tests {
         let cwd = Path::new("/Users/alice/workspace/rpi");
         assert_eq!(
             prompt.event(&key(KeyCode::Esc), cwd),
-            Action::SetWorkspaceTrust(WorkspaceTrustActionDto::SessionUntrusted)
+            Action::SetWorkspaceTrust(WorkspaceTrustAction::SessionUntrusted)
         );
         assert!(!prompt.is_open());
 

@@ -1,6 +1,20 @@
-//! Long-lived session snapshots, provenance/workspace metadata, conversation tree views, and resources.
+//! Long-lived session snapshots, provenance/workspace metadata, conversation tree views, and operations.
 
-use crate::{ApiErrorBody, ItemId, RunId, Sequence, SessionId, Timestamp, ToolOrigin, Usage};
+mod ops;
+
+pub use ops::{
+    ArchivedFilter, ArtifactLinesPage, CheckoutRequest, CheckoutResponse, CloseSessionRequest,
+    CloseSessionResponse, CorruptSessionRecord, CreateSessionRequest, DeleteSessionResponse,
+    ExpandSkillRequest, ExpandSkillResponse, ExportFormat, ExportedSession, ForkSessionRequest,
+    GcOptions, GcReport, OpenSessionRequest, OpenSessionResponse, RecoverySummary, RepairReport,
+    RepairTarget, ResolveSessionPrefixResponse, SessionScopeFilter, TruncatedTailRecord,
+    UpdateSessionRequest,
+};
+
+use crate::node::NodeKind;
+use crate::{
+    ApiErrorBody, ItemId, ModelRef, RunId, Sequence, SessionId, Timestamp, ToolDeclaration, Usage,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -149,46 +163,6 @@ pub enum SessionStorage {
     Persisted,
 }
 
-/// Trigger source for context governance actions (pruning and compaction).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum ContextTrigger {
-    /// Triggered automatically by budget thresholds.
-    Auto,
-    /// Triggered explicitly by a user or client command.
-    Manual,
-    /// Triggered as emergency recovery after a provider context overflow error.
-    OverflowRecovery,
-}
-
-/// Kind of immutable node stored in a session's conversation tree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum TreeNodeKind {
-    /// User prompt, steer, or follow-up node.
-    User,
-    /// Assistant response node (may expand into reasoning, message, and tool-call items).
-    Assistant,
-    /// Tool execution result node.
-    ToolResult,
-    /// Non-destructive context compaction checkpoint node.
-    Compaction,
-}
-
-/// Model profile identifier bound to a [`Session`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct SessionModelRef {
-    /// Configured model profile or remote model identifier.
-    pub id: String,
-    /// Optional provider name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-}
-
 /// Authoritative snapshot of a long-lived conversation container.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -218,7 +192,7 @@ pub struct Session {
     /// Current session lifecycle status.
     pub status: SessionStatus,
     /// Model reference configured for this session.
-    pub model: SessionModelRef,
+    pub model: ModelRef,
     /// Active run identity when the session is not idle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run_id: Option<RunId>,
@@ -258,20 +232,20 @@ pub struct Session {
 
 /// Single lightweight node in a session's immutable conversation tree skeleton.
 ///
-/// Field names (`id`, `parentId`, `kind`) match [`crate::HistoryNode`] verbatim so list and
+/// Field names (`id`, `parentId`, `kind`) match [`crate::node::HistoryNode`] verbatim so list and
 /// detail responses stay 100% consistent. Fetch full node contents on demand via
 /// `GET /v1/sessions/{sessionId}/nodes/{nodeId}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionTreeNode {
-    /// Tree node identity (`itm_*`), matching [`crate::HistoryNode::id`].
+    /// Tree node identity (`itm_*`), matching [`crate::node::HistoryNode::id`].
     pub id: ItemId,
     /// Parent node identity, or `None` for root nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<ItemId>,
     /// Strongly typed conversation tree node kind (`user`, `assistant`, `tool_result`, `compaction`).
-    pub kind: TreeNodeKind,
+    pub kind: NodeKind,
     /// Associated run identity, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<RunId>,
@@ -305,34 +279,18 @@ pub struct SessionTreeView {
     pub nodes: Vec<SessionTreeNode>,
 }
 
-/// Metadata for a loaded workspace skill.
+/// Unified descriptor for a workspace skill (shared by [`SessionResources`] and persisted user nodes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ResourceEntry {
-    /// Resource name exposed to users or the model.
+pub struct SkillRef {
+    /// Skill name exposed to users or the model.
     pub name: String,
-    /// Source file path on disk.
+    /// Path to the skill's `SKILL.md` definition file on disk.
     pub path: String,
-    /// Optional short description extracted from resource metadata.
+    /// Optional short description extracted from skill metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-}
-
-/// Declaration of one tool registered in a session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct ToolDeclaration {
-    /// Model-facing tool name.
-    pub name: String,
-    /// Trusted registration provenance.
-    pub origin: ToolOrigin,
-    /// Tool description shown to the model.
-    pub description: String,
-    /// Optional JSON Schema describing tool input parameters.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parameters: Option<serde_json::Value>,
 }
 
 /// Loaded workspace instructions, skills, and tool declarations for a session.
@@ -345,7 +303,7 @@ pub struct SessionResources {
     pub instructions: Vec<String>,
     /// Discovered workspace and configured skills.
     #[serde(default)]
-    pub skills: Vec<ResourceEntry>,
+    pub skills: Vec<SkillRef>,
     /// Registered tools available to the session.
     #[serde(default)]
     pub tools: Vec<ToolDeclaration>,

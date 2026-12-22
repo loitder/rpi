@@ -2,7 +2,7 @@
 //! and dual-source (`ProviderAnchored` vs `Estimated`) pre-step input token accounting.
 
 use super::ContextOptions;
-use rpi_protocol::{BudgetSource, ContextBreakdownView, ItemId, Timestamp};
+use rpi_protocol::{BudgetSource, ContextBreakdown, ItemId, Timestamp};
 use rpi_session::SessionState;
 
 /// Fixed conservative token bucket charged per externalized image part.
@@ -152,7 +152,7 @@ pub fn resolve_input_tokens(
     state: &SessionState,
     current_model_id: &str,
     current_prefix_hash: &str,
-    breakdown: &ContextBreakdownView,
+    breakdown: &ContextBreakdown,
     per_node_estimated_tokens: &[(ItemId, u64)],
 ) -> (u64, BudgetSource) {
     let Some(telemetry) = state.last_step_telemetry() else {

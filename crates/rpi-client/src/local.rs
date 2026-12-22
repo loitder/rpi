@@ -14,12 +14,13 @@ use rpi_protocol::{
     CheckoutResponse, ClearInputsResponse, CloseSessionRequest, CloseSessionResponse,
     CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, DeleteSessionResponse,
     EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest, ExpandSkillResponse,
-    ExportedSession, ForkSessionRequest, GcOptions, GcReport, HealthResponse, HistoryNode, Item,
-    ItemId, ListPage, ModelInfo, OpenSessionRequest, OpenSessionResponse, PruneSessionRequest,
+    ExportedSession, ForkSessionRequest, GcOptions, GcReport, HealthResponse, Item, ItemId,
+    ListPage, ModelInfo, OpenSessionRequest, OpenSessionResponse, PruneSessionRequest,
     PruneSessionResponse, PublicConfig, ReadyResponse, RepairReport, RepairTarget,
     ResolveSessionPrefixResponse, RevokeGrantResponse, Run, RunId, ServerInfo, Session,
     SessionContextView, SessionId, SessionPermissionsView, SessionResources, SessionTreeView,
     StartRunRequest, StepSummary, UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    node::HistoryNode,
 };
 use rpi_server::{ItemQuery, ListSessionsFilter, RunQuery, ServerCore, ServerError, StepQuery};
 use std::sync::Arc;

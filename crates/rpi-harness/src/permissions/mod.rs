@@ -9,7 +9,7 @@ use rpi_policy::{
     PermissionMode, PersistScope, PolicyDecision, PolicySnapshot, RuleConfig, RuleDraft,
     SandboxMode, StringOrVec,
 };
-use rpi_protocol::{PermissionEffectDto, PermissionModeDto, PermissionsConfigDto, PolicyRuleDto};
+use rpi_protocol::{PermissionEffect, PermissionsConfig, PolicyRule};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -49,23 +49,23 @@ pub enum ApprovalMode {
 }
 
 impl ApprovalMode {
-    /// Converts a wire [`PermissionModeDto`] to an [`ApprovalMode`].
+    /// Converts a wire [`rpi_protocol::PermissionMode`] to an [`ApprovalMode`].
     #[must_use]
-    pub const fn from_dto(dto: PermissionModeDto) -> Self {
+    pub const fn from_dto(dto: rpi_protocol::PermissionMode) -> Self {
         match dto {
-            PermissionModeDto::ReadOnly => Self::ReadOnly,
-            PermissionModeDto::Auto => Self::Auto,
-            PermissionModeDto::FullAccess => Self::FullAccess,
+            rpi_protocol::PermissionMode::ReadOnly => Self::ReadOnly,
+            rpi_protocol::PermissionMode::Auto => Self::Auto,
+            rpi_protocol::PermissionMode::FullAccess => Self::FullAccess,
         }
     }
 
-    /// Converts this mode to a wire [`PermissionModeDto`].
+    /// Converts this mode to a wire [`rpi_protocol::PermissionMode`].
     #[must_use]
-    pub const fn to_dto(self) -> PermissionModeDto {
+    pub const fn to_dto(self) -> rpi_protocol::PermissionMode {
         match self {
-            Self::ReadOnly => PermissionModeDto::ReadOnly,
-            Self::Auto => PermissionModeDto::Auto,
-            Self::FullAccess => PermissionModeDto::FullAccess,
+            Self::ReadOnly => rpi_protocol::PermissionMode::ReadOnly,
+            Self::Auto => rpi_protocol::PermissionMode::Auto,
+            Self::FullAccess => rpi_protocol::PermissionMode::FullAccess,
         }
     }
 
@@ -143,19 +143,19 @@ pub struct ApprovalOptions {
     pub timeout: Option<Duration>,
 }
 
-fn decision_from_dto(dto: PermissionEffectDto) -> PolicyDecision {
+fn decision_from_dto(dto: PermissionEffect) -> PolicyDecision {
     match dto {
-        PermissionEffectDto::Allow => PolicyDecision::Allow,
-        PermissionEffectDto::Ask => PolicyDecision::Ask,
-        PermissionEffectDto::Deny => PolicyDecision::Deny,
+        PermissionEffect::Allow => PolicyDecision::Allow,
+        PermissionEffect::Ask => PolicyDecision::Ask,
+        PermissionEffect::Deny => PolicyDecision::Deny,
     }
 }
 
-fn decision_to_dto(decision: PolicyDecision) -> PermissionEffectDto {
+fn decision_to_dto(decision: PolicyDecision) -> PermissionEffect {
     match decision {
-        PolicyDecision::Allow => PermissionEffectDto::Allow,
-        PolicyDecision::Ask => PermissionEffectDto::Ask,
-        PolicyDecision::Deny => PermissionEffectDto::Deny,
+        PolicyDecision::Allow => PermissionEffect::Allow,
+        PolicyDecision::Ask => PermissionEffect::Ask,
+        PolicyDecision::Deny => PermissionEffect::Deny,
     }
 }
 
@@ -173,9 +173,9 @@ fn string_or_vec_to_vec(value: Option<&StringOrVec>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Converts a wire [`PolicyRuleDto`] into a canonical [`RuleConfig`].
+/// Converts a wire [`PolicyRule`] into a canonical [`RuleConfig`].
 #[must_use]
-pub fn rule_config_from_dto(dto: &PolicyRuleDto) -> RuleConfig {
+pub fn rule_config_from_dto(dto: &PolicyRule) -> RuleConfig {
     RuleConfig {
         id: dto.id.clone(),
         effect: decision_from_dto(dto.effect),
@@ -198,10 +198,10 @@ pub fn rule_config_from_dto(dto: &PolicyRuleDto) -> RuleConfig {
     }
 }
 
-/// Converts a canonical [`RuleConfig`] into a wire [`PolicyRuleDto`].
+/// Converts a canonical [`RuleConfig`] into a wire [`PolicyRule`].
 #[must_use]
-pub fn rule_config_to_dto(rule: &RuleConfig) -> PolicyRuleDto {
-    PolicyRuleDto {
+pub fn rule_config_to_dto(rule: &RuleConfig) -> PolicyRule {
+    PolicyRule {
         id: rule.id.clone(),
         effect: decision_to_dto(rule.effect),
         priority: rule.priority,
@@ -234,19 +234,19 @@ pub struct PermissionOptions {
 }
 
 impl PermissionOptions {
-    /// Converts a wire [`PermissionsConfigDto`] to a [`PermissionOptions`].
+    /// Converts a wire [`PermissionsConfig`] to a [`PermissionOptions`].
     #[must_use]
-    pub fn from_dto(dto: &PermissionsConfigDto) -> Self {
+    pub fn from_dto(dto: &PermissionsConfig) -> Self {
         Self {
             mode: ApprovalMode::from_dto(dto.mode),
             rules: dto.rules.iter().map(rule_config_from_dto).collect(),
         }
     }
 
-    /// Converts these options to a wire [`PermissionsConfigDto`].
+    /// Converts these options to a wire [`PermissionsConfig`].
     #[must_use]
-    pub fn to_dto(&self) -> PermissionsConfigDto {
-        PermissionsConfigDto {
+    pub fn to_dto(&self) -> PermissionsConfig {
+        PermissionsConfig {
             mode: self.mode.to_dto(),
             rules: self.rules.iter().map(rule_config_to_dto).collect(),
         }

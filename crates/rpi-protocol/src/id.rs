@@ -95,12 +95,6 @@ macro_rules! define_prefixed_id {
                     .strip_prefix(Self::PREFIX)
                     .expect("validated prefixed id always starts with its prefix")
             }
-
-            /// Consumes the identifier and returns the underlying string.
-            #[must_use]
-            pub fn into_inner(self) -> String {
-                self.0
-            }
         }
 
         impl AsRef<str> for $name {
@@ -418,12 +412,6 @@ impl Timestamp {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-
-    /// Consumes the timestamp and returns the underlying string.
-    #[must_use]
-    pub fn into_inner(self) -> String {
-        self.0
     }
 }
 

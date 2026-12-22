@@ -12,7 +12,7 @@
 - **多模态输入**：`Input` 反序列化同时接受纯字符串（自动归一化为 `[ContentPart::Text]`）与 `ContentPart[]`（`text` / `file` / `image` / `custom`）。
 - **核心实体**：
   - `Session`：`id`, `title`, `titleSource`, `origin`（`user|fork|subagent`）, `cwd`, `workspace`（`projectId`, `repoRoot`, `gitBranch`）, `loaded`, `storage`（`memory|draft|persisted`）, `status`（`idle|busy|requires_action|cancelling|faulted|closed`）, `model`, `activeRunId`, `recordSeq`, `eventSeq`, `runCount`, `itemCount`, `activeSubscribers`, `usage`, `lastMessagePreview`, `metadata`, `lastError`, `createdAt`, `updatedAt`, `archivedAt`。
-  - `Run`：`id`, `sessionId`, `status`（`queued|in_progress|requires_action|cancelling|completed|cancelled|failed|incomplete`）, `maxSteps`, `stepCount`, `currentStepIndex`, `requiredAction`, `outputText`, `incompleteDetails`（`max_steps|max_tokens|interrupted`）, `error`, `usage`, `createdAt`, `startedAt`, `completedAt`。
+  - `Run`：`id`, `sessionId`, `status`（`queued|in_progress|requires_action|cancelling|completed|cancelled|failed|incomplete`）, `maxSteps`, `stepCount`, `currentStepIndex`, `requiredAction`, `outputText`, `incompleteReason`（`max_steps|max_tokens|interrupted`）, `error`, `usage`, `createdAt`, `startedAt`, `completedAt`。
   - `StepSummary`：`stepIndex`, `runId`, `sessionId`, `status`, `modelId`, `usage`, `finishReason`（`tool_calls|stop|max_tokens|cancelled|error`）, `itemIds`, `retryCount`, `startedAt`, `completedAt`, `modelDurationMs?`, `toolDurationMs?`, `context?`（`StepContextSummary`）。
   - `Item`（6 变体判别联合，tag `type`）：`user_message` / `assistant_message`（`phase: commentary|final`）/ `reasoning` / `tool_call` / `compaction` / `custom`。
   - `ItemDelta`（4 变体，tag `type`）：`text_delta` / `reasoning_delta` / `tool_arguments_delta` / `tool_output_delta`。

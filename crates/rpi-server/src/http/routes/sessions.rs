@@ -677,7 +677,7 @@ pub(crate) async fn session_tree(
         ("nodeId" = rpi_protocol::ItemId, Path, description = "Tree node identifier (`itm_*`)")
     ),
     responses(
-        (status = 200, description = "Immutable conversation tree node", body = rpi_protocol::HistoryNode),
+        (status = 200, description = "Immutable conversation tree node", body = rpi_protocol::node::HistoryNode),
         (status = 401, description = "Authentication failed", body = ApiErrorEnvelope),
         (status = 404, description = "Session or node not found", body = ApiErrorEnvelope)
     )
@@ -685,7 +685,7 @@ pub(crate) async fn session_tree(
 pub(crate) async fn session_node(
     State(core): State<Arc<ServerCore>>,
     ApiPath((session_id, node_id)): ApiPath<(SessionId, rpi_protocol::ItemId)>,
-) -> Result<Json<rpi_protocol::HistoryNode>, ServerError> {
+) -> Result<Json<rpi_protocol::node::HistoryNode>, ServerError> {
     Ok(Json(core.session_node(&session_id, &node_id).await?))
 }
 

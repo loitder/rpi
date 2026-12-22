@@ -350,11 +350,12 @@ export function RuntimePolicyTab({ session, view, analytics }: RuntimePolicyTabP
           </div>
           <div className="mt-2 space-y-1.5">
             {analytics.toolGroups.map((grp, idx) => {
-              const label = grp.server
-                ? `mcp:${grp.server}`
-                : grp.extension
-                ? `ext:${grp.extension}`
-                : grp.origin;
+              const label =
+                grp.origin === "mcp"
+                  ? `mcp:${grp.server}`
+                  : grp.origin === "extension"
+                  ? `ext:${grp.extension}`
+                  : grp.origin;
               return (
                 <div
                   key={`${label}-${idx}`}

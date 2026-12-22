@@ -12,9 +12,9 @@ use rpi_protocol::{
     ArchivedFilter, CheckoutRequest, CheckoutResponse, CompactSessionRequest,
     CompactSessionResponse, CreateSessionRequest, EnqueueInputRequest, ExpandSkillRequest,
     ForkSessionRequest, Input as ProtocolInput, InputDelivery, ItemId, ModelInfo,
-    OpenSessionRequest, PermissionModeDto, PruneSessionRequest, PruneSessionResponse,
-    ResourceEntry, RunId, Session, SessionContextView, SessionId, SessionPermissionsView,
-    SessionTreeView, StartRunRequest, UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    OpenSessionRequest, PermissionMode, PruneSessionRequest, PruneSessionResponse, RunId, Session,
+    SessionContextView, SessionId, SessionPermissionsView, SessionTreeView, SkillRef,
+    StartRunRequest, UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 
 #[derive(Debug, Parser)]
@@ -228,7 +228,7 @@ pub(crate) enum Outcome {
     Context(Box<SessionContextView>),
     Pruned(PruneSessionResponse),
     Compacted(Box<CompactSessionResponse>),
-    Skills(Vec<ResourceEntry>),
+    Skills(Vec<SkillRef>),
     PermissionsPanel(Box<SessionPermissionsView>),
     PermissionsUpdated(Box<SessionPermissionsView>),
     GrantsRevoked {
@@ -444,7 +444,7 @@ pub(crate) async fn execute(ctx: CommandContext, input: Input) -> anyhow::Result
                     .update_session_permissions(
                         &ctx.session_id,
                         UpdateSessionPermissionsRequest {
-                            mode: Some(PermissionModeDto::from(mode)),
+                            mode: Some(PermissionMode::from(mode)),
                             ..UpdateSessionPermissionsRequest::default()
                         },
                     )

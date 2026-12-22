@@ -2,20 +2,20 @@
 
 use crate::{
     AssistantBlock, ContextPrunedEvent, EnvironmentSnapshot, HistoryNode, LogEvent, LogPayload,
-    LogRecord, NodeKind, PruneTarget, RecordedToolCall, SessionHeader, SessionMeta, SessionTree,
+    LogRecord, NodePayload, PruneTarget, RecordedToolCall, SessionHeader, SessionMeta, SessionTree,
     StepContextSummary, StoreError, StoredPart, ToolResultNode, ToolSettledEvent,
     identity::{item_id_for_number, parse_item_number, parse_run_number, run_id_for_number},
     record::{ArchiveUpdate, SCHEMA_VERSION, SessionMetadataPatch},
     tree::{pending_calls_in_slice, validate_compaction_against_effective},
 };
+use rpi_protocol::node::single_line_preview;
 use rpi_protocol::{
-    ApiErrorBody, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
-    ApprovalStatusFilter, ArtifactId, ContentPart, IncompleteDetails, IncompleteReason,
-    InputDelivery, Item, ItemId, ItemStatus, ListMeta, ListPage, MessagePhase, RecoverySummary,
-    RequiredAction, Run, RunId, RunStatus, Sequence, Session, SessionId, SessionModelRef,
-    SessionOrigin, SessionStatus, SessionStorage, SessionTreeNode, SessionTreeView, SortOrder,
-    StepStatus, StepSummary, Timestamp, TitleSource, ToolOrigin, Usage, WorkspaceIdentity,
-    single_line_preview,
+    ApiErrorBody, ApprovalId, ApprovalRequest, ApprovalStatus, ApprovalStatusFilter, ArtifactId,
+    ContentPart, IncompleteReason, InputDelivery, Item, ItemId, ItemStatus, ListMeta, ListPage,
+    MessagePhase, ModelRef, RecoverySummary, RequiredAction, Run, RunId, RunStatus, Sequence,
+    Session, SessionId, SessionOrigin, SessionStatus, SessionStorage, SessionTreeNode,
+    SessionTreeView, SortOrder, StepStatus, StepSummary, Timestamp, TitleSource, ToolOrigin, Usage,
+    WorkspaceIdentity,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -199,7 +199,7 @@ pub struct ToolCallState {
     /// Associated approval request ID, if any.
     pub approval_id: Option<ApprovalId>,
     /// Final approval outcome, if any.
-    pub approval_outcome: Option<ApprovalOutcome>,
+    pub approval_outcome: Option<ApprovalStatus>,
 }
 
 /// Deterministic in-memory session state machine reduced from `events.jsonl` starting at `recordSeq="1"`.
@@ -209,7 +209,7 @@ pub struct SessionState {
     cwd: String,
     workspace: WorkspaceIdentity,
     origin: SessionOrigin,
-    model: SessionModelRef,
+    model: ModelRef,
     title: Option<String>,
     title_source: Option<TitleSource>,
     metadata: BTreeMap<String, String>,
@@ -239,7 +239,7 @@ pub struct SessionState {
     approvals: BTreeMap<ApprovalId, ApprovalRequest>,
     approval_order: Vec<ApprovalId>,
     approval_node_ids: BTreeMap<ApprovalId, ItemId>,
-    permissions: BTreeMap<Sequence, (RunId, ItemId, String, ApprovalOutcome)>,
+    permissions: BTreeMap<Sequence, (RunId, ItemId, String, ApprovalStatus)>,
     consumed_permissions: BTreeSet<Sequence>,
     next_run_num: u64,
     next_item_num: u64,
@@ -371,7 +371,7 @@ impl SessionState {
 
     /// Currently bound model reference.
     #[must_use]
-    pub const fn model(&self) -> &SessionModelRef {
+    pub const fn model(&self) -> &ModelRef {
         &self.model
     }
 
@@ -546,9 +546,9 @@ impl SessionState {
 
     /// Returns the frozen baseline [`EnvironmentSnapshot`] for the conversation window ending at `head`.
     ///
-    /// When the ancestor chain of `head` contains no [`NodeKind::Compaction`], returns the first
+    /// When the ancestor chain of `head` contains no [`NodePayload::Compaction`], returns the first
     /// recorded [`EnvironmentSnapshot`] so mid-session model switches never mutate historical
-    /// prefixes. When a [`NodeKind::Compaction`] is present, returns the last snapshot committed
+    /// prefixes. When a [`NodePayload::Compaction`] is present, returns the last snapshot committed
     /// at or before the latest compaction node on that ancestor chain (falling back to the first).
     #[must_use]
     pub fn window_baseline_env_at(&self, head: Option<&ItemId>) -> Option<&EnvironmentSnapshot> {
@@ -561,7 +561,7 @@ impl SessionState {
         let latest_compaction = ancestors
             .iter()
             .rev()
-            .find(|node| matches!(node.kind, NodeKind::Compaction(_)));
+            .find(|node| matches!(node.payload, NodePayload::Compaction(_)));
         let Some(comp_node) = latest_compaction else {
             return Some(first_env);
         };
@@ -607,8 +607,8 @@ impl SessionState {
     /// Projects a single [`HistoryNode`] into zero or more protocol [`Item`] cards.
     #[must_use]
     pub fn project_node_items(&self, node: &HistoryNode) -> Vec<Item> {
-        match &node.kind {
-            NodeKind::User(user) => {
+        match &node.payload {
+            NodePayload::User(user) => {
                 let content = user
                     .parts
                     .iter()
@@ -642,7 +642,7 @@ impl SessionState {
                     created_at: node.created_at.clone(),
                 }]
             }
-            NodeKind::Assistant(assistant) => {
+            NodePayload::Assistant(assistant) => {
                 let has_tool_calls = assistant
                     .content
                     .iter()
@@ -717,8 +717,8 @@ impl SessionState {
                 items
             }
             // ToolResult nodes merge into their preceding ToolCall card in the UI view.
-            NodeKind::ToolResult(_) => Vec::new(),
-            NodeKind::Compaction(compaction) => vec![Item::Compaction {
+            NodePayload::ToolResult(_) => Vec::new(),
+            NodePayload::Compaction(compaction) => vec![Item::Compaction {
                 id: node.id.clone(),
                 session_id: self.session_id.clone(),
                 status: ItemStatus::Completed,
@@ -733,7 +733,7 @@ impl SessionState {
     #[must_use]
     pub fn build_tool_call_item(&self, node_id: &ItemId, call_id: &str) -> Option<Item> {
         let node = self.tree.get(node_id)?;
-        let NodeKind::Assistant(assistant) = &node.kind else {
+        let NodePayload::Assistant(assistant) = &node.payload else {
             return None;
         };
         let (idx, name, arguments) =
@@ -796,8 +796,8 @@ impl SessionState {
         let is_error = record.and_then(|r| r.is_error);
         let status = if let Some(err_flag) = is_error {
             match approval_outcome {
-                Some(ApprovalOutcome::Denied) => ItemStatus::Denied,
-                Some(ApprovalOutcome::Cancelled) => ItemStatus::Cancelled,
+                Some(ApprovalStatus::Denied) => ItemStatus::Denied,
+                Some(ApprovalStatus::Cancelled) => ItemStatus::Cancelled,
                 _ if err_flag => ItemStatus::Failed,
                 _ => ItemStatus::Completed,
             }
@@ -1007,7 +1007,7 @@ impl SessionState {
             .map(|node| SessionTreeNode {
                 id: node.id.clone(),
                 parent_id: node.parent_id.clone(),
-                kind: node.node_kind(),
+                kind: node.kind(),
                 run_id: node.run_id.clone(),
                 step_index: node.step_index,
                 on_active_path: active_ids.contains(&node.id),
@@ -1138,7 +1138,7 @@ impl SessionState {
             current_step_index: state.current_step_index,
             required_action,
             output_text: None,
-            incomplete_details: None,
+            incomplete_reason: None,
             error: None,
             usage: state.usage,
             created_at: state.created_at.clone(),
@@ -1320,10 +1320,13 @@ impl SessionState {
                 "tool call is not pending on active branch".into(),
             ));
         }
-        let declared = active_nodes.iter().rev().find_map(|node| match &node.kind {
-            NodeKind::Assistant(assistant) => Some((node.id.clone(), assistant)),
-            _ => None,
-        });
+        let declared = active_nodes
+            .iter()
+            .rev()
+            .find_map(|node| match &node.payload {
+                NodePayload::Assistant(assistant) => Some((node.id.clone(), assistant)),
+                _ => None,
+            });
         if let Some((node_id, assistant)) = declared
             && assistant.content.iter().any(|block| {
                 matches!(
@@ -1379,7 +1382,7 @@ impl SessionState {
         // If targeting an Assistant node that issued tool calls, advance across its closing
         // ToolResult descendants so checkout/fork never lands inside an open tool batch.
         let mut target_head = owner_node.id.clone();
-        if let NodeKind::Assistant(assistant) = &owner_node.kind {
+        if let NodePayload::Assistant(assistant) = &owner_node.payload {
             let expected_calls: Vec<&str> = assistant
                 .content
                 .iter()
@@ -1396,8 +1399,8 @@ impl SessionState {
                     .filter_map(|child_id| self.tree.get(child_id))
                     .filter(|child| {
                         matches!(
-                            &child.kind,
-                            NodeKind::ToolResult(res) if res.call_id == call_id
+                            &child.payload,
+                            NodePayload::ToolResult(res) if res.call_id == call_id
                         )
                     })
                     .max_by_key(|child| active_ids.contains(&child.id))
@@ -1437,7 +1440,7 @@ impl SessionState {
                 .get(node_id)
                 .ok_or_else(|| StoreError::UnknownItem(target_item_id.clone()))?;
             // Reject mid-assistant-message item IDs so we never split a multi-block assistant node.
-            if let NodeKind::Assistant(assistant) = &owner.kind
+            if let NodePayload::Assistant(assistant) = &owner.payload
                 && !assistant.item_ids.is_empty()
                 && target_item_id != &owner.id
                 && assistant.item_ids.first() != Some(target_item_id)
@@ -1468,7 +1471,7 @@ impl SessionState {
 
         // Default boundary: retain from the latest safe User node with a non-empty prefix before it.
         for idx in (1..effective.len()).rev() {
-            if matches!(effective[idx].kind, NodeKind::User(_))
+            if matches!(effective[idx].payload, NodePayload::User(_))
                 && pending_calls_in_slice(&effective[..idx])?.is_empty()
             {
                 return Ok((effective[idx - 1].id.clone(), effective[idx].id.clone()));
@@ -1476,7 +1479,7 @@ impl SessionState {
         }
         // Fallback: any safe non-ToolResult boundary > 0.
         for idx in (1..effective.len()).rev() {
-            if !matches!(effective[idx].kind, NodeKind::ToolResult(_))
+            if !matches!(effective[idx].payload, NodePayload::ToolResult(_))
                 && pending_calls_in_slice(&effective[..idx])?.is_empty()
             {
                 return Ok((effective[idx - 1].id.clone(), effective[idx].id.clone()));
@@ -1519,14 +1522,14 @@ impl SessionState {
             let mut cloned = node.clone();
             cloned.run_id = None;
             cloned.step_index = None;
-            match &mut cloned.kind {
-                NodeKind::User(user) => {
+            match &mut cloned.payload {
+                NodePayload::User(user) => {
                     user.input_id = None;
                 }
-                NodeKind::Assistant(_) => {
+                NodePayload::Assistant(_) => {
                     current_assistant_id = Some(cloned.id.clone());
                 }
-                NodeKind::ToolResult(result) => {
+                NodePayload::ToolResult(result) => {
                     // Carry over approval & details from runtime call_records if not already embedded.
                     if let Some(assistant_id) = &current_assistant_id
                         && let Some(rec) = self
@@ -1544,7 +1547,7 @@ impl SessionState {
                         }
                     }
                 }
-                NodeKind::Compaction(_) => {}
+                NodePayload::Compaction(_) => {}
             }
             for art in cloned.referenced_artifacts() {
                 artifact_set.insert(art);
@@ -1641,7 +1644,7 @@ impl SessionState {
                 item_id: req.item_id.clone(),
                 call_id: req.call_id.clone(),
                 approval_id: Some(req.id.clone()),
-                outcome: ApprovalOutcome::Expired,
+                outcome: ApprovalStatus::Expired,
                 reason: "session closed before approval decision was received".into(),
                 origin: req.origin.clone(),
                 rule_id: req.rule_id.clone(),
@@ -1679,7 +1682,7 @@ impl SessionState {
                 let approval_id = rec.and_then(|r| r.approval_id.clone());
                 let approval_outcome = rec.and_then(|r| r.approval_outcome).or_else(|| {
                     if approval_id.is_some() {
-                        Some(ApprovalOutcome::Expired)
+                        Some(ApprovalStatus::Expired)
                     } else {
                         None
                     }
@@ -1692,7 +1695,7 @@ impl SessionState {
                     run_id: Some(run_id.clone()),
                     step_index,
                     created_at: now.clone(),
-                    kind: NodeKind::ToolResult(ToolResultNode {
+                    payload: NodePayload::ToolResult(ToolResultNode {
                         call_id,
                         tool_name,
                         origin,
@@ -1736,9 +1739,7 @@ impl SessionState {
             current_step_index: None,
             required_action: None,
             output_text: None,
-            incomplete_details: Some(IncompleteDetails {
-                reason: IncompleteReason::Interrupted,
-            }),
+            incomplete_reason: Some(IncompleteReason::Interrupted),
             error: None,
             usage: run_state.usage,
             created_at: run_state.created_at.clone(),
@@ -1835,7 +1836,7 @@ impl SessionState {
                     return Err(invalid("history node run_id does not match active run"));
                 }
                 let is_forked = matches!(self.origin, SessionOrigin::Fork { .. });
-                if !matches!(node.kind, NodeKind::Compaction(_))
+                if !matches!(node.payload, NodePayload::Compaction(_))
                     && node.run_id.is_none()
                     && !is_forked
                 {
@@ -1849,7 +1850,7 @@ impl SessionState {
                 {
                     return Err(invalid("history node before run started"));
                 }
-                if let NodeKind::User(user) = &node.kind {
+                if let NodePayload::User(user) = &node.payload {
                     validate_stored_parts(&user.parts)?;
                     if let Some(input_id) = &user.input_id {
                         let queued = self
@@ -1864,7 +1865,7 @@ impl SessionState {
                         }
                     }
                 }
-                if let NodeKind::Compaction(compaction) = &node.kind {
+                if let NodePayload::Compaction(compaction) = &node.payload {
                     let effective = self.tree.effective_nodes_at(self.tree.head())?;
                     validate_compaction_against_effective(compaction, &effective)?;
                 } else {
@@ -1896,7 +1897,7 @@ impl SessionState {
                     let Some(node) = self.tree.get(&target.node_id) else {
                         return Err(invalid("prune target node does not exist"));
                     };
-                    if !matches!(&node.kind, NodeKind::ToolResult(r) if r.call_id == target.call_id)
+                    if !matches!(&node.payload, NodePayload::ToolResult(r) if r.call_id == target.call_id)
                     {
                         return Err(invalid(
                             "prune target must reference a matching tool_result node",
@@ -1908,7 +1909,7 @@ impl SessionState {
                 let Some(node) = self.tree.get(node_id) else {
                     return Err(invalid("approval node does not exist"));
                 };
-                let NodeKind::Assistant(assistant) = &node.kind else {
+                let NodePayload::Assistant(assistant) = &node.payload else {
                     return Err(invalid("approval node must be an assistant node"));
                 };
                 let call = assistant
@@ -1981,7 +1982,7 @@ impl SessionState {
                 }) {
                     return Err(invalid("pending approval requires request identity"));
                 }
-                if evt.scope.is_some() && evt.outcome != ApprovalOutcome::Allowed {
+                if evt.scope.is_some() && evt.outcome != ApprovalStatus::Allowed {
                     return Err(invalid("only allow decisions can grant scope"));
                 }
             }
@@ -1996,7 +1997,7 @@ impl SessionState {
                         run_id.clone(),
                         node_id,
                         call.id.clone(),
-                        ApprovalOutcome::Allowed,
+                        ApprovalStatus::Allowed,
                     ))
                     || self.consumed_permissions.contains(authorization_seq)
                 {
@@ -2159,14 +2160,14 @@ impl SessionState {
             }
             LogEvent::HistoryNode { node } => {
                 self.node_seqs.insert(node.id.clone(), record_seq);
-                if matches!(node.kind, NodeKind::Compaction(_)) {
+                if matches!(node.payload, NodePayload::Compaction(_)) {
                     self.last_context_invalidation_seq = Some(record_seq);
                 }
                 self.observe_item_id(&node.id);
                 for item_id in node.owned_item_ids() {
                     self.observe_item_id(&item_id);
                 }
-                if let NodeKind::User(user) = &node.kind {
+                if let NodePayload::User(user) = &node.payload {
                     if let Some(input_id) = &user.input_id
                         && let Some(queued) = self
                             .inputs
@@ -2182,7 +2183,7 @@ impl SessionState {
                     }
                 }
                 if let (Some(run_id), Some(step_index)) = (&node.run_id, node.step_index)
-                    && !matches!(node.kind, NodeKind::ToolResult(_))
+                    && !matches!(node.payload, NodePayload::ToolResult(_))
                     && let Some(run) = self.runs.get_mut(run_id)
                     && let Some(step) = run.steps.get_mut(&step_index)
                 {
@@ -2192,8 +2193,8 @@ impl SessionState {
                         }
                     }
                 }
-                match &node.kind {
-                    NodeKind::Assistant(assistant) => {
+                match &node.payload {
+                    NodePayload::Assistant(assistant) => {
                         for (idx, block) in assistant.content.iter().enumerate() {
                             if let AssistantBlock::ToolCall { id, name, .. } = block {
                                 let item_id = assistant
@@ -2235,7 +2236,7 @@ impl SessionState {
                             }
                         }
                     }
-                    NodeKind::ToolResult(result) => {
+                    NodePayload::ToolResult(result) => {
                         // Single-tool steps commit HistoryNode::ToolResult directly without a
                         // separate ToolSettled event; mark the tool call finalized here too.
                         if let Some(run_id) = &node.run_id {
@@ -2264,7 +2265,7 @@ impl SessionState {
                             }
                         }
                     }
-                    NodeKind::User(_) | NodeKind::Compaction(_) => {}
+                    NodePayload::User(_) | NodePayload::Compaction(_) => {}
                 }
                 self.tree.insert(node);
             }
@@ -2281,7 +2282,7 @@ impl SessionState {
                 mut request,
             } => {
                 if let Some(node) = self.tree.get(&node_id)
-                    && let NodeKind::Assistant(assistant) = &node.kind
+                    && let NodePayload::Assistant(assistant) = &node.payload
                     && let Some(arguments) =
                         assistant.content.iter().find_map(|block| match block {
                             AssistantBlock::ToolCall { id, arguments, .. }
@@ -2309,7 +2310,7 @@ impl SessionState {
                 if let Some(id) = &evt.approval_id {
                     self.pending_approvals.remove(id);
                     if let Some(req) = self.approvals.get_mut(id) {
-                        req.status = ApprovalStatus::from(evt.outcome);
+                        req.status = evt.outcome;
                     }
                 }
                 if let Some(rec) = self

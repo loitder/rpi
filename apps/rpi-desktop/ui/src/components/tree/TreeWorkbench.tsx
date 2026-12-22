@@ -22,7 +22,7 @@ import type {
   Session,
   SessionTreeNode,
   StepSummary,
-  TreeNodeKind,
+  NodeKind,
 } from "../../protocol/types";
 import { useDesktopStore, type SessionViewState } from "../../store";
 import { TreeNodeInspector, type ContextScopeState } from "./TreeNodeInspector";
@@ -73,7 +73,7 @@ function laneColor(lane: number, scope: ContextScopeState): string {
   return CHIP_PALETTE[lane % CHIP_PALETTE.length];
 }
 
-function nodeKindMeta(kind: TreeNodeKind): { label: string; color: string } {
+function nodeKindMeta(kind: NodeKind): { label: string; color: string } {
   switch (kind) {
     case "user":
       return { label: "user", color: BLOCK_COLORS.userMessages };

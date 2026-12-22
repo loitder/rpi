@@ -2,16 +2,17 @@
 
 use super::{ExportOptions, OfflineMetadataPatch, SessionStore};
 use crate::{
-    ArchiveUpdate, AssistantBlock, LiveSessionOverlay, LogEvent, LogPayload, LogRecord, NodeKind,
-    SCHEMA_VERSION, SessionMetadataPatch, SessionState, StoreError, StoredPart, TitleUpdate, error,
+    ArchiveUpdate, AssistantBlock, LiveSessionOverlay, LogEvent, LogPayload, LogRecord,
+    NodePayload, SCHEMA_VERSION, SessionMetadataPatch, SessionState, StoreError, StoredPart,
+    TitleUpdate, error,
     storage::{
         BACKUPS_DIR, EVENTS_FILE, FileLog, clean_orphan_tmp_files, delete_session_dir_locked,
         dir_size_bytes, read_fresh_meta, try_lock_session,
     },
 };
 use rpi_protocol::{
-    ExportFormat, ExportedSession, GcOptions, GcReport, RepairReport, RepairTarget, Session,
-    SessionId, Timestamp, TitleSource,
+    CorruptSessionRecord, ExportFormat, ExportedSession, GcOptions, GcReport, RepairReport,
+    RepairTarget, Session, SessionId, Timestamp, TitleSource, TruncatedTailRecord,
 };
 use std::{
     fs,
@@ -311,7 +312,10 @@ impl SessionStore {
                     err
                     @ (StoreError::Corrupt { .. } | StoreError::UnsupportedSchemaVersion { .. }),
                 ) => {
-                    report.corrupt.push((id, err.to_string()));
+                    report.corrupt.push(CorruptSessionRecord {
+                        session_id: id,
+                        error: err.to_string(),
+                    });
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -319,7 +323,10 @@ impl SessionStore {
 
             let truncated = file_log.repair_tail(loaded.tail)?;
             if truncated > 0 {
-                report.truncated_tails.push((id.clone(), truncated));
+                report.truncated_tails.push(TruncatedTailRecord {
+                    session_id: id.clone(),
+                    truncated_bytes: truncated,
+                });
             }
             let _ = clean_orphan_tmp_files(&dir, false);
 
@@ -335,7 +342,10 @@ impl SessionStore {
                     }
                 }
                 Err(err) => {
-                    report.corrupt.push((id, err.to_string()));
+                    report.corrupt.push(CorruptSessionRecord {
+                        session_id: id,
+                        error: err.to_string(),
+                    });
                 }
             }
         }
@@ -421,8 +431,8 @@ fn render_markdown(state: &SessionState) -> String {
     out.push_str("\n---\n");
 
     for node in state.active_nodes() {
-        match &node.kind {
-            NodeKind::User(user) => {
+        match &node.payload {
+            NodePayload::User(user) => {
                 let _ = writeln!(out, "\n## User (`{}`, {})\n", node.id, node.created_at);
                 for part in &user.parts {
                     match part {
@@ -445,7 +455,7 @@ fn render_markdown(state: &SessionState) -> String {
                     }
                 }
             }
-            NodeKind::Assistant(assistant) => {
+            NodePayload::Assistant(assistant) => {
                 let step = node
                     .step_index
                     .map(|s| format!(", Step {s}"))
@@ -478,7 +488,7 @@ fn render_markdown(state: &SessionState) -> String {
                     }
                 }
             }
-            NodeKind::ToolResult(result) => {
+            NodePayload::ToolResult(result) => {
                 let status = if result.is_error { "error" } else { "ok" };
                 let _ = writeln!(out, "### Tool Result: `{}` ({status})", result.tool_name);
                 if let Some(art) = &result.artifact_id {
@@ -486,7 +496,7 @@ fn render_markdown(state: &SessionState) -> String {
                 }
                 let _ = writeln!(out, "```text\n{}\n```\n", result.content);
             }
-            NodeKind::Compaction(compaction) => {
+            NodePayload::Compaction(compaction) => {
                 let _ = writeln!(out, "\n## Compaction (`{}`)\n", node.id);
                 let _ = writeln!(out, "{}\n", compaction.summary);
             }

@@ -95,7 +95,7 @@ async fn failed_or_uncertain_approval_and_start_writes_never_execute_tools() {
             let last_run = recovered.state().latest_run(false).unwrap();
             assert_eq!(last_run.status, RunStatus::Incomplete);
             assert_eq!(
-                last_run.incomplete_details.unwrap().reason,
+                last_run.incomplete_reason.unwrap(),
                 IncompleteReason::Interrupted
             );
             assert!(!root.path().join("side-effect").exists());
@@ -166,7 +166,7 @@ async fn request_allow_and_start_prefixes_recover_without_recreating_authority()
         let last_run = recovered.state().latest_run(false).unwrap();
         assert_eq!(last_run.status, RunStatus::Incomplete);
         assert_eq!(
-            last_run.incomplete_details.unwrap().reason,
+            last_run.incomplete_reason.unwrap(),
             IncompleteReason::Interrupted
         );
         let messages = recovered

@@ -332,8 +332,8 @@ async fn execute(
                     report.skipped_locked.len(),
                     report.corrupt.len(),
                 );
-                for (id, err) in &report.corrupt {
-                    println!("  corrupt {id}: {err}");
+                for entry in &report.corrupt {
+                    println!("  corrupt {}: {}", entry.session_id, entry.error);
                 }
             }
         }

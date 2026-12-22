@@ -38,19 +38,18 @@ use rpi_ai::{
     SystemBlock, ToolCall, ToolResultMessage, UserContent, UserMessage, message::ReplayMetadata,
 };
 use rpi_protocol::{
-    ApiErrorBody, ApprovalOutcome, ContextTrigger, ExpandSkillResponse, IncompleteDetails,
-    IncompleteReason, Input, InputDelivery, Item, ItemId, PruneSessionRequest,
-    PruneSessionResponse, RecoverySummary, ResourceEntry, Run, RunId, RunStatus, Sequence,
-    ServerEvent, ServerEventPayload, Session as ProtocolSession, SessionCloseReason,
-    SessionContextView, SessionId, SessionModelRef, SessionResources, SessionStorage,
-    StepFinishReason, StepStatus, StepSummary, Timestamp, TitleSource, ToolDeclaration, ToolOrigin,
-    UpdateSessionRequest, Usage,
+    ApiErrorBody, ApprovalStatus, ContextTrigger, ExpandSkillResponse, IncompleteReason, Input,
+    InputDelivery, Item, ItemId, ModelRef, PruneSessionRequest, PruneSessionResponse,
+    RecoverySummary, Run, RunId, RunStatus, Sequence, ServerEvent, ServerEventPayload,
+    Session as ProtocolSession, SessionCloseReason, SessionContextView, SessionId,
+    SessionResources, SessionStorage, SkillRef, StepFinishReason, StepStatus, StepSummary,
+    Timestamp, TitleSource, ToolDeclaration, ToolOrigin, UpdateSessionRequest, Usage,
 };
 use rpi_session::{
     ArchiveUpdate, ArtifactStore, AssistantBlock, AssistantNode, CompactionNode,
     ContextPrunedEvent, CreateSessionOptions, EnvDelta, EnvironmentSnapshot, FrozenEnvironment,
     HistoryNode, InputQueuedEvent, InstructionEntry, LiveSessionOverlay, LogEvent, ModelOrigin,
-    ModelWindowSnapshot, NodeKind, RunAcceptedEvent, RunQuery, RuntimeEnvSnapshot, SessionLog,
+    ModelWindowSnapshot, NodePayload, RunAcceptedEvent, RunQuery, RuntimeEnvSnapshot, SessionLog,
     SessionMetadataPatch, SessionState, StepCompletedEvent, StoreError, StoredPart, TitleUpdate,
     ToolResultNode, ToolSettledEvent, UserNode, fresh_event_id, item_id_for_number,
 };
@@ -174,7 +173,7 @@ impl Session {
 
         let is_open = matches!(source, Source::Open(_));
         let cwd = settings.cwd.clone();
-        let model_ref = SessionModelRef {
+        let model_ref = ModelRef {
             id: options.model.key.id.clone(),
             provider: Some(options.model.key.provider.clone()),
         };
@@ -451,11 +450,12 @@ impl Session {
         let mut changed = false;
 
         if current.permission_mode != self.last_observed_runtime_env.permission_mode {
-            delta.permission_mode = Some(current.permission_mode.clone());
+            delta.permission_mode = Some(self.settings.permissions.mode.to_dto());
             changed = true;
         }
         if current.sandbox != self.last_observed_runtime_env.sandbox {
-            delta.sandbox = Some(current.sandbox.clone());
+            let (sandbox_mode, _, _) = self.effective_sandbox_status();
+            delta.sandbox = Some(super::approval::to_protocol_sandbox_mode(&sandbox_mode));
             changed = true;
         }
         if current.git_branch != self.last_observed_runtime_env.git_branch
@@ -584,7 +584,7 @@ impl Session {
                 .catalog
                 .skills
                 .iter()
-                .map(|skill| ResourceEntry {
+                .map(|skill| SkillRef {
                     name: skill.name.clone(),
                     path: skill.path.display().to_string(),
                     description: (!skill.description.is_empty()).then(|| skill.description.clone()),
@@ -793,7 +793,7 @@ impl Session {
                     run_id,
                     step_index,
                     created_at,
-                    kind: NodeKind::User(UserNode {
+                    payload: NodePayload::User(UserNode {
                         delivery,
                         parts,
                         input_id,
@@ -852,7 +852,7 @@ impl Session {
                     run_id,
                     step_index,
                     created_at,
-                    kind: NodeKind::Assistant(AssistantNode {
+                    payload: NodePayload::Assistant(AssistantNode {
                         origin,
                         content: blocks,
                         tool_origins,
@@ -897,7 +897,7 @@ impl Session {
                     run_id,
                     step_index,
                     created_at,
-                    kind: NodeKind::ToolResult(ToolResultNode {
+                    payload: NodePayload::ToolResult(ToolResultNode {
                         call_id: result.tool_call_id,
                         tool_name,
                         origin,
@@ -1064,7 +1064,7 @@ impl Session {
         if let Some(compacting) = &self.compacting {
             compacting.cancellation.cancel();
         }
-        self.clear_approvals(ApprovalOutcome::Cancelled).await;
+        self.clear_approvals(ApprovalStatus::Cancelled).await;
         self.publish();
     }
 
@@ -1213,7 +1213,7 @@ impl Session {
                     .current(&run_id)
                     .map(|active| active.cancellation.cancel());
                 if result.is_ok() {
-                    self.clear_approvals(ApprovalOutcome::Cancelled).await;
+                    self.clear_approvals(ApprovalStatus::Cancelled).await;
                     self.publish();
                     self.emit_session_updated();
                 }
@@ -1572,7 +1572,7 @@ impl Session {
                 run_id: None,
                 step_index: None,
                 created_at: Timestamp::now_utc(),
-                kind: NodeKind::Compaction(comp_node.clone()),
+                payload: NodePayload::Compaction(comp_node.clone()),
             };
             let resolved = self.resolved_target_model();
             let build_env = BuildEnvironment::new(
@@ -1591,7 +1591,7 @@ impl Session {
             comp_node.tokens_after = Some(tokens_after);
 
             let final_node = HistoryNode {
-                kind: NodeKind::Compaction(comp_node),
+                payload: NodePayload::Compaction(comp_node),
                 ..draft_history_node
             };
             let seq = self
@@ -1650,7 +1650,7 @@ impl Session {
                 "model must support tool calling".into(),
             ));
         }
-        let new_model_ref = model_switch.as_ref().map(|(_, model, _)| SessionModelRef {
+        let new_model_ref = model_switch.as_ref().map(|(_, model, _)| ModelRef {
             id: model.key.id.clone(),
             provider: Some(model.key.provider.clone()),
         });
@@ -1742,7 +1742,7 @@ impl Session {
 
         let mut model_changed = false;
         if let Some((client, model, opts)) = overrides.model_switch {
-            let new_model_ref = SessionModelRef {
+            let new_model_ref = ModelRef {
                 id: model.key.id.clone(),
                 provider: Some(model.key.provider.clone()),
             };
@@ -2263,7 +2263,7 @@ impl Session {
             run_id: Some(run_id.clone()),
             step_index,
             created_at: Timestamp::now_utc(),
-            kind: NodeKind::Compaction(comp_node.clone()),
+            payload: NodePayload::Compaction(comp_node.clone()),
         };
 
         let resolved = self.resolved_target_model();
@@ -2283,7 +2283,7 @@ impl Session {
         comp_node.tokens_after = Some(tokens_after);
 
         let final_node = HistoryNode {
-            kind: NodeKind::Compaction(comp_node),
+            payload: NodePayload::Compaction(comp_node),
             ..draft_node
         };
         self.commit(LogEvent::HistoryNode {
@@ -2646,7 +2646,7 @@ impl Session {
             run_id: Some(run_id.clone()),
             step_index,
             created_at: Timestamp::now_utc(),
-            kind: NodeKind::Compaction(comp_node.clone()),
+            payload: NodePayload::Compaction(comp_node.clone()),
         };
 
         let resolved = self.resolved_target_model();
@@ -2681,7 +2681,7 @@ impl Session {
         comp_node.tokens_after = Some(tokens_after);
         let final_node = HistoryNode {
             parent_id: self.state().tree().head().cloned(),
-            kind: NodeKind::Compaction(comp_node),
+            payload: NodePayload::Compaction(comp_node),
             ..draft_node
         };
         self.commit(LogEvent::HistoryNode {
@@ -2890,7 +2890,7 @@ impl Session {
 
     async fn finish(&mut self, mut report: Result<RunReport, SessionError>) {
         self.drain_display();
-        self.clear_approvals(ApprovalOutcome::Cancelled).await;
+        self.clear_approvals(ApprovalStatus::Cancelled).await;
         let active = self
             .active
             .take()
@@ -3085,16 +3085,14 @@ impl Session {
         override_cancelled: bool,
     ) {
         let mut assistant_from_result: Option<rpi_ai::AssistantMessage> = None;
-        let (mut status, mut incomplete_details, mut diagnostic) = match report {
+        let (mut status, mut incomplete_reason, mut diagnostic) = match report {
             Ok(report) if report.reached_max_steps => {
                 if let Ok(ref res) = report.result {
                     assistant_from_result = execution::final_assistant(&res.new_messages).cloned();
                 }
                 (
                     RunStatus::Incomplete,
-                    Some(IncompleteDetails {
-                        reason: IncompleteReason::MaxSteps,
-                    }),
+                    Some(IncompleteReason::MaxSteps),
                     None,
                 )
             }
@@ -3129,7 +3127,7 @@ impl Session {
 
         if override_cancelled {
             status = RunStatus::Cancelled;
-            incomplete_details = None;
+            incomplete_reason = None;
             diagnostic = None;
         }
 
@@ -3144,7 +3142,7 @@ impl Session {
                     if node.run_id.as_ref() != Some(&run_id) {
                         return None;
                     }
-                    let NodeKind::Assistant(assistant) = &node.kind else {
+                    let NodePayload::Assistant(assistant) = &node.payload else {
                         return None;
                     };
                     if assistant
@@ -3169,9 +3167,7 @@ impl Session {
             match assistant_from_result.as_ref() {
                 Some(message) if message.stop_reason == StopReason::Length => {
                     status = RunStatus::Incomplete;
-                    incomplete_details = Some(IncompleteDetails {
-                        reason: IncompleteReason::MaxTokens,
-                    });
+                    incomplete_reason = Some(IncompleteReason::MaxTokens);
                 }
                 Some(message) if message.stop_reason != StopReason::Stop => {
                     status = RunStatus::Failed;
@@ -3208,7 +3204,7 @@ impl Session {
             current_step_index: None,
             required_action: None,
             output_text: (!text.is_empty()).then_some(text),
-            incomplete_details,
+            incomplete_reason,
             error: error_body.clone(),
             usage: run_snap.usage,
             created_at: run_snap.created_at,
@@ -3279,7 +3275,7 @@ fn build_frozen_environment(
     let skills = catalog
         .skills
         .iter()
-        .map(|s| ResourceEntry {
+        .map(|s| SkillRef {
             name: s.name.clone(),
             path: s.path.display().to_string(),
             description: (!s.description.is_empty()).then(|| s.description.clone()),

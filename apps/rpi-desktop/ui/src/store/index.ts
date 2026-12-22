@@ -13,7 +13,7 @@ import type {
   IpcErrorPayload,
   Item,
   ModelInfo,
-  PermissionModeDto,
+  PermissionMode,
   PublicConfig,
   ReasoningEffort,
   Run,
@@ -931,7 +931,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
       const sessionId = get().activeSessionId;
       if (!sessionId) return;
       const currentMode = get().sessionData[sessionId]?.permissions?.mode ?? "auto";
-      const nextMode: PermissionModeDto = currentMode === "read_only" ? "auto" : "read_only";
+      const nextMode: PermissionMode = currentMode === "read_only" ? "auto" : "read_only";
       await get().updateSessionPermissions(sessionId, { mode: nextMode });
     },
 

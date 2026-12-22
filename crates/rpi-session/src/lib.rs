@@ -31,10 +31,12 @@ pub use record::{
     SessionHeader, SessionMetadataPatch, StepCompletedEvent, TaggedHeader, TitleUpdate,
     ToolSettledEvent,
 };
+pub use rpi_protocol::node::{
+    AssistantBlock, AssistantNode, CompactionNode, DiscoveredInstruction, EnvDelta, HistoryNode,
+    ModelOrigin, NodeKind, NodePayload, StoredPart, ToolResultNode, UserNode, WorkingSet,
+};
 pub use rpi_protocol::{
-    AssistantBlock, AssistantNode, BudgetSource, CompactionNode, ContextTokenBreakdown,
-    DiscoveredInstruction, EnvDelta, HistoryNode, ModelOrigin, NodeKind, PREVIEW_MAX_CHARS,
-    PruneReason, SkillRef, StepContextSummary, StoredPart, ToolResultNode, UserNode, WorkingSet,
+    BudgetSource, ContextBreakdownSummary, PruneReason, SkillRef, StepContextSummary,
 };
 pub use state::{
     ItemQuery, LastStepTelemetry, LiveSessionOverlay, QueuedInput, RunQuery, SessionState,

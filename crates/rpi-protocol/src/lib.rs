@@ -5,73 +5,84 @@
 //! runtime or HTTP crate dependencies; enable the `openapi` feature to derive `utoipa::ToSchema`
 //! for every wire type.
 //!
+//! # Module Layers
+//!
+//! - **Primitives**: [`id`], [`error`], [`page`], [`content`], [`tool`], [`usage`].
+//! - **Control-plane domain & operations**: [`system`], [`permission`], [`session`], [`run`],
+//!   [`step`], [`item`], [`approval`], [`context`], [`event`].
+//! - **Storage tree source of truth**: [`node`] (intentionally kept under `rpi_protocol::node::*`
+//!   so persistence-tree internals do not clutter the control-plane crate root).
+//!
 //! # Wire Conventions
 //!
-//! - Struct fields serialize as `camelCase`; enum tags and variants serialize as `snake_case`.
+//! - Struct fields serialize as `camelCase`; enum tags and variants serialize as `snake_case`
+//!   (except [`SandboxMode`], which uses `kebab-case` to match OS sandbox CLI/config values).
 //! - Entity identifiers carry mandatory entity prefixes (`ses_*`, `run_*`, `itm_*`, `apr_*`, `art_*`)
 //!   and are validated on construction, `FromStr`, and `Deserialize`.
 //! - 64-bit cursors ([`Sequence`]) serialize strictly as base-10 JSON strings.
 //! - Timestamps ([`Timestamp`]) serialize as ISO-8601 UTC strings ending in `Z`.
 
-mod api;
-mod approval;
-mod content;
-mod context;
-mod error;
-mod event;
-mod id;
-mod item;
-mod node;
-mod page;
-mod run;
-mod session;
-mod step;
-mod usage;
+pub mod approval;
+pub mod content;
+pub mod context;
+pub mod error;
+pub mod event;
+pub mod id;
+pub mod item;
+pub mod node;
+pub mod page;
+pub mod permission;
+pub mod run;
+pub mod session;
+pub mod step;
+pub mod system;
+pub mod tool;
+pub mod usage;
 
-pub use api::{
-    ApprovalStatusFilter, ArchivedFilter, ArtifactLinesPage, CheckoutRequest, CheckoutResponse,
-    ClearInputsResponse, CloseSessionRequest, CloseSessionResponse, CompactSessionRequest,
-    CompactSessionResponse, CreateSessionRequest, DeleteSessionResponse, EffectiveRuleDto,
-    EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest, ExpandSkillResponse,
-    ExportFormat, ExportedSession, ForkSessionRequest, GcOptions, GcReport, HealthResponse,
-    ModelCapabilitiesDto, ModelInfo, ModelOptionsPatch, OpenSessionRequest, OpenSessionResponse,
-    PermissionEffectDto, PermissionModeDto, PermissionsConfigDto, PolicyRuleDto, PublicConfig,
-    ReadyResponse, ReasoningEffort, RecoverySummary, RepairReport, RepairTarget,
-    RepoPolicySummaryDto, ResolveSessionPrefixResponse, RevokeGrantResponse, ServerInfo,
-    SessionGrantDto, SessionPermissionsView, SessionScopeFilter, StartRunRequest,
-    UpdateSessionPermissionsRequest, UpdateSessionRequest, WorkspaceTrustActionDto,
-};
 pub use approval::{
-    ApprovalDecision, ApprovalKind, ApprovalOutcome, ApprovalReply, ApprovalRequest, ApprovalScope,
-    ApprovalStatus, RiskLevelDto, ToolOrigin,
+    ApprovalDecision, ApprovalKind, ApprovalReply, ApprovalRequest, ApprovalScope, ApprovalStatus,
+    ApprovalStatusFilter, RiskLevel,
 };
 pub use content::{ContentPart, Input, InputDelivery};
 pub use context::{
-    BudgetSource, ContextBreakdownView, ContextBudgetView, ContextNodeStatus, ContextNodeView,
-    ContextToolGroupView, ContextToolsView, EnvironmentSource, PruneReason, PruneSessionRequest,
-    PruneSessionResponse, RuntimeBlockKind, RuntimeBlockView, SessionContextView,
-    StepCacheStatsView, SystemBlockKind, SystemBlockView, ThinkingStatus, ToolOriginKind,
+    BudgetSource, CompactSessionRequest, CompactSessionResponse, ContextBreakdown,
+    ContextBreakdownSummary, ContextBudgetView, ContextNodeStatus, ContextNodeView,
+    ContextToolGroupView, ContextToolsView, ContextTrigger, EnvironmentSource, PruneReason,
+    PruneSessionRequest, PruneSessionResponse, RuntimeBlockKind, RuntimeBlockView,
+    SessionContextView, StepCacheStatsView, SystemBlockKind, SystemBlockView, ThinkingStatus,
+    ToolGroupKey,
 };
 pub use error::{
     ApiErrorBody, ApiErrorEnvelope, ErrorCode, ErrorType, ParseErrorCodeError, ParseIdError,
     ParseSequenceError, ParseTimestampError,
 };
-pub use event::{EventEnvelope, ResyncReason, ServerEvent, ServerEventPayload, SessionCloseReason};
+pub use event::{ResyncReason, ServerEvent, ServerEventPayload, SessionCloseReason};
 pub use id::{ApprovalId, ArtifactId, ItemId, RunId, Sequence, SessionId, Timestamp};
 pub use item::{Item, ItemDelta, ItemStatus, MessagePhase};
-pub use node::{
-    AssistantBlock, AssistantNode, CompactionNode, DiscoveredInstruction, EnvDelta, HistoryNode,
-    ModelOrigin, NodeKind, PREVIEW_MAX_CHARS, SkillRef, StoredPart, ToolResultNode, UserNode,
-    WorkingSet, single_line_preview,
+pub use page::{ListMeta, ListPage, SortOrder};
+pub use permission::{
+    EffectiveRule, PermissionEffect, PermissionMode, PermissionsConfig, PolicyRule, PolicyTier,
+    RepoPolicySummary, RevokeGrantResponse, SandboxMode, SessionGrant, SessionPermissionsView,
+    UpdateSessionPermissionsRequest, WorkspaceTrust, WorkspaceTrustAction,
 };
-pub use page::{ListMeta, ListPage, PageQuery, SortOrder};
-pub use run::{IncompleteDetails, IncompleteReason, RequiredAction, Run, RunStatus};
+pub use run::{
+    ClearInputsResponse, EnqueueInputRequest, EnqueueInputResponse, IncompleteReason,
+    RequiredAction, Run, RunStatus, StartRunRequest,
+};
 pub use session::{
-    ContextTrigger, ResourceEntry, Session, SessionKind, SessionModelRef, SessionOrigin,
-    SessionResources, SessionStatus, SessionStorage, SessionTreeNode, SessionTreeView, TitleSource,
-    ToolDeclaration, TreeNodeKind, WorkspaceIdentity,
+    ArchivedFilter, ArtifactLinesPage, CheckoutRequest, CheckoutResponse, CloseSessionRequest,
+    CloseSessionResponse, CorruptSessionRecord, CreateSessionRequest, DeleteSessionResponse,
+    ExpandSkillRequest, ExpandSkillResponse, ExportFormat, ExportedSession, ForkSessionRequest,
+    GcOptions, GcReport, OpenSessionRequest, OpenSessionResponse, RecoverySummary, RepairReport,
+    RepairTarget, ResolveSessionPrefixResponse, Session, SessionKind, SessionOrigin,
+    SessionResources, SessionScopeFilter, SessionStatus, SessionStorage, SessionTreeNode,
+    SessionTreeView, SkillRef, TitleSource, TruncatedTailRecord, UpdateSessionRequest,
+    WorkspaceIdentity,
 };
-pub use step::{
-    ContextTokenBreakdown, StepContextSummary, StepFinishReason, StepStatus, StepSummary,
+pub use step::{StepContextSummary, StepFinishReason, StepStatus, StepSummary};
+pub use system::{
+    HealthResponse, ModelCapabilities, ModelInfo, ModelOptionsPatch, ModelRef, PublicConfig,
+    ReadyResponse, ReasoningEffort, ServerInfo,
 };
+pub use tool::{ToolDeclaration, ToolOrigin};
 pub use usage::Usage;

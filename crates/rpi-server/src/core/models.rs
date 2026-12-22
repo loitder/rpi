@@ -2,7 +2,7 @@
 
 use crate::error::ServerError;
 use rpi_ai::{ApiKind, Client, Model, RequestOptions};
-use rpi_protocol::{ModelCapabilitiesDto, ModelInfo, SessionModelRef};
+use rpi_protocol::{ModelCapabilities, ModelInfo, ModelRef};
 use std::collections::BTreeMap;
 
 /// Server-hosted model profile binding a [`Model`] and authenticated [`Client`] without exposing secrets.
@@ -83,7 +83,7 @@ impl ModelProfile {
             is_default,
             context_window: self.model.context_window,
             max_output_tokens: self.model.max_output_tokens,
-            capabilities: ModelCapabilitiesDto {
+            capabilities: ModelCapabilities {
                 image_input: self.model.capabilities.image_input,
                 reasoning: self.model.capabilities.reasoning,
                 tool_calling: self.model.capabilities.tool_calling,
@@ -145,10 +145,10 @@ impl ModelRegistry {
             .ok_or_else(|| ServerError::ModelNotFound(target.to_owned()))
     }
 
-    /// Resolves a persisted [`SessionModelRef`] against registered profiles, matching either the
+    /// Resolves a persisted [`ModelRef`] against registered profiles, matching either the
     /// raw model ID or `<provider>/<id>`.
     #[must_use]
-    pub fn resolve_model_ref(&self, model_ref: &SessionModelRef) -> Option<&ModelProfile> {
+    pub fn resolve_model_ref(&self, model_ref: &ModelRef) -> Option<&ModelProfile> {
         if let Some(profile) = self.profiles.get(&model_ref.id) {
             return Some(profile);
         }

@@ -7,7 +7,7 @@ use rpi_harness::{
     tools::BuiltinTool,
 };
 use rpi_policy::PolicyDecision;
-use rpi_protocol::{PermissionModeDto, PermissionsConfigDto};
+use rpi_protocol::{PermissionMode, PermissionsConfig};
 use std::{
     collections::BTreeSet,
     fmt,
@@ -170,7 +170,7 @@ impl PolicyCeiling {
     /// for malformed/duplicate client rule identifiers.
     pub fn resolve(
         &self,
-        requested: Option<&PermissionsConfigDto>,
+        requested: Option<&PermissionsConfig>,
     ) -> Result<PermissionOptions, ServerError> {
         self.resolve_inner(requested, true)
     }
@@ -180,14 +180,14 @@ impl PolicyCeiling {
     /// returning only the validated client overlay rules.
     pub(crate) fn resolve_client_overlay(
         &self,
-        requested: Option<&PermissionsConfigDto>,
+        requested: Option<&PermissionsConfig>,
     ) -> Result<PermissionOptions, ServerError> {
         self.resolve_inner(requested, false)
     }
 
     fn resolve_inner(
         &self,
-        requested: Option<&PermissionsConfigDto>,
+        requested: Option<&PermissionsConfig>,
         include_server_rules: bool,
     ) -> Result<PermissionOptions, ServerError> {
         let mut ceiling_mode = self.permissions.mode;
@@ -209,7 +209,7 @@ impl PolicyCeiling {
         };
 
         let effective_mode = match client.mode {
-            PermissionModeDto::FullAccess => {
+            PermissionMode::FullAccess => {
                 if !self.allow_full_access || ceiling_mode == ApprovalMode::ReadOnly {
                     return Err(ServerError::PolicyCeilingExceeded(
                         "full_access mode is disallowed by server policy ceiling".into(),
@@ -217,7 +217,7 @@ impl PolicyCeiling {
                 }
                 ApprovalMode::FullAccess
             }
-            PermissionModeDto::Auto => {
+            PermissionMode::Auto => {
                 if ceiling_mode == ApprovalMode::ReadOnly {
                     return Err(ServerError::PolicyCeilingExceeded(
                         "auto mode exceeds server read_only policy ceiling".into(),
@@ -225,7 +225,7 @@ impl PolicyCeiling {
                 }
                 ApprovalMode::Auto
             }
-            PermissionModeDto::ReadOnly => ApprovalMode::ReadOnly,
+            PermissionMode::ReadOnly => ApprovalMode::ReadOnly,
         };
 
         let mut rules = base_rules;
@@ -275,9 +275,9 @@ impl PolicyCeiling {
         })
     }
 
-    /// Returns a sanitized protocol DTO representing the server ceiling.
+    /// Returns a sanitized protocol config representing the server ceiling.
     #[must_use]
-    pub fn to_dto(&self) -> PermissionsConfigDto {
+    pub fn to_dto(&self) -> PermissionsConfig {
         self.permissions.to_dto()
     }
 }

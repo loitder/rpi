@@ -33,16 +33,17 @@ use rpi_protocol::{
     ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ArchivedFilter, ArtifactId,
     ArtifactLinesPage, CheckoutRequest, CheckoutResponse, ClearInputsResponse, CloseSessionRequest,
     CloseSessionResponse, CompactSessionRequest, CompactSessionResponse, CreateSessionRequest,
-    DeleteSessionResponse, EffectiveRuleDto, EnqueueInputRequest, EnqueueInputResponse,
+    DeleteSessionResponse, EffectiveRule, EnqueueInputRequest, EnqueueInputResponse,
     ExpandSkillRequest, ExpandSkillResponse, ExportFormat, ExportedSession, ForkSessionRequest,
-    GcOptions, GcReport, HealthResponse, HistoryNode, InputDelivery, Item, ItemId, ListPage,
-    ModelInfo, OpenSessionRequest, OpenSessionResponse, PermissionEffectDto, PermissionsConfigDto,
+    GcOptions, GcReport, HealthResponse, InputDelivery, Item, ItemId, ListPage, ModelInfo,
+    OpenSessionRequest, OpenSessionResponse, PermissionEffect, PermissionsConfig, PolicyTier,
     PruneSessionRequest, PruneSessionResponse, PublicConfig, ReadyResponse, RepairReport,
-    RepairTarget, ResolveSessionPrefixResponse, ResourceEntry, RevokeGrantResponse, Run, RunId,
+    RepairTarget, ResolveSessionPrefixResponse, RevokeGrantResponse, Run, RunId, SandboxMode,
     ServerInfo, Session, SessionCloseReason, SessionContextView, SessionId, SessionKind,
     SessionPermissionsView, SessionResources, SessionScopeFilter, SessionStatus, SessionStorage,
-    SessionTreeView, SortOrder, StartRunRequest, StepSummary, UpdateSessionPermissionsRequest,
-    UpdateSessionRequest, WorkspaceTrustActionDto,
+    SessionTreeView, SkillRef, SortOrder, StartRunRequest, StepSummary,
+    UpdateSessionPermissionsRequest, UpdateSessionRequest, WorkspaceTrust, WorkspaceTrustAction,
+    node::HistoryNode,
 };
 use rpi_session::{
     ForkOptions, FrozenEnvironment, OfflineMetadataPatch, SessionListQuery, SessionStore,
@@ -882,13 +883,19 @@ impl ServerCore {
         let effective_rules = diag
             .effective_rules
             .into_iter()
-            .map(|r| EffectiveRuleDto {
-                tier: r.tier.to_string(),
+            .map(|r| EffectiveRule {
+                tier: match r.tier {
+                    rpi_policy::ConfigTier::RuntimeCli => PolicyTier::RuntimeCli,
+                    rpi_policy::ConfigTier::SessionMemory => PolicyTier::SessionMemory,
+                    rpi_policy::ConfigTier::WorkspaceLocal => PolicyTier::ProjectLocal,
+                    rpi_policy::ConfigTier::ProjectShared => PolicyTier::ProjectShared,
+                    rpi_policy::ConfigTier::UserGlobal => PolicyTier::UserGlobal,
+                },
                 id: r.rule_id,
                 effect: match r.effect {
-                    rpi_policy::PolicyDecision::Allow => PermissionEffectDto::Allow,
-                    rpi_policy::PolicyDecision::Ask => PermissionEffectDto::Ask,
-                    rpi_policy::PolicyDecision::Deny => PermissionEffectDto::Deny,
+                    rpi_policy::PolicyDecision::Allow => PermissionEffect::Allow,
+                    rpi_policy::PolicyDecision::Ask => PermissionEffect::Ask,
+                    rpi_policy::PolicyDecision::Deny => PermissionEffect::Deny,
                 },
                 priority: r.priority,
                 summary: r.summary,
@@ -901,18 +908,23 @@ impl ServerCore {
             .map(|w| w.reason)
             .collect();
         let workspace_trust = match trust {
-            rpi_policy::WorkspaceTrust::Trusted => "trusted",
-            rpi_policy::WorkspaceTrust::Untrusted => "untrusted",
+            rpi_policy::WorkspaceTrust::Trusted => WorkspaceTrust::Trusted,
+            rpi_policy::WorkspaceTrust::Untrusted => WorkspaceTrust::Untrusted,
+        };
+        let protocol_sandbox_mode = match sandbox_mode {
+            rpi_policy::SandboxMode::ReadOnly => SandboxMode::ReadOnly,
+            rpi_policy::SandboxMode::WorkspaceWrite(_) => SandboxMode::WorkspaceWrite,
+            rpi_policy::SandboxMode::Unrestricted => SandboxMode::Unrestricted,
         };
         Ok(SessionPermissionsView {
             session_id: session_id.clone(),
             live: false,
             mode: permissions.mode.to_dto(),
-            sandbox_mode: sandbox_mode.to_string(),
+            sandbox_mode: protocol_sandbox_mode,
             sandbox_active,
             sandbox_unavailable_reason,
             allow_full_access: self.config.policy_ceiling.allow_full_access,
-            workspace_trust: workspace_trust.to_owned(),
+            workspace_trust,
             workspace_trust_known: trust_known,
             ignored_untrusted_count: diag.ignored_untrusted.len(),
             repo_policy_summary,
@@ -940,7 +952,7 @@ impl ServerCore {
             let resolved = self
                 .config
                 .policy_ceiling
-                .resolve(Some(&PermissionsConfigDto {
+                .resolve(Some(&PermissionsConfig {
                     mode: mode_dto,
                     rules: Vec::new(),
                 }))?;
@@ -978,11 +990,10 @@ impl ServerCore {
                     )
                 } else {
                     let trust = match action {
-                        WorkspaceTrustActionDto::Trust | WorkspaceTrustActionDto::TrustParent => {
+                        WorkspaceTrustAction::Trust | WorkspaceTrustAction::TrustParent => {
                             rpi_policy::WorkspaceTrust::Trusted
                         }
-                        WorkspaceTrustActionDto::Untrust
-                        | WorkspaceTrustActionDto::SessionUntrusted => {
+                        WorkspaceTrustAction::Untrust | WorkspaceTrustAction::SessionUntrusted => {
                             rpi_policy::WorkspaceTrust::Untrusted
                         }
                     };
@@ -1418,7 +1429,7 @@ impl ServerCore {
             skills: catalog
                 .skills
                 .iter()
-                .map(|s| ResourceEntry {
+                .map(|s| SkillRef {
                     name: s.name.clone(),
                     path: s.path.display().to_string(),
                     description: (!s.description.is_empty()).then(|| s.description.clone()),
@@ -2148,7 +2159,7 @@ impl ServerCore {
         &self,
         cwd: PathBuf,
         resolved_ws: Option<ResolvedWorkspaceState>,
-        requested_permissions: Option<&PermissionsConfigDto>,
+        requested_permissions: Option<&PermissionsConfig>,
         max_steps: usize,
         builtin_tools: Vec<BuiltinTool>,
     ) -> Result<WorkspaceOptions, ServerError> {
@@ -2249,7 +2260,7 @@ impl ServerCore {
 
     fn resolve_session_permissions(
         &self,
-        requested: Option<&PermissionsConfigDto>,
+        requested: Option<&PermissionsConfig>,
         policy_snapshot: &rpi_policy::PolicySnapshot,
         host_rules_in_snapshot: bool,
     ) -> Result<rpi_harness::PermissionOptions, ServerError> {

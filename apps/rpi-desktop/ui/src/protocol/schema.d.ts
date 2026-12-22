@@ -757,11 +757,6 @@ export interface components {
          * @enum {string}
          */
         ApprovalKind: "command_execution" | "file_change" | "file_read" | "mcp_tool" | "tool_execution" | "sandbox_escalation" | "workspace_trust";
-        /**
-         * @description Terminal outcome of an approval request once settled by a client, policy, timeout, or cancellation.
-         * @enum {string}
-         */
-        ApprovalOutcome: "allowed" | "denied" | "cancelled" | "expired";
         /** @description Request body for `POST /v1/approvals/{approvalId}/reply`. */
         ApprovalReply: {
             /** @description Selected decision from [`ApprovalRequest::allowed_decisions`]. */
@@ -798,7 +793,7 @@ export interface components {
             reason: string;
             /** @description Structured risk warning badges (for example `"sensitive_path"`, `"outside_workspace"`). */
             riskBadges?: string[];
-            riskLevel?: null | components["schemas"]["RiskLevelDto"];
+            riskLevel?: null | components["schemas"]["RiskLevel"];
             /** @description Identifier of the explicit permission rule that triggered confirmation, if any. */
             ruleId?: string | null;
             /** @description Owning run identity (`run_*`). */
@@ -845,7 +840,7 @@ export interface components {
             path: string;
         };
         /**
-         * @description Lifecycle status of an [`ApprovalRequest`], covering pending and terminal outcomes.
+         * @description Lifecycle status of an [`ApprovalRequest`], covering pending and all terminal outcomes.
          * @enum {string}
          */
         ApprovalStatus: "pending" | "allowed" | "denied" | "cancelled" | "expired";
@@ -1040,8 +1035,8 @@ export interface components {
             /** @enum {string} */
             type: "custom";
         };
-        /** @description Fine-grained 12-bucket input token breakdown aggregating identically into step summaries. */
-        ContextBreakdownView: {
+        /** @description Fine-grained 12-bucket input token breakdown aggregating identically into [`ContextBreakdownSummary`]. */
+        ContextBreakdown: {
             /**
              * Format: int64
              * @description Assistant visible text and tool call invocations.
@@ -1102,6 +1097,24 @@ export interface components {
              * @description User prompt, steer, and follow-up messages (including image token buckets).
              */
             userMessages: number;
+        };
+        /** @description Three-way input token summary derived from [`ContextBreakdown`] and recorded per step. */
+        ContextBreakdownSummary: {
+            /**
+             * Format: int64
+             * @description Tokens consumed by active conversation history and runtime context.
+             */
+            history: number;
+            /**
+             * Format: int64
+             * @description Tokens consumed by system prompt and instructions.
+             */
+            system: number;
+            /**
+             * Format: int64
+             * @description Tokens consumed by tool declarations and schemas.
+             */
+            tools: number;
         };
         /**
          * @description Window capacity, governance watermarks, and previous-step cache metrics.
@@ -1167,8 +1180,8 @@ export interface components {
             /** @description Conversation tree node identifier (`itm_*`). */
             itemId: components["schemas"]["ItemId"];
             /** @description Tree node kind (`user`, `assistant`, `tool_result`, or `compaction`). */
-            nodeKind: components["schemas"]["TreeNodeKind"];
-            origin?: null | components["schemas"]["ToolOriginKind"];
+            nodeKind: components["schemas"]["NodeKind"];
+            origin?: null | components["schemas"]["ToolOrigin"];
             /**
              * Format: int64
              * @description Pre-truncation byte count when [`Self::status`] is [`ContextNodeStatus::Truncated`].
@@ -1194,39 +1207,15 @@ export interface components {
             tokens: number;
             /** @description Tool names invoked by an assistant node. */
             toolCalls?: string[];
-            /** @description Executed tool name when [`Self::node_kind`] is [`TreeNodeKind::ToolResult`]. */
+            /** @description Executed tool name when [`Self::node_kind`] is [`NodeKind::ToolResult`]. */
             toolName?: string | null;
         };
-        /** @description Three-way token distribution across prompt components recorded per step. */
-        ContextTokenBreakdown: {
-            /**
-             * Format: int64
-             * @description Tokens consumed by active conversation history and runtime context.
-             */
-            history: number;
-            /**
-             * Format: int64
-             * @description Tokens consumed by system prompt and instructions.
-             */
-            system: number;
-            /**
-             * Format: int64
-             * @description Tokens consumed by tool declarations and schemas.
-             */
-            tools: number;
-        };
         /** @description One provenance group inside [`ContextToolsView::groups`]. */
-        ContextToolGroupView: {
+        ContextToolGroupView: components["schemas"]["ToolGroupKey"] & {
             /** @description Number of tools in this group. */
             count: number;
-            /** @description Extension name when [`Self::origin`] is [`ToolOriginKind::Extension`]. */
-            extension?: string | null;
             /** @description Sorted model-facing tool names in this group. */
             names: string[];
-            /** @description Flat tool origin category. */
-            origin: components["schemas"]["ToolOriginKind"];
-            /** @description MCP server name when [`Self::origin`] is [`ToolOriginKind::Mcp`]. */
-            server?: string | null;
             /**
              * Format: int64
              * @description Estimated schema tokens consumed by this group.
@@ -1252,6 +1241,13 @@ export interface components {
          * @enum {string}
          */
         ContextTrigger: "auto" | "manual" | "overflow_recovery";
+        /** @description Record of a session whose `events.jsonl` failed structural integrity validation. */
+        CorruptSessionRecord: {
+            /** @description Human-readable validation failure description. */
+            error: string;
+            /** @description Corrupt session identity (`ses_*`). */
+            sessionId: components["schemas"]["SessionId"];
+        };
         /** @description Request body for `POST /v1/sessions`. */
         CreateSessionRequest: {
             /**
@@ -1273,7 +1269,7 @@ export interface components {
             modelId?: string | null;
             options?: null | components["schemas"]["ModelOptionsPatch"];
             origin?: null | components["schemas"]["SessionOrigin"];
-            permissions?: null | components["schemas"]["PermissionsConfigDto"];
+            permissions?: null | components["schemas"]["PermissionsConfig"];
             persistence?: null | components["schemas"]["SessionStorage"];
             /** @description Optional human-readable session title. */
             title?: string | null;
@@ -1295,9 +1291,9 @@ export interface components {
             sha256: string;
         };
         /** @description Summary of one merged effective permission rule in exact evaluation precedence order. */
-        EffectiveRuleDto: {
+        EffectiveRule: {
             /** @description Verdict effect (`allow`, `ask`, or `deny`). */
-            effect: components["schemas"]["PermissionEffectDto"];
+            effect: components["schemas"]["PermissionEffect"];
             /** @description Rule identifier within its tier. */
             id: string;
             /**
@@ -1309,8 +1305,8 @@ export interface components {
             shadowedBy?: string | null;
             /** @description Concise human-readable match selector summary. */
             summary: string;
-            /** @description Configuration tier owning this rule (`managed`, `runtime_cli`, `project_local`, `session_memory`, `project_shared`, `user_global`, `built_in_default`). */
-            tier: string;
+            /** @description Configuration tier owning this rule. */
+            tier: components["schemas"]["PolicyTier"];
         };
         /** @description Request body for `POST /v1/sessions/{sessionId}/runs/{runId}/inputs`. */
         EnqueueInputRequest: {
@@ -1330,10 +1326,8 @@ export interface components {
         EnvDelta: {
             /** @description Updated Git branch name, if changed. */
             gitBranch?: string | null;
-            /** @description Updated permission mode, if changed. */
-            permissionMode?: string | null;
-            /** @description Updated OS sandbox status, if changed. */
-            sandbox?: string | null;
+            permissionMode?: null | components["schemas"]["PermissionMode"];
+            sandbox?: null | components["schemas"]["SandboxMode"];
         };
         /**
          * @description Provenance of the static environment (`system` + `tools`) used to compile a [`SessionContextView`].
@@ -1435,7 +1429,7 @@ export interface components {
          *     Reuses `ItemId` (`itm_*`) as the node identifier; `SessionTree` maintains a reverse index from
          *     every projected UI child `ItemId` (for multi-block `Assistant` nodes) back to its owning node.
          */
-        HistoryNode: components["schemas"]["NodeKind"] & {
+        HistoryNode: components["schemas"]["NodePayload"] & {
             /** @description UTC timestamp when this node was created. */
             createdAt: components["schemas"]["Timestamp"];
             /** @description Unique tree node identity (`itm_*`). */
@@ -1444,11 +1438,6 @@ export interface components {
             runId?: null | components["schemas"]["RunId"];
             /** @description One-based step index within [`Self::run_id`], if applicable. */
             stepIndex?: number | null;
-        };
-        /** @description Structured explanation attached when [`Run::status`] is [`RunStatus::Incomplete`]. */
-        IncompleteDetails: {
-            /** @description Why the run stopped early. */
-            reason: components["schemas"]["IncompleteReason"];
         };
         /**
          * @description Specific reason a [`Run`] settled in [`RunStatus::Incomplete`].
@@ -1520,7 +1509,7 @@ export interface components {
             type: "reasoning";
         } | {
             approvalId?: null | components["schemas"]["ApprovalId"];
-            approvalOutcome?: null | components["schemas"]["ApprovalOutcome"];
+            approvalOutcome?: null | components["schemas"]["ApprovalStatus"];
             /** @description Structured JSON tool arguments. */
             arguments?: {
                 [key: string]: unknown;
@@ -1654,7 +1643,7 @@ export interface components {
                 reason: string;
                 /** @description Structured risk warning badges (for example `"sensitive_path"`, `"outside_workspace"`). */
                 riskBadges?: string[];
-                riskLevel?: null | components["schemas"]["RiskLevelDto"];
+                riskLevel?: null | components["schemas"]["RiskLevel"];
                 /** @description Identifier of the explicit permission rule that triggered confirmation, if any. */
                 ruleId?: string | null;
                 /** @description Owning run identity (`run_*`). */
@@ -1738,7 +1727,7 @@ export interface components {
                 type: "reasoning";
             } | {
                 approvalId?: null | components["schemas"]["ApprovalId"];
-                approvalOutcome?: null | components["schemas"]["ApprovalOutcome"];
+                approvalOutcome?: null | components["schemas"]["ApprovalStatus"];
                 /** @description Structured JSON tool arguments. */
                 arguments?: {
                     [key: string]: unknown;
@@ -1818,7 +1807,7 @@ export interface components {
                 /** @description Wire API adapter name (for example `"openai-chat"` or `"anthropic-messages"`). */
                 api: string;
                 /** @description Declared model capabilities. */
-                capabilities: components["schemas"]["ModelCapabilitiesDto"];
+                capabilities: components["schemas"]["ModelCapabilities"];
                 /**
                  * Format: int64
                  * @description Informational context window size in tokens, if declared.
@@ -1854,7 +1843,7 @@ export interface components {
                 error?: null | components["schemas"]["ApiErrorBody"];
                 /** @description Unique run identity (`run_*`). */
                 id: components["schemas"]["RunId"];
-                incompleteDetails?: null | components["schemas"]["IncompleteDetails"];
+                incompleteReason?: null | components["schemas"]["IncompleteReason"];
                 /** @description Maximum number of steps permitted for this run. */
                 maxSteps: number;
                 /** @description Final assistant output text produced by this run, when available. */
@@ -1906,7 +1895,7 @@ export interface components {
                     [key: string]: string;
                 };
                 /** @description Model reference configured for this session. */
-                model: components["schemas"]["SessionModelRef"];
+                model: components["schemas"]["ModelRef"];
                 /** @description Provenance of how this session was created (`user`, `fork`, or `subagent`). */
                 origin?: components["schemas"]["SessionOrigin"];
                 /** @description Durable commit log sequence number (monotonic across restarts). */
@@ -1984,7 +1973,7 @@ export interface components {
          */
         MessagePhase: "commentary" | "final";
         /** @description Declarative capability flags exposed for a configured model profile. */
-        ModelCapabilitiesDto: {
+        ModelCapabilities: {
             /** @description Whether the model accepts image inputs. */
             imageInput: boolean;
             /** @description Whether the model supports reasoning controls and thinking output. */
@@ -1997,7 +1986,7 @@ export interface components {
             /** @description Wire API adapter name (for example `"openai-chat"` or `"anthropic-messages"`). */
             api: string;
             /** @description Declared model capabilities. */
-            capabilities: components["schemas"]["ModelCapabilitiesDto"];
+            capabilities: components["schemas"]["ModelCapabilities"];
             /**
              * Format: int64
              * @description Informational context window size in tokens, if declared.
@@ -2029,7 +2018,7 @@ export interface components {
              */
             temperature?: number | null;
         };
-        /** @description Originating model identity recorded on each [`AssistantNode`]. */
+        /** @description Originating upstream model identity recorded on each [`AssistantNode`] for thinking-signature checks. */
         ModelOrigin: {
             /** @description Wire API dialect (for example `"anthropic-messages"` or `"openai-chat"`). */
             api: string;
@@ -2040,8 +2029,20 @@ export interface components {
             /** @description Provider name (for example `"anthropic"` or `"openai"`). */
             provider: string;
         };
-        /** @description Four mutually exclusive conversation tree node variants (zero `rpi-ai`/`rpi-agent` dependency). */
-        NodeKind: (components["schemas"]["UserNode"] & {
+        /** @description Model profile identifier reference bound to a session or configuration view. */
+        ModelRef: {
+            /** @description Configured model profile or remote model identifier. */
+            id: string;
+            /** @description Optional provider name. */
+            provider?: string | null;
+        };
+        /**
+         * @description Kind of immutable node stored in a session's conversation tree.
+         * @enum {string}
+         */
+        NodeKind: "user" | "assistant" | "tool_result" | "compaction";
+        /** @description Four mutually exclusive conversation tree node payloads (zero `rpi-ai`/`rpi-agent` dependency). */
+        NodePayload: (components["schemas"]["UserNode"] & {
             /** @enum {string} */
             kind: "user";
         }) | (components["schemas"]["AssistantNode"] & {
@@ -2066,7 +2067,7 @@ export interface components {
             /** @description Optional model profile identifier override when resuming the session. */
             modelId?: string | null;
             options?: null | components["schemas"]["ModelOptionsPatch"];
-            permissions?: null | components["schemas"]["PermissionsConfigDto"];
+            permissions?: null | components["schemas"]["PermissionsConfig"];
         };
         /** @description Response body for `POST /v1/sessions/{sessionId}/open`. */
         OpenSessionResponse: {
@@ -2078,27 +2079,27 @@ export interface components {
          * @description Effect of an explicit permission rule.
          * @enum {string}
          */
-        PermissionEffectDto: "allow" | "ask" | "deny";
+        PermissionEffect: "allow" | "ask" | "deny";
         /**
          * @description Permission operating mode governing both approval policy and OS sandbox boundary.
          * @enum {string}
          */
-        PermissionModeDto: "read_only" | "auto" | "full_access";
-        /** @description Session-level or server-ceiling permission policy DTO. */
-        PermissionsConfigDto: {
+        PermissionMode: "read_only" | "auto" | "full_access";
+        /** @description Session-level or server-ceiling permission policy configuration. */
+        PermissionsConfig: {
             /** @description Default mode for unresolved tool calls. */
-            mode?: components["schemas"]["PermissionModeDto"];
+            mode?: components["schemas"]["PermissionMode"];
             /** @description Explicit rules (deny outranks ask, which outranks allow). */
-            rules?: components["schemas"]["PolicyRuleDto"][];
+            rules?: components["schemas"]["PolicyRule"][];
         };
         /** @description One explicit policy rule aligned with `rpi-policy`'s unified `[[permissions.rules]]` model. */
-        PolicyRuleDto: {
+        PolicyRule: {
             /** @description Optional token-level `argv` command prefixes for shell subcommands. */
             commandPrefix?: string[][];
             /** @description Optional linear-time regex matched against shell subcommands. */
             commandRegex?: string | null;
             /** @description Policy decision applied when matched (`allow`, `ask`, or `deny`). */
-            effect: components["schemas"]["PermissionEffectDto"];
+            effect: components["schemas"]["PermissionEffect"];
             /** @description Optional external-directory predicate (`true` = outside workspace, `false` = inside workspace). */
             externalDirectory?: boolean | null;
             /** @description Optional host glob matcher(s) for network fetch actions. */
@@ -2110,7 +2111,7 @@ export interface components {
             /** @description Optional MCP tool name or glob matcher(s). */
             mcpTool?: string[];
             /** @description Optional permission modes where this rule applies (empty means all modes). */
-            modes?: components["schemas"]["PermissionModeDto"][];
+            modes?: components["schemas"]["PermissionMode"][];
             /** @description Optional path glob matcher(s) for file actions. */
             pathGlob?: string[];
             /**
@@ -2123,6 +2124,11 @@ export interface components {
             /** @description Optional tool selector(s) (for example `["file_read"]`, `["shell_exec"]`, or `["*"]`). */
             tool?: string[];
         };
+        /**
+         * @description Configuration precedence tier owning an effective permission rule.
+         * @enum {string}
+         */
+        PolicyTier: "managed" | "runtime_cli" | "project_local" | "session_memory" | "project_shared" | "user_global" | "built_in_default";
         /**
          * @description Classification explaining why a historical tool output was folded during context pruning.
          * @enum {string}
@@ -2175,7 +2181,7 @@ export interface components {
              */
             idleUnloadSeconds?: number | null;
             /** @description Server-enforced permission ceiling merged with client session policies. */
-            permissionsCeiling: components["schemas"]["PermissionsConfigDto"];
+            permissionsCeiling: components["schemas"]["PermissionsConfig"];
         };
         /** @description Response body for `GET /readyz`. */
         ReadyResponse: {
@@ -2204,10 +2210,7 @@ export interface components {
         /** @description Diagnostics returned by `POST /v1/sessions/repair`. */
         RepairReport: {
             /** @description Sessions whose `events.jsonl` failed structural integrity validation. */
-            corrupt?: [
-                string,
-                string
-            ][];
+            corrupt?: components["schemas"]["CorruptSessionRecord"][];
             /** @description Sessions whose `meta.json` sidecar was rebuilt or refreshed. */
             rebuiltMeta?: components["schemas"]["SessionId"][];
             /** @description Total number of persisted session directories scanned. */
@@ -2215,10 +2218,7 @@ export interface components {
             /** @description Sessions skipped because an active owner holds their exclusive write lock. */
             skippedLocked?: components["schemas"]["SessionId"][];
             /** @description Sessions whose incomplete trailing JSONL bytes were backed up and truncated. */
-            truncatedTails?: [
-                string,
-                number
-            ][];
+            truncatedTails?: components["schemas"]["TruncatedTailRecord"][];
         };
         /** @description Target scope for `POST /v1/sessions/repair`. */
         RepairTarget: {
@@ -2231,7 +2231,7 @@ export interface components {
             scope: "all";
         };
         /** @description Summary of trust-gated declarations inside `<workspace>/.rpi/policy.toml`. */
-        RepoPolicySummaryDto: {
+        RepoPolicySummary: {
             /** @description Number of `allow` rules declared in repository-shared policy. */
             allowRuleCount?: number;
             /** @description Mode, sandbox, or MCP trust relaxations declared in repository-shared policy. */
@@ -2249,15 +2249,6 @@ export interface components {
             /** @description Uniquely resolved session identity (`ses_*`). */
             sessionId: components["schemas"]["SessionId"];
         };
-        /** @description Metadata for a loaded workspace skill. */
-        ResourceEntry: {
-            /** @description Optional short description extracted from resource metadata. */
-            description?: string | null;
-            /** @description Resource name exposed to users or the model. */
-            name: string;
-            /** @description Source file path on disk. */
-            path: string;
-        };
         /**
          * @description Reason a client must re-synchronize from authoritative REST snapshots and paginated history.
          * @enum {string}
@@ -2274,7 +2265,7 @@ export interface components {
          * @description Ascending risk severity level surfaced on an [`ApprovalRequest`].
          * @enum {string}
          */
-        RiskLevelDto: "low" | "medium" | "high" | "critical";
+        RiskLevel: "low" | "medium" | "high" | "critical";
         /** @description Authoritative snapshot of one user-submitted execution run within a [`Session`](crate::Session). */
         Run: {
             completedAt?: null | components["schemas"]["Timestamp"];
@@ -2285,7 +2276,7 @@ export interface components {
             error?: null | components["schemas"]["ApiErrorBody"];
             /** @description Unique run identity (`run_*`). */
             id: components["schemas"]["RunId"];
-            incompleteDetails?: null | components["schemas"]["IncompleteDetails"];
+            incompleteReason?: null | components["schemas"]["IncompleteReason"];
             /** @description Maximum number of steps permitted for this run. */
             maxSteps: number;
             /** @description Final assistant output text produced by this run, when available. */
@@ -2333,6 +2324,11 @@ export interface components {
              */
             tokens: number;
         };
+        /**
+         * @description OS-level sandbox enforcement mode linked to [`PermissionMode`].
+         * @enum {string}
+         */
+        SandboxMode: "read-only" | "workspace-write" | "unrestricted";
         /**
          * @description Monotonic 64-bit sequence cursor (`recordSeq` or `eventSeq`), serialized strictly as a base-10 string.
          * @example 42
@@ -2523,7 +2519,7 @@ export interface components {
                 [key: string]: string;
             };
             /** @description Model reference configured for this session. */
-            model: components["schemas"]["SessionModelRef"];
+            model: components["schemas"]["ModelRef"];
             /** @description Provenance of how this session was created (`user`, `fork`, or `subagent`). */
             origin?: components["schemas"]["SessionOrigin"];
             /** @description Durable commit log sequence number (monotonic across restarts). */
@@ -2555,7 +2551,7 @@ export interface components {
         /** @description Authoritative context observability view returned by `GET /v1/sessions/{sessionId}/context`. */
         SessionContextView: {
             /** @description Twelve-way input token breakdown across system, tools, and conversation history. */
-            breakdown: components["schemas"]["ContextBreakdownView"];
+            breakdown: components["schemas"]["ContextBreakdown"];
             /** @description Window capacity, threshold watermarks, and previous-step prompt cache hit metrics. */
             budget: components["schemas"]["ContextBudgetView"];
             /** @description Provenance of the static `system` and `tools` blocks (`live`, `frozen_snapshot`, or `unavailable`). */
@@ -2581,7 +2577,7 @@ export interface components {
             tools: components["schemas"]["ContextToolsView"];
         };
         /** @description Summary of a single live session-scoped approval grant returned by `/permissions` introspection. */
-        SessionGrantDto: {
+        SessionGrant: {
             createdAt?: null | components["schemas"]["Timestamp"];
             /** @description Stable grant identifier (for example `"grt_1"` or a session rule ID) usable for revocation. */
             id: string;
@@ -2600,13 +2596,6 @@ export interface components {
          * @enum {string}
          */
         SessionKind: "primary" | "subagent";
-        /** @description Model profile identifier bound to a [`Session`]. */
-        SessionModelRef: {
-            /** @description Configured model profile or remote model identifier. */
-            id: string;
-            /** @description Optional provider name. */
-            provider?: string | null;
-        };
         /** @description Single authoritative provenance of how a [`Session`] was created. */
         SessionOrigin: {
             /** @enum {string} */
@@ -2634,28 +2623,28 @@ export interface components {
             /** @description Whether the server permits switching this session to `full_access`. */
             allowFullAccess?: boolean;
             /** @description Merged effective rules sorted in exact evaluation precedence order. */
-            effectiveRules?: components["schemas"]["EffectiveRuleDto"][];
+            effectiveRules?: components["schemas"]["EffectiveRule"][];
             /** @description Number of repository-shared rules or relaxations currently ignored because the workspace is untrusted. */
             ignoredUntrustedCount?: number;
             /** @description Whether this view reflects a live in-memory session (`true`) or a lock-free offline resolution (`false`). */
             live?: boolean;
             /** @description Active effective permission mode (`read_only`, `auto`, or `full_access`). */
-            mode: components["schemas"]["PermissionModeDto"];
-            repoPolicySummary?: null | components["schemas"]["RepoPolicySummaryDto"];
+            mode: components["schemas"]["PermissionMode"];
+            repoPolicySummary?: null | components["schemas"]["RepoPolicySummary"];
             /** @description Whether OS-level sandboxing is actively enforced by the host runtime for this session. */
             sandboxActive?: boolean;
             /** @description Active OS sandbox mode derived from `mode` (`read-only`, `workspace-write`, or `unrestricted`). */
-            sandboxMode: string;
+            sandboxMode: components["schemas"]["SandboxMode"];
             /** @description Human-readable reason when OS sandboxing is configured but unavailable on the host. */
             sandboxUnavailableReason?: string | null;
             /** @description Active live session-scoped approval grants. */
-            sessionGrants?: components["schemas"]["SessionGrantDto"][];
+            sessionGrants?: components["schemas"]["SessionGrant"][];
             /** @description Owning session identity (`ses_*`). */
             sessionId: components["schemas"]["SessionId"];
             /** @description Human-readable conflict warnings for shadowed rules. */
             shadowedWarnings?: string[];
             /** @description Active workspace trust state (`trusted` or `untrusted`). */
-            workspaceTrust: string;
+            workspaceTrust: components["schemas"]["WorkspaceTrust"];
             /** @description Whether an explicit trust decision (trusted or untrusted) is recorded for this workspace. */
             workspaceTrustKnown?: boolean;
         };
@@ -2664,7 +2653,7 @@ export interface components {
             /** @description Paths of loaded `AGENTS.md` / instruction files in precedence order. */
             instructions?: string[];
             /** @description Discovered workspace and configured skills. */
-            skills?: components["schemas"]["ResourceEntry"][];
+            skills?: components["schemas"]["SkillRef"][];
             /** @description Registered tools available to the session. */
             tools?: components["schemas"]["ToolDeclaration"][];
         };
@@ -2692,7 +2681,7 @@ export interface components {
         /**
          * @description Single lightweight node in a session's immutable conversation tree skeleton.
          *
-         *     Field names (`id`, `parentId`, `kind`) match [`crate::HistoryNode`] verbatim so list and
+         *     Field names (`id`, `parentId`, `kind`) match [`crate::node::HistoryNode`] verbatim so list and
          *     detail responses stay 100% consistent. Fetch full node contents on demand via
          *     `GET /v1/sessions/{sessionId}/nodes/{nodeId}`.
          */
@@ -2701,10 +2690,10 @@ export interface components {
             checkoutable: boolean;
             /** @description UTC timestamp when this node was created. */
             createdAt: components["schemas"]["Timestamp"];
-            /** @description Tree node identity (`itm_*`), matching [`crate::HistoryNode::id`]. */
+            /** @description Tree node identity (`itm_*`), matching [`crate::node::HistoryNode::id`]. */
             id: components["schemas"]["ItemId"];
             /** @description Strongly typed conversation tree node kind (`user`, `assistant`, `tool_result`, `compaction`). */
-            kind: components["schemas"]["TreeNodeKind"];
+            kind: components["schemas"]["NodeKind"];
             /** @description Whether this node lies on the currently checked-out active branch. */
             onActivePath: boolean;
             parentId?: null | components["schemas"]["ItemId"];
@@ -2724,11 +2713,13 @@ export interface components {
             /** @description Owning session identity (`ses_*`). */
             sessionId: components["schemas"]["SessionId"];
         };
-        /** @description Reference to a skill expanded for a user turn. */
+        /** @description Unified descriptor for a workspace skill (shared by [`SessionResources`] and persisted user nodes). */
         SkillRef: {
-            /** @description Skill name. */
+            /** @description Optional short description extracted from skill metadata. */
+            description?: string | null;
+            /** @description Skill name exposed to users or the model. */
             name: string;
-            /** @description Path to the skill definition file. */
+            /** @description Path to the skill's `SKILL.md` definition file on disk. */
             path: string;
         };
         /**
@@ -2765,7 +2756,7 @@ export interface components {
         /** @description Compiled context summary recorded on each step for cache and budget trend observability. */
         StepContextSummary: {
             /** @description Three-way token breakdown across system prompt, tool schemas, and history. */
-            breakdown: components["schemas"]["ContextTokenBreakdown"];
+            breakdown: components["schemas"]["ContextBreakdownSummary"];
             /** @description How token usage was calculated for this step. */
             budgetSource: components["schemas"]["BudgetSource"];
             /**
@@ -2906,6 +2897,24 @@ export interface components {
             /** @description Optional JSON Schema describing tool input parameters. */
             parameters?: unknown;
         };
+        /** @description Deterministic provenance grouping key for [`ContextToolGroupView`]. */
+        ToolGroupKey: {
+            /** @enum {string} */
+            origin: "builtin";
+        } | {
+            /** @description Registered extension name. */
+            extension: string;
+            /** @enum {string} */
+            origin: "extension";
+        } | {
+            /** @enum {string} */
+            origin: "mcp";
+            /** @description Configured MCP server name. */
+            server: string;
+        } | {
+            /** @enum {string} */
+            origin: "dynamic";
+        };
         /** @description Trusted tool registration provenance, independent of model-facing tool names. */
         ToolOrigin: {
             /** @enum {string} */
@@ -2928,15 +2937,10 @@ export interface components {
             /** @enum {string} */
             kind: "dynamic";
         };
-        /**
-         * @description Flat tool registration provenance category used for deterministic sorting and compact views.
-         * @enum {string}
-         */
-        ToolOriginKind: "builtin" | "extension" | "mcp" | "dynamic";
         /** @description Persisted tool execution result node payload. */
         ToolResultNode: {
             approvalId?: null | components["schemas"]["ApprovalId"];
-            approvalOutcome?: null | components["schemas"]["ApprovalOutcome"];
+            approvalOutcome?: null | components["schemas"]["ApprovalStatus"];
             artifactId?: null | components["schemas"]["ArtifactId"];
             /** @description Tool call correlation identifier matching the preceding [`AssistantBlock::ToolCall`]. */
             callId: string;
@@ -2966,15 +2970,20 @@ export interface components {
             /** @description Whether [`Self::content`] was truncated relative to the raw tool output. */
             truncated?: boolean;
         };
-        /**
-         * @description Kind of immutable node stored in a session's conversation tree.
-         * @enum {string}
-         */
-        TreeNodeKind: "user" | "assistant" | "tool_result" | "compaction";
+        /** @description Record of incomplete trailing JSONL bytes backed up and truncated for one session. */
+        TruncatedTailRecord: {
+            /** @description Repaired session identity (`ses_*`). */
+            sessionId: components["schemas"]["SessionId"];
+            /**
+             * Format: int64
+             * @description Number of incomplete trailing bytes truncated.
+             */
+            truncatedBytes: number;
+        };
         /** @description Request body for `PATCH /v1/sessions/{sessionId}/permissions`. */
         UpdateSessionPermissionsRequest: {
-            mode?: null | components["schemas"]["PermissionModeDto"];
-            workspaceTrust?: null | components["schemas"]["WorkspaceTrustActionDto"];
+            mode?: null | components["schemas"]["PermissionMode"];
+            workspaceTrust?: null | components["schemas"]["WorkspaceTrustAction"];
         };
         /** @description Request body for `PATCH /v1/sessions/{sessionId}`. */
         UpdateSessionRequest: {
@@ -3064,10 +3073,15 @@ export interface components {
             repoRoot?: string | null;
         };
         /**
+         * @description Active workspace trust classification controlling repository-shared policy rules.
+         * @enum {string}
+         */
+        WorkspaceTrust: "trusted" | "untrusted";
+        /**
          * @description Requested workspace trust update for `PATCH /v1/sessions/{sessionId}/permissions`.
          * @enum {string}
          */
-        WorkspaceTrustActionDto: "trust" | "trust_parent" | "untrust" | "session_untrusted";
+        WorkspaceTrustAction: "trust" | "trust_parent" | "untrust" | "session_untrusted";
     };
     responses: never;
     parameters: never;

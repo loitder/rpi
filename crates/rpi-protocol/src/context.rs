@@ -1,7 +1,21 @@
-//! Context observability views, token budget breakdowns, and pruning DTOs.
+//! Context observability views, token budget breakdowns, pruning, and compaction DTOs.
 
-use crate::{ArtifactId, InputDelivery, ItemId, Sequence, SessionId, ToolOrigin, TreeNodeKind};
+use crate::node::NodeKind;
+use crate::{ArtifactId, InputDelivery, Item, ItemId, Sequence, SessionId, ToolOrigin};
 use serde::{Deserialize, Serialize};
+
+/// Trigger source for context governance actions (pruning and compaction).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ContextTrigger {
+    /// Triggered automatically by budget thresholds.
+    Auto,
+    /// Triggered explicitly by a user or client command.
+    Manual,
+    /// Triggered as emergency recovery after a provider context overflow error.
+    OverflowRecovery,
+}
 
 /// Source of pre-step input token accounting shared across storage records and control-plane views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -25,34 +39,6 @@ pub enum PruneReason {
     Aged,
     /// Explicitly pruned via `POST /v1/sessions/{sessionId}/prune` or `/prune`.
     Manual,
-}
-
-/// Flat tool registration provenance category used for deterministic sorting and compact views.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum ToolOriginKind {
-    /// Built-in harness tool.
-    Builtin,
-    /// Compiled extension tool.
-    Extension,
-    /// Remote Model Context Protocol (MCP) tool.
-    Mcp,
-    /// Dynamically registered runtime tool.
-    Dynamic,
-}
-
-impl ToolOrigin {
-    /// Maps a detailed [`ToolOrigin`] to its flat, deterministically ordered [`ToolOriginKind`].
-    #[must_use]
-    pub const fn origin_kind(&self) -> ToolOriginKind {
-        match self {
-            Self::Builtin => ToolOriginKind::Builtin,
-            Self::Extension { .. } => ToolOriginKind::Extension,
-            Self::Mcp { .. } => ToolOriginKind::Mcp,
-            Self::Dynamic => ToolOriginKind::Dynamic,
-        }
-    }
 }
 
 /// Provenance of the static environment (`system` + `tools`) used to compile a [`SessionContextView`].
@@ -126,7 +112,7 @@ pub struct SessionContextView {
     /// Window capacity, threshold watermarks, and previous-step prompt cache hit metrics.
     pub budget: ContextBudgetView,
     /// Twelve-way input token breakdown across system, tools, and conversation history.
-    pub breakdown: ContextBreakdownView,
+    pub breakdown: ContextBreakdown,
     /// Ordered static system prompt segments (Block 1).
     pub system: Vec<SystemBlockView>,
     /// Deterministically grouped tool declarations and token totals (Block 2).
@@ -190,11 +176,11 @@ pub struct StepCacheStatsView {
     pub hit_rate: f64,
 }
 
-/// Fine-grained 12-bucket input token breakdown aggregating identically into step summaries.
+/// Fine-grained 12-bucket input token breakdown aggregating identically into [`ContextBreakdownSummary`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
-pub struct ContextBreakdownView {
+pub struct ContextBreakdown {
     /// Base `rpi` behavioral instructions segment.
     pub system_base: u64,
     /// Global and ancestor `AGENTS.md` instruction segments.
@@ -221,7 +207,7 @@ pub struct ContextBreakdownView {
     pub tool_results: u64,
 }
 
-impl ContextBreakdownView {
+impl ContextBreakdown {
     /// Sum of static system prompt segments (`system_base + instructions + skills_catalog`).
     #[must_use]
     pub const fn system_total(&self) -> u64 {
@@ -255,6 +241,35 @@ impl ContextBreakdownView {
         self.system_total()
             .saturating_add(self.tools_total())
             .saturating_add(self.history_total())
+    }
+}
+
+/// Three-way input token summary derived from [`ContextBreakdown`] and recorded per step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ContextBreakdownSummary {
+    /// Tokens consumed by system prompt and instructions.
+    pub system: u64,
+    /// Tokens consumed by tool declarations and schemas.
+    pub tools: u64,
+    /// Tokens consumed by active conversation history and runtime context.
+    pub history: u64,
+}
+
+impl From<&ContextBreakdown> for ContextBreakdownSummary {
+    fn from(breakdown: &ContextBreakdown) -> Self {
+        Self {
+            system: breakdown.system_total(),
+            tools: breakdown.tools_total(),
+            history: breakdown.history_total(),
+        }
+    }
+}
+
+impl From<ContextBreakdown> for ContextBreakdownSummary {
+    fn from(breakdown: ContextBreakdown) -> Self {
+        Self::from(&breakdown)
     }
 }
 
@@ -312,19 +327,50 @@ pub struct ContextToolsView {
     pub groups: Vec<ContextToolGroupView>,
 }
 
+/// Deterministic provenance grouping key for [`ContextToolGroupView`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "origin", rename_all = "snake_case")]
+pub enum ToolGroupKey {
+    /// Built-in harness tools.
+    Builtin,
+    /// Compiled extension tools grouped by extension name.
+    Extension {
+        /// Registered extension name.
+        extension: String,
+    },
+    /// Remote MCP tools grouped by server name.
+    Mcp {
+        /// Configured MCP server name.
+        server: String,
+    },
+    /// Dynamically registered runtime tools.
+    Dynamic,
+}
+
+impl From<&ToolOrigin> for ToolGroupKey {
+    fn from(origin: &ToolOrigin) -> Self {
+        match origin {
+            ToolOrigin::Builtin => Self::Builtin,
+            ToolOrigin::Extension { name } => Self::Extension {
+                extension: name.clone(),
+            },
+            ToolOrigin::Mcp { server, .. } => Self::Mcp {
+                server: server.clone(),
+            },
+            ToolOrigin::Dynamic => Self::Dynamic,
+        }
+    }
+}
+
 /// One provenance group inside [`ContextToolsView::groups`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ContextToolGroupView {
-    /// Flat tool origin category.
-    pub origin: ToolOriginKind,
-    /// MCP server name when [`Self::origin`] is [`ToolOriginKind::Mcp`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server: Option<String>,
-    /// Extension name when [`Self::origin`] is [`ToolOriginKind::Extension`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub extension: Option<String>,
+    /// Deterministic provenance grouping key (flattens `origin`, plus `extension` or `server`).
+    #[serde(flatten)]
+    pub key: ToolGroupKey,
     /// Number of tools in this group.
     pub count: usize,
     /// Estimated schema tokens consumed by this group.
@@ -369,29 +415,29 @@ pub struct ContextNodeView {
     /// Conversation tree node identifier (`itm_*`).
     pub item_id: ItemId,
     /// Tree node kind (`user`, `assistant`, `tool_result`, or `compaction`).
-    pub node_kind: TreeNodeKind,
+    pub node_kind: NodeKind,
     /// How this node is represented in the compiled model request.
     pub status: ContextNodeStatus,
     /// Effective tokens contributed to the compiled model request (`0` when `compacted`).
     pub tokens: u64,
-    /// User message delivery channel when [`Self::node_kind`] is [`TreeNodeKind::User`].
+    /// User message delivery channel when [`Self::node_kind`] is [`NodeKind::User`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<InputDelivery>,
     /// Optional single-line content preview.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
-    /// Thinking block disposition when [`Self::node_kind`] is [`TreeNodeKind::Assistant`].
+    /// Thinking block disposition when [`Self::node_kind`] is [`NodeKind::Assistant`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_status: Option<ThinkingStatus>,
     /// Tool names invoked by an assistant node.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<String>,
-    /// Executed tool name when [`Self::node_kind`] is [`TreeNodeKind::ToolResult`].
+    /// Executed tool name when [`Self::node_kind`] is [`NodeKind::ToolResult`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
-    /// Flat tool origin when [`Self::node_kind`] is [`TreeNodeKind::ToolResult`].
+    /// Trusted tool provenance when [`Self::node_kind`] is [`NodeKind::ToolResult`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<ToolOriginKind>,
+    pub origin: Option<ToolOrigin>,
     /// Prune classification when [`Self::status`] is [`ContextNodeStatus::Pruned`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prune_reason: Option<PruneReason>,
@@ -429,5 +475,32 @@ pub struct PruneSessionResponse {
     /// Estimated input tokens reclaimed by pruning.
     pub saved_tokens: u64,
     /// Durable commit sequence after recording the prune event (unchanged when `pruned_count == 0`).
+    pub record_seq: Sequence,
+}
+
+/// Request body for `POST /v1/sessions/{sessionId}/compact`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CompactSessionRequest {
+    /// Optional focus instructions guiding model-generated compaction summaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// Optional caller-supplied summary text (generated by the model when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Optional first verbatim item retained after the compaction boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_from_item_id: Option<ItemId>,
+}
+
+/// Response body for `POST /v1/sessions/{sessionId}/compact`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CompactSessionResponse {
+    /// Newly committed [`Item::Compaction`] item.
+    pub compaction_item: Item,
+    /// Durable commit sequence after appending the compaction record.
     pub record_seq: Sequence,
 }

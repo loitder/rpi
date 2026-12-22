@@ -459,11 +459,12 @@ export function ContextAnatomyTab({
                 <div className="text-xs text-[var(--text-muted)]">无工具声明</div>
               ) : (
                 analytics.toolGroups.map((grp, idx) => {
-                  const label = grp.server
-                    ? `mcp:${grp.server}`
-                    : grp.extension
-                    ? `ext:${grp.extension}`
-                    : grp.origin;
+                  const label =
+                    grp.origin === "mcp"
+                      ? `mcp:${grp.server}`
+                      : grp.origin === "extension"
+                      ? `ext:${grp.extension}`
+                      : grp.origin;
                   return (
                     <div
                       key={`${label}-${idx}`}

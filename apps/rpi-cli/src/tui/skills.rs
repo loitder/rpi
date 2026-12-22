@@ -12,7 +12,7 @@ use ratatui::{
     widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap},
 };
 use ratatui_textarea::{CursorMove, TextArea};
-use rpi_protocol::ResourceEntry;
+use rpi_protocol::SkillRef;
 use std::{ops::Range, path::Path};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -22,7 +22,7 @@ const PANEL_WIDTH: u16 = 100;
 
 #[derive(Default)]
 pub(super) struct Skills {
-    catalog: Vec<ResourceEntry>,
+    catalog: Vec<SkillRef>,
     panel: Option<Panel>,
     completion: Completion,
 }
@@ -46,7 +46,7 @@ struct Completion {
 }
 
 impl Skills {
-    pub fn new(mut catalog: Vec<ResourceEntry>) -> Self {
+    pub fn new(mut catalog: Vec<SkillRef>) -> Self {
         catalog.sort_by(|a, b| a.name.cmp(&b.name));
         Self {
             catalog,
@@ -54,7 +54,7 @@ impl Skills {
         }
     }
 
-    pub fn open(&mut self, catalog: Vec<ResourceEntry>) {
+    pub fn open(&mut self, catalog: Vec<SkillRef>) {
         *self = Self::new(catalog);
         self.panel = Some(Panel {
             search: TextArea::default(),
@@ -397,7 +397,7 @@ impl Panel {
         }
     }
 
-    fn filter(&mut self, catalog: &[ResourceEntry]) {
+    fn filter(&mut self, catalog: &[SkillRef]) {
         let previous = self.matches.get(self.selected).copied();
         let query = self.search.lines()[0].to_lowercase();
         self.matches = catalog
@@ -514,7 +514,7 @@ fn ellipsize(text: &str, width: u16) -> String {
 }
 
 #[cfg(test)]
-pub(super) fn fixture() -> Vec<ResourceEntry> {
+pub(super) fn fixture() -> Vec<SkillRef> {
     [
         ("other", "Review Rust code carefully."),
         ("rust-best-practices", "Write robust Rust. 编写可靠代码。"),
@@ -522,7 +522,7 @@ pub(super) fn fixture() -> Vec<ResourceEntry> {
         ("rust-review", "Review existing Rust code."),
     ]
     .into_iter()
-    .map(|(name, description)| ResourceEntry {
+    .map(|(name, description)| SkillRef {
         name: name.into(),
         description: Some(description.into()),
         path: format!("/workspace/.agents/skills/{name}/SKILL.md"),
@@ -690,7 +690,7 @@ mod tests {
     #[test]
     fn unicode_name_completion_uses_character_cursor_and_byte_replacement_offsets() {
         let mut catalog = fixture();
-        catalog.push(ResourceEntry {
+        catalog.push(SkillRef {
             name: "中文-review".into(),
             description: None,
             path: "/missing/SKILL.md".into(),
@@ -778,7 +778,7 @@ mod tests {
     #[test]
     fn completion_scrolls_with_selection_and_shows_at_most_six_candidates() {
         let catalog = (0..15)
-            .map(|index| ResourceEntry {
+            .map(|index| SkillRef {
                 name: format!("rust-{index:02}"),
                 description: Some("A long description with 中文 e\u{301} 👨‍👩‍👧‍👦".repeat(4)),
                 path: "/missing/SKILL.md".into(),

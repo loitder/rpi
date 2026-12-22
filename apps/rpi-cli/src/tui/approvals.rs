@@ -1068,7 +1068,7 @@ mod tests {
             ApprovalDecision::DenyAlways,
             ApprovalDecision::CancelRun,
         ];
-        request.risk_level = Some(rpi_protocol::RiskLevelDto::High);
+        request.risk_level = Some(rpi_protocol::RiskLevel::High);
         request.risk_badges = vec!["sensitive_path".into()];
         request.agent_label = Some("[Subagent: reviewer]".into());
 

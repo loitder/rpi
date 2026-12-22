@@ -1,6 +1,9 @@
-//! Run lifecycle states, required actions, incomplete details, and run snapshots.
+//! Run lifecycle states, required actions, run snapshots, and run execution requests.
 
-use crate::{ApiErrorBody, ApprovalRequest, RunId, SessionId, Timestamp, Usage};
+use crate::{
+    ApiErrorBody, ApprovalRequest, Input, InputDelivery, ModelOptionsPatch, RunId, Sequence,
+    SessionId, Timestamp, Usage,
+};
 use serde::{Deserialize, Serialize};
 
 /// Lifecycle state of a user-submitted [`Run`].
@@ -52,15 +55,6 @@ pub enum IncompleteReason {
     Interrupted,
 }
 
-/// Structured explanation attached when [`Run::status`] is [`RunStatus::Incomplete`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct IncompleteDetails {
-    /// Why the run stopped early.
-    pub reason: IncompleteReason,
-}
-
 /// External client action required to resume a run in [`RunStatus::RequiresAction`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -99,9 +93,9 @@ pub struct Run {
     /// Final assistant output text produced by this run, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_text: Option<String>,
-    /// Details explaining an [`RunStatus::Incomplete`] outcome.
+    /// Reason explaining a [`RunStatus::Incomplete`] outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub incomplete_details: Option<IncompleteDetails>,
+    pub incomplete_reason: Option<IncompleteReason>,
     /// Structured error body when `status` is [`RunStatus::Failed`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ApiErrorBody>,
@@ -115,4 +109,50 @@ pub struct Run {
     /// UTC timestamp when the run reached a terminal status, if settled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<Timestamp>,
+}
+
+/// Request body for `POST /v1/sessions/{sessionId}/runs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct StartRunRequest {
+    /// User prompt as either a bare string or an array of [`ContentPart`](crate::ContentPart).
+    pub input: Input,
+    /// Optional per-run override for `maxSteps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<usize>,
+    /// Optional per-run model generation option overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<ModelOptionsPatch>,
+}
+
+/// Request body for `POST /v1/sessions/{sessionId}/runs/{runId}/inputs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct EnqueueInputRequest {
+    /// Delivery channel (`steer` or `follow_up`).
+    pub delivery: InputDelivery,
+    /// User input payload as either a bare string or an array of [`ContentPart`](crate::ContentPart).
+    pub input: Input,
+}
+
+/// Response body for `POST /v1/sessions/{sessionId}/runs/{runId}/inputs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct EnqueueInputResponse {
+    /// Always `true` once accepted into the active run's queue.
+    pub accepted: bool,
+    /// Durable commit sequence after recording the queued input.
+    pub record_seq: Sequence,
+}
+
+/// Response body for `DELETE /v1/sessions/{sessionId}/runs/{runId}/inputs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ClearInputsResponse {
+    /// Always `true` once unconsumed queued inputs have been cleared.
+    pub cleared: bool,
 }

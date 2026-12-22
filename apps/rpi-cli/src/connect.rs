@@ -13,8 +13,7 @@ use rpi_client::{
 use rpi_config::RpiHome;
 use rpi_protocol::{
     ArchivedFilter, CreateSessionRequest, ErrorCode, ForkSessionRequest, ModelOptionsPatch,
-    OpenSessionRequest, PermissionModeDto, PermissionsConfigDto, Session, SessionId,
-    SessionStorage,
+    OpenSessionRequest, PermissionMode, PermissionsConfig, Session, SessionId, SessionStorage,
 };
 use rpi_server::{BootstrapOverrides, ServerHost};
 use std::path::{Path, PathBuf};
@@ -200,7 +199,7 @@ pub(crate) async fn resolve_session(
     client: &Client,
     target: SessionTarget<'_>,
     options: &RunOptionsArgs,
-    default_mode: Option<PermissionModeDto>,
+    default_mode: Option<PermissionMode>,
     cwd: &Path,
 ) -> anyhow::Result<Session> {
     let model_options = options.reasoning.map(|reasoning| ModelOptionsPatch {
@@ -210,9 +209,9 @@ pub(crate) async fn resolve_session(
 
     let permissions = options
         .mode
-        .map(PermissionModeDto::from)
+        .map(PermissionMode::from)
         .or(default_mode)
-        .map(|mode| PermissionsConfigDto {
+        .map(|mode| PermissionsConfig {
             mode,
             rules: Vec::new(),
         });
@@ -296,7 +295,7 @@ async fn create_session(
     cwd_str: String,
     options: &RunOptionsArgs,
     model_options: Option<ModelOptionsPatch>,
-    permissions: Option<PermissionsConfigDto>,
+    permissions: Option<PermissionsConfig>,
     persistence: Option<SessionStorage>,
 ) -> anyhow::Result<Session> {
     let session = client

@@ -121,7 +121,7 @@ async fn automatic_compaction_commits_summary_preserves_sources_and_original_tre
     assert_eq!(non_compacted, 3);
     assert_eq!(
         session.tree().nodes[3].kind,
-        rpi_protocol::TreeNodeKind::Compaction
+        rpi_protocol::node::NodeKind::Compaction
     );
     let sent = serde_json::to_string(&adapter.requests()[2].context.messages).unwrap();
     assert!(sent.contains("First task completed"));
@@ -161,7 +161,7 @@ async fn incomplete_automatic_summary_does_not_change_authoritative_history() {
             .tree()
             .nodes
             .iter()
-            .all(|node| node.kind != rpi_protocol::TreeNodeKind::Compaction)
+            .all(|node| node.kind != rpi_protocol::node::NodeKind::Compaction)
     );
 }
 
@@ -234,7 +234,7 @@ async fn cancelling_automatic_summary_never_commits_its_draft() {
             .tree()
             .nodes
             .iter()
-            .all(|node| node.kind != rpi_protocol::TreeNodeKind::Compaction)
+            .all(|node| node.kind != rpi_protocol::node::NodeKind::Compaction)
     );
 }
 

@@ -160,7 +160,7 @@ pub struct WorkspaceOptions {
     /// When `None`, defaults to [`rpi_policy::PolicySnapshot::empty`] without reading disk.
     pub policy_snapshot: Option<rpi_policy::PolicySnapshot>,
     /// Optional summary of trust-gated entries in `<cwd>/.rpi/config.toml` injected by the host.
-    pub repo_policy_summary: Option<rpi_protocol::RepoPolicySummaryDto>,
+    pub repo_policy_summary: Option<rpi_protocol::RepoPolicySummary>,
     /// Optional injected callback for persisting approved rules (`None` disables rule persistence).
     pub rule_persister: Option<Arc<dyn crate::RulePersister>>,
     /// Optional user home directory injected for `~/` expansion in compiled rules.

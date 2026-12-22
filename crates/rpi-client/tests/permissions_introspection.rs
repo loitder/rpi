@@ -12,8 +12,8 @@ use rpi_ai::{
 use rpi_client::{Client, Endpoint, ListApprovalsQuery};
 use rpi_protocol::{
     ApprovalDecision, ApprovalReply, ApprovalStatusFilter, CreateSessionRequest, Input,
-    PermissionModeDto, PermissionsConfigDto, RunStatus, SessionStorage, StartRunRequest,
-    UpdateSessionPermissionsRequest, WorkspaceTrustActionDto,
+    PermissionMode, PermissionsConfig, RunStatus, SandboxMode, SessionStorage, StartRunRequest,
+    UpdateSessionPermissionsRequest, WorkspaceTrust, WorkspaceTrustAction,
 };
 use rpi_server::{
     AuthConfig, AuthToken, BoundAddr, HttpServer, ListenAddr, ModelProfile, ModelRegistry,
@@ -135,8 +135,8 @@ async fn run_live_grant_revocation_flow(client: &Client, workspace: &std::path::
             cwd: Some(workspace.display().to_string()),
             title: Some("permissions-live-revoke".into()),
             persistence: Some(SessionStorage::Memory),
-            permissions: Some(PermissionsConfigDto {
-                mode: PermissionModeDto::Auto,
+            permissions: Some(PermissionsConfig {
+                mode: PermissionMode::Auto,
                 rules: Vec::new(),
             }),
             ..CreateSessionRequest::default()
@@ -146,9 +146,9 @@ async fn run_live_grant_revocation_flow(client: &Client, workspace: &std::path::
 
     // 1. Initial permissions view: Auto mode, zero grants, unknown workspace trust, workspace-write sandbox.
     let initial = client.get_session_permissions(&session.id).await.unwrap();
-    assert_eq!(initial.mode, PermissionModeDto::Auto);
-    assert_eq!(initial.sandbox_mode, "workspace-write");
-    assert_eq!(initial.workspace_trust, "untrusted");
+    assert_eq!(initial.mode, PermissionMode::Auto);
+    assert_eq!(initial.sandbox_mode, SandboxMode::WorkspaceWrite);
+    assert_eq!(initial.workspace_trust, WorkspaceTrust::Untrusted);
     assert!(!initial.workspace_trust_known);
     assert!(!initial.allow_full_access);
     assert!(initial.session_grants.is_empty());
@@ -254,20 +254,20 @@ async fn run_live_grant_revocation_flow(client: &Client, workspace: &std::path::
         .update_session_permissions(
             &session.id,
             UpdateSessionPermissionsRequest {
-                mode: Some(PermissionModeDto::ReadOnly),
+                mode: Some(PermissionMode::ReadOnly),
                 ..UpdateSessionPermissionsRequest::default()
             },
         )
         .await
         .unwrap();
-    assert_eq!(switched.mode, PermissionModeDto::ReadOnly);
-    assert_eq!(switched.sandbox_mode, "read-only");
+    assert_eq!(switched.mode, PermissionMode::ReadOnly);
+    assert_eq!(switched.sandbox_mode, SandboxMode::ReadOnly);
 
     let full_err = client
         .update_session_permissions(
             &session.id,
             UpdateSessionPermissionsRequest {
-                mode: Some(PermissionModeDto::FullAccess),
+                mode: Some(PermissionMode::FullAccess),
                 ..UpdateSessionPermissionsRequest::default()
             },
         )
@@ -283,15 +283,15 @@ async fn run_live_grant_revocation_flow(client: &Client, workspace: &std::path::
         .update_session_permissions(
             &session.id,
             UpdateSessionPermissionsRequest {
-                mode: Some(PermissionModeDto::Auto),
-                workspace_trust: Some(WorkspaceTrustActionDto::Trust),
+                mode: Some(PermissionMode::Auto),
+                workspace_trust: Some(WorkspaceTrustAction::Trust),
             },
         )
         .await
         .unwrap();
-    assert_eq!(back_to_auto.mode, PermissionModeDto::Auto);
-    assert_eq!(back_to_auto.sandbox_mode, "workspace-write");
-    assert_eq!(back_to_auto.workspace_trust, "trusted");
+    assert_eq!(back_to_auto.mode, PermissionMode::Auto);
+    assert_eq!(back_to_auto.sandbox_mode, SandboxMode::WorkspaceWrite);
+    assert_eq!(back_to_auto.workspace_trust, WorkspaceTrust::Trusted);
     assert!(back_to_auto.workspace_trust_known);
 
     // 8. Clear grants succeeds cleanly when empty.

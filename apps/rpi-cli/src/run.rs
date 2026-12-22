@@ -8,8 +8,8 @@ use crate::{
 };
 use futures::StreamExt;
 use rpi_protocol::{
-    ApprovalDecision, ApprovalReply, Input, ModelOptionsPatch, PermissionModeDto,
-    ServerEventPayload, StartRunRequest,
+    ApprovalDecision, ApprovalReply, Input, ModelOptionsPatch, PermissionMode, ServerEventPayload,
+    StartRunRequest,
 };
 use std::{
     io::{self, IsTerminal, Read},
@@ -39,7 +39,7 @@ pub(crate) async fn run(args: RunSubcommand) -> anyhow::Result<ExitCode> {
             &conn.client,
             session_target,
             &args.options,
-            Some(PermissionModeDto::ReadOnly),
+            Some(PermissionMode::ReadOnly),
             &conn.cwd,
         )
         .await?;

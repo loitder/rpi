@@ -13,7 +13,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph},
 };
-use rpi_protocol::{ItemId, SessionId, SessionTreeNode, SessionTreeView, TreeNodeKind};
+use rpi_protocol::{ItemId, SessionId, SessionTreeNode, SessionTreeView, node::NodeKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 const PANEL_WIDTH: u16 = 104;
@@ -21,7 +21,7 @@ const PANEL_WIDTH: u16 = 104;
 struct TreeRow {
     item_id: ItemId,
     prefix: String,
-    node_kind: TreeNodeKind,
+    node_kind: NodeKind,
     preview: String,
     is_head: bool,
     on_active_path: bool,
@@ -361,10 +361,10 @@ fn render_row(row: &TreeRow, selected: bool, width: usize) -> Line<'static> {
         ("○ ", MUTED)
     };
     let (badge, badge_color) = match row.node_kind {
-        TreeNodeKind::User => ("[user]", Color::Blue),
-        TreeNodeKind::Assistant => ("[asst]", ACCENT),
-        TreeNodeKind::ToolResult => ("[tool]", Color::Yellow),
-        TreeNodeKind::Compaction => ("[cmp] ", Color::Magenta),
+        NodeKind::User => ("[user]", Color::Blue),
+        NodeKind::Assistant => ("[asst]", ACCENT),
+        NodeKind::ToolResult => ("[tool]", Color::Yellow),
+        NodeKind::Compaction => ("[cmp] ", Color::Magenta),
     };
     let id_tag = format!(" {}", short_id(row.item_id.as_str()));
     let head_tag = if row.is_head { " (head)" } else { "" };
@@ -444,7 +444,7 @@ mod tests {
                 SessionTreeNode {
                     id: n1.clone(),
                     parent_id: None,
-                    kind: TreeNodeKind::User,
+                    kind: NodeKind::User,
                     run_id: None,
                     step_index: None,
                     on_active_path: true,
@@ -455,7 +455,7 @@ mod tests {
                 SessionTreeNode {
                     id: n2.clone(),
                     parent_id: Some(n1.clone()),
-                    kind: TreeNodeKind::Assistant,
+                    kind: NodeKind::Assistant,
                     run_id: None,
                     step_index: None,
                     on_active_path: true,
@@ -466,7 +466,7 @@ mod tests {
                 SessionTreeNode {
                     id: n3,
                     parent_id: Some(n1),
-                    kind: TreeNodeKind::Assistant,
+                    kind: NodeKind::Assistant,
                     run_id: None,
                     step_index: None,
                     on_active_path: false,

@@ -16,7 +16,7 @@ use rpi_harness::{
 use rpi_protocol::{
     ApprovalDecision, ApprovalKind, ApprovalReply, ApprovalStatus, ApprovalStatusFilter,
     ArchivedFilter, ContentPart, IncompleteReason, Input, Item, ItemDelta, ItemStatus,
-    ModelOptionsPatch, PermissionEffectDto, PermissionModeDto, PermissionsConfigDto, PolicyRuleDto,
+    ModelOptionsPatch, PermissionEffect, PermissionMode, PermissionsConfig, PolicyRule,
     ReasoningEffort, RunStatus, ServerEventPayload, SessionId, SortOrder, StepStatus,
     UpdateSessionRequest,
 };
@@ -276,10 +276,7 @@ async fn max_steps_settles_incomplete_and_retries_do_not_consume_step_budget() {
     let run = handle.submit(Input::from("keep working")).await.unwrap();
     let settled = handle.wait(&run.id).await.unwrap();
     assert_eq!(settled.status, RunStatus::Incomplete);
-    assert_eq!(
-        settled.incomplete_details.as_ref().unwrap().reason,
-        IncompleteReason::MaxSteps
-    );
+    assert_eq!(settled.incomplete_reason, Some(IncompleteReason::MaxSteps));
     assert_eq!(settled.step_count, 2);
     assert_eq!(settled.max_steps, 2);
     assert_eq!(adapter.calls(), 4);
@@ -321,10 +318,7 @@ async fn max_steps_settles_incomplete_and_retries_do_not_consume_step_budget() {
         .unwrap();
     let settled2 = handle2.wait(&run2.id).await.unwrap();
     assert_eq!(settled2.status, RunStatus::Incomplete);
-    assert_eq!(
-        settled2.incomplete_details.as_ref().unwrap().reason,
-        IncompleteReason::MaxSteps
-    );
+    assert_eq!(settled2.incomplete_reason, Some(IncompleteReason::MaxSteps));
     assert_eq!(settled2.max_steps, 1);
     assert_eq!(settled2.step_count, 1);
     assert_eq!(adapter2.calls(), 1);
@@ -598,7 +592,7 @@ async fn lock_free_session_store_reads_unloaded_and_live_locked_sessions_without
     assert_eq!(tree_a.nodes.len(), 4); // user, assistant(tool_call), tool_result, assistant(text)
     for node in &tree_a.nodes {
         let full = store.read_node(&id_a, &node.id).unwrap();
-        assert_eq!(full.node_kind(), node.kind);
+        assert_eq!(full.kind(), node.kind);
     }
 
     // Reading live-locked session B also succeeds without conflicting with Runtime's lock.
@@ -946,13 +940,13 @@ async fn server_ready_metadata_patch_force_close_multimodal_and_approval_contrac
         Some("alice")
     );
 
-    // 4. PermissionsConfigDto conversion + ApprovalKind mapping + approvals()/approval() APIs.
-    let dto = PermissionsConfigDto {
-        mode: PermissionModeDto::Auto,
-        rules: vec![PolicyRuleDto {
+    // 4. PermissionsConfig conversion + ApprovalKind mapping + approvals()/approval() APIs.
+    let dto = PermissionsConfig {
+        mode: PermissionMode::Auto,
+        rules: vec![PolicyRule {
             tool: vec!["shell_exec".into()],
             command_prefix: vec![vec!["echo".into(), "hi".into()]],
-            ..PolicyRuleDto::new("ask-bash", PermissionEffectDto::Ask)
+            ..PolicyRule::new("ask-bash", PermissionEffect::Ask)
         }],
     };
     let perm = PermissionOptions::from_dto(&dto);

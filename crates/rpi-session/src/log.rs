@@ -1,14 +1,14 @@
 //! Single-writer session log handle (`SessionLog`) supporting Memory, Draft, and Persisted modes.
 
 use crate::{
-    ArtifactStore, LogEvent, LogPayload, LogRecord, NodeKind, SCHEMA_VERSION, SessionHeader,
+    ArtifactStore, LogEvent, LogPayload, LogRecord, NodePayload, SCHEMA_VERSION, SessionHeader,
     SessionState, StoreError, TaggedHeader,
     identity::{detect_workspace_identity, fresh_session_id},
     storage::{ARTIFACTS_DIR, FileLog, clean_orphan_tmp_files},
 };
 use rpi_protocol::{
-    RecoverySummary, Sequence, SessionId, SessionModelRef, SessionOrigin, SessionStorage,
-    Timestamp, TitleSource, WorkspaceIdentity,
+    ModelRef, RecoverySummary, Sequence, SessionId, SessionOrigin, SessionStorage, Timestamp,
+    TitleSource, WorkspaceIdentity,
 };
 use std::{
     collections::BTreeMap,
@@ -26,7 +26,7 @@ pub struct CreateSessionOptions {
     /// Optional pre-detected [`WorkspaceIdentity`] (`None` auto-detects from `cwd`).
     pub workspace: Option<WorkspaceIdentity>,
     /// Initial bound model profile reference.
-    pub model: SessionModelRef,
+    pub model: ModelRef,
     /// Session provenance (`user`, `fork`, or `subagent`).
     pub origin: SessionOrigin,
     /// Optional explicit title (recorded with [`TitleSource::User`] when provided).
@@ -440,7 +440,7 @@ fn is_meta_boundary(event: &LogEvent) -> bool {
             | LogEvent::RunSettled { .. }
             | LogEvent::HistoryNode {
                 node: crate::HistoryNode {
-                    kind: NodeKind::Compaction(_),
+                    payload: NodePayload::Compaction(_),
                     ..
                 }
             }

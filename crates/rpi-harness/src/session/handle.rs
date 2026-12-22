@@ -7,10 +7,10 @@ use rpi_agent::CancellationToken;
 use rpi_ai::{Client, Model, RequestOptions};
 use rpi_protocol::{
     ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ArtifactId,
-    ArtifactLinesPage, ExpandSkillResponse, HistoryNode, Input, InputDelivery, Item, ItemId,
-    ListPage, PruneSessionRequest, PruneSessionResponse, Run, RunId, Sequence, ServerEvent,
-    Session, SessionCloseReason, SessionContextView, SessionId, SessionPermissionsView,
-    SessionResources, SessionTreeView, SortOrder, StepSummary, UpdateSessionRequest,
+    ArtifactLinesPage, ExpandSkillResponse, Input, InputDelivery, Item, ItemId, ListPage,
+    PruneSessionRequest, PruneSessionResponse, Run, RunId, Sequence, ServerEvent, Session,
+    SessionCloseReason, SessionContextView, SessionId, SessionPermissionsView, SessionResources,
+    SessionTreeView, SortOrder, StepSummary, UpdateSessionRequest, node::HistoryNode,
 };
 use rpi_session::{ArtifactBlob, ArtifactStore, StepQuery};
 use std::sync::Arc;
@@ -617,7 +617,7 @@ impl SessionHandle {
         trust: rpi_policy::WorkspaceTrust,
         known: bool,
         policy_snapshot: rpi_policy::PolicySnapshot,
-        repo_policy_summary: Option<rpi_protocol::RepoPolicySummaryDto>,
+        repo_policy_summary: Option<rpi_protocol::RepoPolicySummary>,
     ) -> Result<(), SessionError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::SetWorkspaceTrust {

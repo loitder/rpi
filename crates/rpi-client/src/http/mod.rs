@@ -24,12 +24,12 @@ use rpi_protocol::{
     CloseSessionResponse, CompactSessionRequest, CompactSessionResponse, CreateSessionRequest,
     DeleteSessionResponse, EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest,
     ExpandSkillResponse, ExportFormat, ExportedSession, ForkSessionRequest, GcOptions, GcReport,
-    HealthResponse, HistoryNode, Item, ItemId, ListPage, ModelInfo, OpenSessionRequest,
-    OpenSessionResponse, PruneSessionRequest, PruneSessionResponse, PublicConfig, ReadyResponse,
-    RepairReport, RepairTarget, ResolveSessionPrefixResponse, RevokeGrantResponse, Run, RunId,
-    ServerInfo, Session, SessionContextView, SessionId, SessionKind, SessionPermissionsView,
-    SessionResources, SessionScopeFilter, SessionTreeView, SortOrder, StartRunRequest, StepSummary,
-    UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    HealthResponse, Item, ItemId, ListPage, ModelInfo, OpenSessionRequest, OpenSessionResponse,
+    PruneSessionRequest, PruneSessionResponse, PublicConfig, ReadyResponse, RepairReport,
+    RepairTarget, ResolveSessionPrefixResponse, RevokeGrantResponse, Run, RunId, ServerInfo,
+    Session, SessionContextView, SessionId, SessionKind, SessionPermissionsView, SessionResources,
+    SessionScopeFilter, SessionTreeView, SortOrder, StartRunRequest, StepSummary,
+    UpdateSessionPermissionsRequest, UpdateSessionRequest, node::HistoryNode,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{fmt, sync::Arc};

@@ -9,12 +9,11 @@ use rpi_ai::{
     stream::AdapterEvent,
 };
 use rpi_protocol::{
-    ApprovalOutcome, IncompleteDetails, IncompleteReason, Input, InputDelivery, Item, ItemDelta,
-    ItemStatus, Run, RunId, RunStatus, Sequence, ServerEventPayload, SessionId, Timestamp,
-    ToolOrigin, Usage,
+    ApprovalStatus, IncompleteReason, Input, InputDelivery, Item, ItemDelta, ItemStatus, Run,
+    RunId, RunStatus, Sequence, ServerEventPayload, SessionId, Timestamp, ToolOrigin, Usage,
 };
 use rpi_session::{
-    CompactionNode, HistoryNode, InputQueuedEvent, LogEvent, NodeKind, PermissionDecidedEvent,
+    CompactionNode, HistoryNode, InputQueuedEvent, LogEvent, NodePayload, PermissionDecidedEvent,
     RecordedToolCall, RunAcceptedEvent, StoreError, StoredPart, ToolSettledEvent, WorkingSet,
     run_id_for_number,
 };
@@ -87,9 +86,8 @@ fn settled_run(
         current_step_index: None,
         required_action: None,
         output_text: output_text.map(str::to_owned),
-        incomplete_details: (status == RunStatus::Incomplete).then_some(IncompleteDetails {
-            reason: IncompleteReason::Interrupted,
-        }),
+        incomplete_reason: (status == RunStatus::Incomplete)
+            .then_some(IncompleteReason::Interrupted),
         error: None,
         usage: Usage::default(),
         created_at: now.clone(),
@@ -305,7 +303,7 @@ async fn schema_v4_fixture_recovers_and_accepts_new_records_without_rewriting_hi
     let last_run = journal.state().latest_run(false).unwrap();
     assert_eq!(last_run.status, RunStatus::Incomplete);
     assert_eq!(
-        last_run.incomplete_details.unwrap().reason,
+        last_run.incomplete_reason.unwrap(),
         IncompleteReason::Interrupted
     );
     assert_eq!(
@@ -343,7 +341,7 @@ async fn schema_v4_fixture_recovers_and_accepts_new_records_without_rewriting_hi
                 run_id: Some(run_id.clone()),
                 step_index: None,
                 created_at: Timestamp::now_utc(),
-                kind: NodeKind::User(UserNode {
+                payload: NodePayload::User(UserNode {
                     delivery: InputDelivery::Prompt,
                     parts: text_parts("new task"),
                     input_id: Some(seq.to_string()),
@@ -629,7 +627,7 @@ async fn uncertain_write_is_read_as_a_fact_on_reopen() {
     let last_run = recovered.state().latest_run(false).unwrap();
     assert_eq!(last_run.status, RunStatus::Incomplete);
     assert_eq!(
-        last_run.incomplete_details.unwrap().reason,
+        last_run.incomplete_reason.unwrap(),
         IncompleteReason::Interrupted
     );
     assert_eq!(
@@ -667,7 +665,7 @@ async fn accepted_inputs_validate_identity_text_run_and_single_materialization()
             run_id: Some(run.clone()),
             step_index: None,
             created_at: Timestamp::now_utc(),
-            kind: NodeKind::User(UserNode {
+            payload: NodePayload::User(UserNode {
                 delivery: InputDelivery::Prompt,
                 parts: text_parts(text),
                 input_id: Some(input_id.into()),
@@ -683,14 +681,14 @@ async fn accepted_inputs_validate_identity_text_run_and_single_materialization()
     assert!(journal.commit(bad2).await.is_err());
     journal.append_plain(user("same")).await.unwrap();
     assert!(matches!(
-        &journal.state().active_nodes()[0].kind,
-        NodeKind::User(u) if u.input_id.is_none()
+        &journal.state().active_nodes()[0].payload,
+        NodePayload::User(u) if u.input_id.is_none()
     ));
     let good = commit_user_with_id(&mut journal, &run1, &accepted.to_string(), "same");
     journal.commit(good).await.unwrap();
     assert!(matches!(
-        &journal.state().active_nodes()[1].kind,
-        NodeKind::User(u) if u.input_id.as_deref() == Some(accepted.to_string().as_str())
+        &journal.state().active_nodes()[1].payload,
+        NodePayload::User(u) if u.input_id.as_deref() == Some(accepted.to_string().as_str())
     ));
     let dup = commit_user_with_id(&mut journal, &run1, &accepted.to_string(), "same");
     assert!(journal.commit(dup).await.is_err());
@@ -736,7 +734,7 @@ async fn accepted_inputs_validate_identity_text_run_and_single_materialization()
         run_id: Some(run2),
         step_index: None,
         created_at: Timestamp::now_utc(),
-        kind: NodeKind::User(UserNode {
+        payload: NodePayload::User(UserNode {
             delivery: InputDelivery::FollowUp,
             parts: text_parts("same"),
             input_id: Some("inp_q1".into()),
@@ -858,7 +856,7 @@ async fn branch_boundaries_summary_provenance_and_recovery() {
                 run_id: None,
                 step_index: None,
                 created_at: Timestamp::now_utc(),
-                kind: NodeKind::Compaction(CompactionNode {
+                payload: NodePayload::Compaction(CompactionNode {
                     trigger: ContextTrigger::Manual,
                     summarized_through: e2.clone(),
                     retained_from: e3.clone(),
@@ -1161,7 +1159,7 @@ async fn commit_failures_block_execution_and_all_recovered_runs_are_safe() {
             let last_run = recovered.snapshot().latest_run.unwrap();
             assert_eq!(last_run.status, RunStatus::Incomplete);
             assert_eq!(
-                last_run.incomplete_details.unwrap().reason,
+                last_run.incomplete_reason.unwrap(),
                 IncompleteReason::Interrupted
             );
         }
@@ -1482,7 +1480,7 @@ async fn storage_failure_replies_to_core_and_close_reaps_the_started_tool() {
     let last_run = reopened.snapshot().latest_run.unwrap();
     assert_eq!(last_run.status, RunStatus::Incomplete);
     assert_eq!(
-        last_run.incomplete_details.unwrap().reason,
+        last_run.incomplete_reason.unwrap(),
         IncompleteReason::Interrupted
     );
     runtime.shutdown().await.unwrap();
@@ -1707,7 +1705,7 @@ async fn test_allow(session: &mut Session, run_id: &RunId, call: &ToolCall) -> S
             item_id,
             call_id: call.id.clone(),
             approval_id: None,
-            outcome: ApprovalOutcome::Allowed,
+            outcome: ApprovalStatus::Allowed,
             reason: "test fixture".into(),
             origin: ToolOrigin::Builtin,
             rule_id: None,

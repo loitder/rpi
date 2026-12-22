@@ -23,9 +23,9 @@ import {
 import type {
   ContentPart,
   ModelInfo,
-  PermissionModeDto,
+  PermissionMode,
   ReasoningEffort,
-  ResourceEntry,
+  SkillRef,
   SendShortcut,
   Session,
   SessionPermissionsView,
@@ -36,7 +36,7 @@ interface ComposerProps {
   session: Session;
   models: ModelInfo[];
   permissions: SessionPermissionsView | null;
-  skills: ResourceEntry[];
+  skills: SkillRef[];
   lockedReadOnly: boolean;
   contentWidthClass: string;
   sendShortcut: SendShortcut;
@@ -240,7 +240,7 @@ export function Composer({
     }
   };
 
-  const mode: PermissionModeDto = permissions?.mode ?? "auto";
+  const mode: PermissionMode = permissions?.mode ?? "auto";
   const sandboxWarning =
     permissions !== null && mode !== "full_access" && !permissions.sandboxActive;
   const allowFullAccess = permissions?.allowFullAccess ?? true;
@@ -463,7 +463,7 @@ export function Composer({
                   disabled={lockedReadOnly}
                   onChange={(e) =>
                     void updateSessionPermissions(session.id, {
-                      mode: e.target.value as PermissionModeDto,
+                      mode: e.target.value as PermissionMode,
                     })
                   }
                   title="Permission mode (Shift+Tab toggles Auto ↔ Read-only)"

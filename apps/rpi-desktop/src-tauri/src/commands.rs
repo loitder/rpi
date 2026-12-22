@@ -21,17 +21,17 @@ use rpi_client::{
     ListSessionsQuery, ListStepsQuery, PageQuery,
     daemon::{DaemonStatus, StopDaemonOutcome},
 };
+use rpi_protocol::node::HistoryNode;
 use rpi_protocol::{
     ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ArchivedFilter, ArtifactId,
     ArtifactLinesPage, CheckoutRequest, CheckoutResponse, ClearInputsResponse,
     CloseSessionResponse, CompactSessionRequest, CompactSessionResponse, CreateSessionRequest,
     DeleteSessionResponse, EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest,
-    ExpandSkillResponse, ForkSessionRequest, HistoryNode, Item, ItemId, ListPage, ModelInfo,
-    OpenSessionRequest, OpenSessionResponse, PruneSessionRequest, PruneSessionResponse,
-    PublicConfig, RevokeGrantResponse, Run, RunId, ServerEvent, ServerInfo, Session,
-    SessionContextView, SessionId, SessionPermissionsView, SessionResources, SessionScopeFilter,
-    SessionTreeView, SortOrder, StartRunRequest, StepSummary, UpdateSessionPermissionsRequest,
-    UpdateSessionRequest,
+    ExpandSkillResponse, ForkSessionRequest, Item, ItemId, ListPage, ModelInfo, OpenSessionRequest,
+    OpenSessionResponse, PruneSessionRequest, PruneSessionResponse, PublicConfig,
+    RevokeGrantResponse, Run, RunId, ServerEvent, ServerInfo, Session, SessionContextView,
+    SessionId, SessionPermissionsView, SessionResources, SessionScopeFilter, SessionTreeView,
+    SortOrder, StartRunRequest, StepSummary, UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State, ipc::Channel};

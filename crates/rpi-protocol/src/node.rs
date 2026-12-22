@@ -2,17 +2,33 @@
 //!
 //! These types are shared verbatim between Schema v4 `events.jsonl` persistence (`rpi-session`)
 //! and the control-plane HTTP API (`GET /v1/sessions/{sessionId}/nodes/{nodeId}`), eliminating
-//! shadow wrapper DTOs and translation drift.
+//! shadow wrapper DTOs and translation drift. They live under [`crate::node`] rather than the
+//! crate root so control-plane clients are not cluttered by storage-tree internals.
 
 use crate::{
-    ApprovalId, ApprovalOutcome, ArtifactId, ContextTrigger, InputDelivery, ItemId, RunId,
-    Timestamp, ToolOrigin, TreeNodeKind,
+    ApprovalId, ApprovalStatus, ArtifactId, ContextTrigger, InputDelivery, ItemId, PermissionMode,
+    RunId, SandboxMode, SkillRef, Timestamp, ToolOrigin,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Maximum characters included in a single-line node or session message preview.
-pub const PREVIEW_MAX_CHARS: usize = 120;
+const PREVIEW_MAX_CHARS: usize = 120;
+
+/// Kind of immutable node stored in a session's conversation tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum NodeKind {
+    /// User prompt, steer, or follow-up node.
+    User,
+    /// Assistant response node (may expand into reasoning, message, and tool-call items).
+    Assistant,
+    /// Tool execution result node.
+    ToolResult,
+    /// Non-destructive context compaction checkpoint node.
+    Compaction,
+}
 
 /// One immutable node in a session's conversation tree.
 ///
@@ -37,32 +53,32 @@ pub struct HistoryNode {
     pub created_at: Timestamp,
     /// Strongly typed node payload (`user`, `assistant`, `tool_result`, or `compaction`).
     #[serde(flatten)]
-    pub kind: NodeKind,
+    pub payload: NodePayload,
 }
 
 impl HistoryNode {
-    /// Returns the protocol [`TreeNodeKind`] discriminator for this node.
+    /// Returns the protocol [`NodeKind`] discriminator for this node.
     #[must_use]
-    pub const fn node_kind(&self) -> TreeNodeKind {
-        match &self.kind {
-            NodeKind::User(_) => TreeNodeKind::User,
-            NodeKind::Assistant(_) => TreeNodeKind::Assistant,
-            NodeKind::ToolResult(_) => TreeNodeKind::ToolResult,
-            NodeKind::Compaction(_) => TreeNodeKind::Compaction,
+    pub const fn kind(&self) -> NodeKind {
+        match &self.payload {
+            NodePayload::User(_) => NodeKind::User,
+            NodePayload::Assistant(_) => NodeKind::Assistant,
+            NodePayload::ToolResult(_) => NodeKind::ToolResult,
+            NodePayload::Compaction(_) => NodeKind::Compaction,
         }
     }
 
     /// Returns all projected UI `ItemId`s owned by this node.
     #[must_use]
     pub fn owned_item_ids(&self) -> Vec<ItemId> {
-        match &self.kind {
-            NodeKind::Assistant(assistant) if !assistant.item_ids.is_empty() => {
+        match &self.payload {
+            NodePayload::Assistant(assistant) if !assistant.item_ids.is_empty() => {
                 assistant.item_ids.clone()
             }
-            NodeKind::User(_)
-            | NodeKind::Assistant(_)
-            | NodeKind::ToolResult(_)
-            | NodeKind::Compaction(_) => vec![self.id.clone()],
+            NodePayload::User(_)
+            | NodePayload::Assistant(_)
+            | NodePayload::ToolResult(_)
+            | NodePayload::Compaction(_) => vec![self.id.clone()],
         }
     }
 
@@ -70,15 +86,15 @@ impl HistoryNode {
     #[must_use]
     pub fn referenced_artifacts(&self) -> Vec<ArtifactId> {
         let mut out = Vec::new();
-        match &self.kind {
-            NodeKind::User(user) => {
+        match &self.payload {
+            NodePayload::User(user) => {
                 for part in &user.parts {
                     if let StoredPart::Image { artifact_id, .. } = part {
                         out.push(artifact_id.clone());
                     }
                 }
             }
-            NodeKind::ToolResult(result) => {
+            NodePayload::ToolResult(result) => {
                 if let Some(artifact_id) = &result.artifact_id {
                     out.push(artifact_id.clone());
                 }
@@ -86,7 +102,7 @@ impl HistoryNode {
                     out.push(instr.artifact_id.clone());
                 }
             }
-            NodeKind::Assistant(_) | NodeKind::Compaction(_) => {}
+            NodePayload::Assistant(_) | NodePayload::Compaction(_) => {}
         }
         out
     }
@@ -96,7 +112,7 @@ impl HistoryNode {
     #[must_use]
     pub fn sanitized_for_wire(&self) -> Self {
         let mut cloned = self.clone();
-        if let NodeKind::Assistant(assistant) = &mut cloned.kind {
+        if let NodePayload::Assistant(assistant) = &mut cloned.payload {
             for block in &mut assistant.content {
                 if let AssistantBlock::Thinking { signature, .. } = block {
                     *signature = None;
@@ -109,8 +125,8 @@ impl HistoryNode {
     /// Produces a compact single-line preview (up to 120 chars) for tree and session list UIs.
     #[must_use]
     pub fn preview(&self) -> Option<String> {
-        let raw = match &self.kind {
-            NodeKind::User(user) => {
+        let raw = match &self.payload {
+            NodePayload::User(user) => {
                 let mut text = String::new();
                 for part in &user.parts {
                     match part {
@@ -136,7 +152,7 @@ impl HistoryNode {
                 }
                 text
             }
-            NodeKind::Assistant(assistant) => {
+            NodePayload::Assistant(assistant) => {
                 let mut text = String::new();
                 for block in &assistant.content {
                     if let AssistantBlock::Text { text: t } = block {
@@ -169,7 +185,7 @@ impl HistoryNode {
                 }
                 text
             }
-            NodeKind::ToolResult(result) => {
+            NodePayload::ToolResult(result) => {
                 let status = if result.is_error { " error" } else { "" };
                 let snippet = single_line_preview(&result.content, 80);
                 if snippet.is_empty() {
@@ -178,7 +194,7 @@ impl HistoryNode {
                     format!("[{}{status}] {snippet}", result.tool_name)
                 }
             }
-            NodeKind::Compaction(compaction) => {
+            NodePayload::Compaction(compaction) => {
                 let snippet = single_line_preview(&compaction.summary, 96);
                 format!("[compaction] {snippet}")
             }
@@ -188,11 +204,11 @@ impl HistoryNode {
     }
 }
 
-/// Four mutually exclusive conversation tree node variants (zero `rpi-ai`/`rpi-agent` dependency).
+/// Four mutually exclusive conversation tree node payloads (zero `rpi-ai`/`rpi-agent` dependency).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum NodeKind {
+pub enum NodePayload {
     /// User input node (`prompt`, `steer`, or `follow_up`).
     User(UserNode),
     /// Model inference output node (may contain thinking, text, and tool call blocks).
@@ -256,17 +272,6 @@ pub enum StoredPart {
     },
 }
 
-/// Reference to a skill expanded for a user turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct SkillRef {
-    /// Skill name.
-    pub name: String,
-    /// Path to the skill definition file.
-    pub path: String,
-}
-
 /// Dynamic runtime environment fields that changed since the previous turn or snapshot.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -277,10 +282,10 @@ pub struct EnvDelta {
     pub git_branch: Option<String>,
     /// Updated permission mode, if changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission_mode: Option<String>,
+    pub permission_mode: Option<PermissionMode>,
     /// Updated OS sandbox status, if changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sandbox: Option<String>,
+    pub sandbox: Option<SandboxMode>,
 }
 
 /// Persisted assistant inference node payload.
@@ -300,7 +305,7 @@ pub struct AssistantNode {
     pub item_ids: Vec<ItemId>,
 }
 
-/// Originating model identity recorded on each [`AssistantNode`].
+/// Originating upstream model identity recorded on each [`AssistantNode`] for thinking-signature checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
@@ -386,9 +391,9 @@ pub struct ToolResultNode {
     /// Redundant approval identifier preserved for fork fidelity without copying execution journals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_id: Option<ApprovalId>,
-    /// Redundant approval outcome preserved for fork fidelity.
+    /// Redundant terminal approval status preserved for fork fidelity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval_outcome: Option<ApprovalOutcome>,
+    pub approval_outcome: Option<ApprovalStatus>,
     /// Nested `AGENTS.md` instruction files discovered when accessing subdirectories.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discovered_instructions: Vec<DiscoveredInstruction>,

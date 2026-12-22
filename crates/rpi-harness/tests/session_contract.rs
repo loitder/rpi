@@ -454,10 +454,7 @@ async fn step_limit_settles_incomplete_and_leaves_history() {
         .await
         .unwrap();
     assert_eq!(run.status, RunStatus::Incomplete);
-    assert_eq!(
-        run.incomplete_details.as_ref().unwrap().reason,
-        IncompleteReason::MaxSteps
-    );
+    assert_eq!(run.incomplete_reason, Some(IncompleteReason::MaxSteps));
     assert_eq!(run.step_count, 1);
     assert_eq!(results(&session).len(), 1);
     assert_eq!(adapter.calls(), 1);
@@ -529,10 +526,7 @@ async fn truncated_answer_is_incomplete_while_filtered_and_empty_fail_with_histo
             .await
             .unwrap();
         assert_eq!(result.status, RunStatus::Incomplete);
-        assert_eq!(
-            result.incomplete_details.as_ref().unwrap().reason,
-            IncompleteReason::MaxTokens
-        );
+        assert_eq!(result.incomplete_reason, Some(IncompleteReason::MaxTokens));
         assert_eq!(result.output_text.as_deref(), Some("partial answer"));
         assert_eq!(session.items().len(), 2);
     }

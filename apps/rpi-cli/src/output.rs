@@ -122,8 +122,8 @@ pub(crate) fn render_run_settled(run: &Run) {
     {
         println!("{text}");
     }
-    if let Some(details) = &run.incomplete_details {
-        eprintln!("rpi: run incomplete ({:?})", details.reason);
+    if let Some(reason) = &run.incomplete_reason {
+        eprintln!("rpi: run incomplete ({reason:?})");
     }
     if let Some(error) = &run.error {
         eprintln!("rpi: {}", error.message);

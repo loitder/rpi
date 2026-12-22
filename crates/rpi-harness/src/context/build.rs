@@ -20,15 +20,15 @@ use rpi_ai::{
     transform_messages,
 };
 use rpi_protocol::{
-    ArtifactId, ContextBreakdownView, ContextBudgetView, ContextNodeStatus, ContextNodeView,
-    ContextToolGroupView, ContextToolsView, ItemId, PruneReason, RuntimeBlockKind,
+    ArtifactId, ContextBreakdown, ContextBreakdownSummary, ContextBudgetView, ContextNodeStatus,
+    ContextNodeView, ContextToolGroupView, ContextToolsView, ItemId, PruneReason, RuntimeBlockKind,
     RuntimeBlockView, SessionContextView, StepCacheStatsView, SystemBlockKind, SystemBlockView,
-    ThinkingStatus, ToolDeclaration, ToolOrigin, ToolOriginKind, TreeNodeKind,
+    ThinkingStatus, ToolDeclaration, ToolGroupKey,
 };
 use rpi_session::{
     ArtifactStore, AssistantBlock, CompactionNode, DiscoveredInstruction, EnvDelta,
-    EnvironmentSnapshot, FrozenEnvironment, HistoryNode, NodeKind, PruneTarget, SessionState,
-    StepContextSummary, StoredPart, ToolResultNode,
+    EnvironmentSnapshot, FrozenEnvironment, HistoryNode, NodeKind, NodePayload, PruneTarget,
+    SessionState, StepContextSummary, StoredPart, ToolResultNode,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -65,8 +65,9 @@ impl RunningEnv {
 
     fn apply_and_format_delta(&mut self, delta: &EnvDelta) -> Option<String> {
         let mut lines = Vec::new();
-        if let Some(next_mode) = &delta.permission_mode {
-            match &self.permission_mode {
+        if let Some(next_mode) = delta.permission_mode {
+            let next_mode = next_mode.as_str();
+            match self.permission_mode.as_deref() {
                 Some(prev) if prev != next_mode => {
                     lines.push(format!("permission_mode: {prev} -> {next_mode}"));
                 }
@@ -75,10 +76,11 @@ impl RunningEnv {
                 }
                 _ => {}
             }
-            self.permission_mode = Some(next_mode.clone());
+            self.permission_mode = Some(next_mode.to_owned());
         }
-        if let Some(next_sandbox) = &delta.sandbox {
-            match &self.sandbox {
+        if let Some(next_sandbox) = delta.sandbox {
+            let next_sandbox = next_sandbox.as_str();
+            match self.sandbox.as_deref() {
                 Some(prev) if prev != next_sandbox => {
                     lines.push(format!("sandbox: {prev} -> {next_sandbox}"));
                 }
@@ -87,7 +89,7 @@ impl RunningEnv {
                 }
                 _ => {}
             }
-            self.sandbox = Some(next_sandbox.clone());
+            self.sandbox = Some(next_sandbox.to_owned());
         }
         if let Some(next_branch) = &delta.git_branch {
             match &self.git_branch {
@@ -117,7 +119,7 @@ pub(crate) fn build_session_context_impl(
     artifacts: &ArtifactStore,
     env: &BuildEnvironment<'_>,
 ) -> Result<SessionContext, SessionError> {
-    let mut breakdown = ContextBreakdownView::default();
+    let mut breakdown = ContextBreakdown::default();
 
     // -------------------------------------------------------------------------
     // Block 1: Segmented static SystemBlocks
@@ -142,7 +144,7 @@ pub(crate) fn build_session_context_impl(
     // Index all frozen DiscoveredInstruction entries along the active ancestor chain.
     let mut discovered_by_path: BTreeMap<String, &DiscoveredInstruction> = BTreeMap::new();
     for node in &all_active {
-        if let NodeKind::ToolResult(tr) = &node.kind {
+        if let NodePayload::ToolResult(tr) = &node.payload {
             for disc in &tr.discovered_instructions {
                 discovered_by_path.insert(disc.path.clone(), disc);
             }
@@ -153,7 +155,7 @@ pub(crate) fn build_session_context_impl(
     // transitions are accurate both before and after compaction checkpoints.
     let active_compaction_id: Option<&ItemId> = effective
         .first()
-        .and_then(|first| matches!(first.kind, NodeKind::Compaction(_)).then_some(&first.id));
+        .and_then(|first| matches!(first.payload, NodePayload::Compaction(_)).then_some(&first.id));
     let mut env_deltas_by_node: BTreeMap<ItemId, String> = BTreeMap::new();
     {
         let initial_snap = state
@@ -164,7 +166,7 @@ pub(crate) fn build_session_context_impl(
             if Some(&node.id) == active_compaction_id {
                 running = RunningEnv::from_snapshot(baseline_env);
             }
-            if let NodeKind::User(user) = &node.kind
+            if let NodePayload::User(user) = &node.payload
                 && let Some(delta) = &user.env_delta
                 && let Some(rendered) = running.apply_and_format_delta(delta)
             {
@@ -187,7 +189,7 @@ pub(crate) fn build_session_context_impl(
 
     // Post-compaction 4-block rehydration when `effective[0]` is a `CompactionNode`.
     if let Some(first_node) = effective_iter.peek().copied()
-        && let NodeKind::Compaction(compaction) = &first_node.kind
+        && let NodePayload::Compaction(compaction) = &first_node.payload
     {
         effective_iter.next();
         let mut rehydration_parts: Vec<UserContent> = Vec::new();
@@ -279,8 +281,8 @@ pub(crate) fn build_session_context_impl(
     let mut pending_batch_nested_blocks: Vec<UserContent> = Vec::new();
 
     while let Some(node) = effective_iter.next() {
-        match &node.kind {
-            NodeKind::User(user) => {
+        match &node.payload {
+            NodePayload::User(user) => {
                 let mut content = Vec::new();
                 let mut node_tokens = MESSAGE_ENVELOPE_TOKENS;
 
@@ -339,7 +341,7 @@ pub(crate) fn build_session_context_impl(
                     },
                 );
             }
-            NodeKind::Assistant(assistant) => {
+            NodePayload::Assistant(assistant) => {
                 let origin_api = str_to_api_kind(&assistant.origin.api);
                 let msg_origin = MessageOrigin {
                     provider: assistant.origin.provider.clone(),
@@ -466,7 +468,7 @@ pub(crate) fn build_session_context_impl(
                     },
                 );
             }
-            NodeKind::ToolResult(tr) => {
+            NodePayload::ToolResult(tr) => {
                 let raw_result_tokens =
                     estimate_text_tokens(&tr.content).saturating_add(MESSAGE_ENVELOPE_TOKENS);
 
@@ -538,7 +540,7 @@ pub(crate) fn build_session_context_impl(
                 // step batch so multi-tool steps never interleave a User message mid-batch.
                 let next_is_tool_result = effective_iter
                     .peek()
-                    .is_some_and(|next| matches!(next.kind, NodeKind::ToolResult(_)));
+                    .is_some_and(|next| matches!(next.payload, NodePayload::ToolResult(_)));
                 if !next_is_tool_result && !pending_batch_nested_blocks.is_empty() {
                     let blocks = std::mem::take(&mut pending_batch_nested_blocks);
                     breakdown.runtime_context = breakdown
@@ -561,7 +563,7 @@ pub(crate) fn build_session_context_impl(
                     },
                 );
             }
-            NodeKind::Compaction(_) => {}
+            NodePayload::Compaction(_) => {}
         }
     }
 
@@ -625,11 +627,7 @@ pub(crate) fn build_session_context_impl(
         prefix_hash: prefix_hash.clone(),
         budget_source: source,
         input_tokens: current_input_tokens,
-        breakdown: rpi_session::ContextTokenBreakdown {
-            system: breakdown.system_total(),
-            tools: breakdown.tools_total(),
-            history: breakdown.history_total(),
-        },
+        breakdown: ContextBreakdownSummary::from(&breakdown),
         pruned_count,
         thinking_stripped_count: transformed.report.thinking_stripped_count,
     };
@@ -676,7 +674,7 @@ struct ProjectedNodeMetrics {
 
 fn build_system_blocks(
     env: &BuildEnvironment<'_>,
-    breakdown: &mut ContextBreakdownView,
+    breakdown: &mut ContextBreakdown,
 ) -> (Vec<SystemBlock>, Vec<SystemBlockView>) {
     if let Some(override_blocks) = env.system_override {
         let mut blocks: Vec<SystemBlock> = override_blocks
@@ -796,20 +794,15 @@ fn build_system_blocks(
     (blocks, views)
 }
 
-/// Returns the deterministic sorting tuple `(ToolOriginKind, group_name, tool_name)` for a tool.
+/// Returns the deterministic sorting tuple `(ToolGroupKey, tool_name)` for a tool.
 #[must_use]
-pub(crate) fn tool_declaration_sort_key(decl: &ToolDeclaration) -> (ToolOriginKind, &str, &str) {
-    let group = match &decl.origin {
-        ToolOrigin::Extension { name } => name.as_str(),
-        ToolOrigin::Mcp { server, .. } => server.as_str(),
-        _ => "",
-    };
-    (decl.origin.origin_kind(), group, decl.name.as_str())
+pub(crate) fn tool_declaration_sort_key(decl: &ToolDeclaration) -> (ToolGroupKey, &str) {
+    (ToolGroupKey::from(&decl.origin), decl.name.as_str())
 }
 
 fn build_tools(
     env: &BuildEnvironment<'_>,
-    breakdown: &mut ContextBreakdownView,
+    breakdown: &mut ContextBreakdown,
 ) -> (Vec<AiTool>, ContextToolsView) {
     let mut sorted: Vec<&ToolDeclaration> = env.frozen.tools.iter().collect();
     sorted.sort_by(|a, b| tool_declaration_sort_key(a).cmp(&tool_declaration_sort_key(b)));
@@ -833,38 +826,28 @@ fn build_tools(
         let tok = estimate_text_tokens(&encoded);
         total_tokens = total_tokens.saturating_add(tok);
 
-        let origin_kind = decl.origin.origin_kind();
-        match origin_kind {
-            ToolOriginKind::Builtin => {
+        let key = ToolGroupKey::from(&decl.origin);
+        match &key {
+            ToolGroupKey::Builtin => {
                 breakdown.tools_builtin = breakdown.tools_builtin.saturating_add(tok);
             }
-            ToolOriginKind::Extension | ToolOriginKind::Dynamic => {
+            ToolGroupKey::Extension { .. } | ToolGroupKey::Dynamic => {
                 breakdown.tools_extension = breakdown.tools_extension.saturating_add(tok);
             }
-            ToolOriginKind::Mcp => {
+            ToolGroupKey::Mcp { .. } => {
                 breakdown.tools_mcp = breakdown.tools_mcp.saturating_add(tok);
             }
         }
 
-        let (server, extension) = match &decl.origin {
-            ToolOrigin::Mcp { server, .. } => (Some(server.clone()), None),
-            ToolOrigin::Extension { name } => (None, Some(name.clone())),
-            _ => (None, None),
-        };
-
         if let Some(last_group) = groups.last_mut()
-            && last_group.origin == origin_kind
-            && last_group.server == server
-            && last_group.extension == extension
+            && last_group.key == key
         {
             last_group.count += 1;
             last_group.tokens = last_group.tokens.saturating_add(tok);
             last_group.names.push(decl.name.clone());
         } else {
             groups.push(ContextToolGroupView {
-                origin: origin_kind,
-                server,
-                extension,
+                key,
                 count: 1,
                 tokens: tok,
                 names: vec![decl.name.clone()],
@@ -1001,10 +984,10 @@ fn build_budget_view(
 
 fn build_node_view(node: &HistoryNode, metrics: ProjectedNodeMetrics) -> ContextNodeView {
     let preview = node.preview();
-    match &node.kind {
-        NodeKind::User(user) => ContextNodeView {
+    match &node.payload {
+        NodePayload::User(user) => ContextNodeView {
             item_id: node.id.clone(),
-            node_kind: TreeNodeKind::User,
+            node_kind: NodeKind::User,
             status: metrics.status,
             tokens: metrics.tokens,
             delivery: Some(user.delivery),
@@ -1019,7 +1002,7 @@ fn build_node_view(node: &HistoryNode, metrics: ProjectedNodeMetrics) -> Context
             original_lines: None,
             artifact_id: None,
         },
-        NodeKind::Assistant(assistant) => {
+        NodePayload::Assistant(assistant) => {
             let tool_calls = assistant
                 .content
                 .iter()
@@ -1030,7 +1013,7 @@ fn build_node_view(node: &HistoryNode, metrics: ProjectedNodeMetrics) -> Context
                 .collect();
             ContextNodeView {
                 item_id: node.id.clone(),
-                node_kind: TreeNodeKind::Assistant,
+                node_kind: NodeKind::Assistant,
                 status: metrics.status,
                 tokens: metrics.tokens,
                 delivery: None,
@@ -1046,9 +1029,9 @@ fn build_node_view(node: &HistoryNode, metrics: ProjectedNodeMetrics) -> Context
                 artifact_id: None,
             }
         }
-        NodeKind::ToolResult(tr) => ContextNodeView {
+        NodePayload::ToolResult(tr) => ContextNodeView {
             item_id: node.id.clone(),
-            node_kind: TreeNodeKind::ToolResult,
+            node_kind: NodeKind::ToolResult,
             status: metrics.status,
             tokens: metrics.tokens,
             delivery: None,
@@ -1056,7 +1039,7 @@ fn build_node_view(node: &HistoryNode, metrics: ProjectedNodeMetrics) -> Context
             thinking_status: None,
             tool_calls: Vec::new(),
             tool_name: Some(tr.tool_name.clone()),
-            origin: Some(tr.origin.origin_kind()),
+            origin: Some(tr.origin.clone()),
             prune_reason: metrics.prune_reason,
             original_tokens: metrics.original_tokens,
             original_bytes: (metrics.status == ContextNodeStatus::Truncated)
@@ -1067,9 +1050,9 @@ fn build_node_view(node: &HistoryNode, metrics: ProjectedNodeMetrics) -> Context
                 .flatten(),
             artifact_id: metrics.artifact_id,
         },
-        NodeKind::Compaction(_) => ContextNodeView {
+        NodePayload::Compaction(_) => ContextNodeView {
             item_id: node.id.clone(),
-            node_kind: TreeNodeKind::Compaction,
+            node_kind: NodeKind::Compaction,
             status: metrics.status,
             tokens: metrics.tokens,
             delivery: None,
@@ -1213,14 +1196,14 @@ fn read_artifact_utf8(
 fn compute_superseding_verbs(effective: &[&HistoryNode]) -> BTreeMap<ItemId, &'static str> {
     let mut verbs = BTreeMap::new();
     for (idx, node) in effective.iter().enumerate() {
-        let NodeKind::ToolResult(tr) = &node.kind else {
+        let NodePayload::ToolResult(tr) = &node.payload else {
             continue;
         };
         let Some(target_path) = tr.target_path.as_deref() else {
             continue;
         };
         for newer in &effective[idx + 1..] {
-            let NodeKind::ToolResult(newer_tr) = &newer.kind else {
+            let NodePayload::ToolResult(newer_tr) = &newer.payload else {
                 continue;
             };
             if newer_tr.is_error || newer_tr.target_path.as_deref() != Some(target_path) {

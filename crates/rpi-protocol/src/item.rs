@@ -1,7 +1,7 @@
 //! Conversation history items and live streaming item deltas.
 
 use crate::{
-    ApprovalId, ApprovalOutcome, ArtifactId, ContentPart, InputDelivery, ItemId, RunId, SessionId,
+    ApprovalId, ApprovalStatus, ArtifactId, ContentPart, InputDelivery, ItemId, RunId, SessionId,
     Timestamp, ToolOrigin,
 };
 use serde::{Deserialize, Serialize};
@@ -157,9 +157,9 @@ pub enum Item {
         /// Approval request identity, when this tool call required confirmation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approval_id: Option<ApprovalId>,
-        /// Final approval outcome, when applicable.
+        /// Final terminal approval status, when applicable.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        approval_outcome: Option<ApprovalOutcome>,
+        approval_outcome: Option<ApprovalStatus>,
         /// UTC creation timestamp.
         created_at: Timestamp,
     },
@@ -279,19 +279,6 @@ impl Item {
             | Self::ToolCall { created_at, .. }
             | Self::Compaction { created_at, .. }
             | Self::Custom { created_at, .. } => created_at,
-        }
-    }
-
-    /// Returns the wire-format `type` tag string for this item variant.
-    #[must_use]
-    pub const fn item_type(&self) -> &'static str {
-        match self {
-            Self::UserMessage { .. } => "user_message",
-            Self::AssistantMessage { .. } => "assistant_message",
-            Self::Reasoning { .. } => "reasoning",
-            Self::ToolCall { .. } => "tool_call",
-            Self::Compaction { .. } => "compaction",
-            Self::Custom { .. } => "custom",
         }
     }
 }

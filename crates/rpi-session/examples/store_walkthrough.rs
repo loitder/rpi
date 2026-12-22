@@ -11,13 +11,12 @@
 //! `cargo run -p rpi-session --example store_walkthrough`
 
 use rpi_protocol::{
-    ExportFormat, GcOptions, InputDelivery, RepairTarget, Run, RunStatus, SessionModelRef,
-    SessionOrigin, SessionStorage, StepFinishReason, StepStatus, StepSummary, Timestamp,
-    TitleSource, Usage,
+    ExportFormat, GcOptions, InputDelivery, ModelRef, RepairTarget, Run, RunStatus, SessionOrigin,
+    SessionStorage, StepFinishReason, StepStatus, StepSummary, Timestamp, TitleSource, Usage,
 };
 use rpi_session::{
     AssistantBlock, AssistantNode, CreateSessionOptions, ExportOptions, ForkOptions, HistoryNode,
-    LogEvent, ModelOrigin, NodeKind, RunAcceptedEvent, SessionListQuery, SessionLog,
+    LogEvent, ModelOrigin, NodePayload, RunAcceptedEvent, SessionListQuery, SessionLog,
     SessionMetadataPatch, SessionStore, StepCompletedEvent, StoredPart, TitleUpdate, UserNode,
     detect_workspace_identity, item_id_for_number,
 };
@@ -40,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cwd,
         workspace: Some(workspace.clone()),
         title: None,
-        model: SessionModelRef {
+        model: ModelRef {
             id: "anthropic/claude-sonnet-4-5".into(),
             provider: Some("anthropic".into()),
         },
@@ -104,7 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             run_id: Some(run_id.clone()),
             step_index: Some(1),
             created_at: now.clone(),
-            kind: NodeKind::User(UserNode {
+            payload: NodePayload::User(UserNode {
                 delivery: InputDelivery::Prompt,
                 input_id: Some(accept.record_seq.to_string()),
                 parts: vec![StoredPart::Text {
@@ -131,7 +130,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             run_id: Some(run_id.clone()),
             step_index: Some(1),
             created_at: now.clone(),
-            kind: NodeKind::Assistant(AssistantNode {
+            payload: NodePayload::Assistant(AssistantNode {
                 origin: ModelOrigin {
                     provider: "anthropic".into(),
                     api: "anthropic-messages".into(),
@@ -185,7 +184,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             current_step_index: None,
             required_action: None,
             output_text: Some(assistant_reply.into()),
-            incomplete_details: None,
+            incomplete_reason: None,
             error: None,
             usage,
             created_at: now.clone(),

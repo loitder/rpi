@@ -15,10 +15,10 @@ use rpi_client::{
 use rpi_protocol::{
     ApprovalDecision, ApprovalReply, CheckoutRequest, CompactSessionRequest, ContextNodeStatus,
     ContextTrigger, CreateSessionRequest, ErrorCode, ExpandSkillRequest, ExportFormat,
-    ForkSessionRequest, GcOptions, Input, OpenSessionRequest, PermissionEffectDto,
-    PermissionModeDto, PermissionsConfigDto, PolicyRuleDto, PruneReason, PruneSessionRequest,
-    RepairTarget, ResyncReason, RunStatus, Sequence, ServerEvent, ServerEventPayload, SessionId,
-    SessionStorage, StartRunRequest, Timestamp, UpdateSessionRequest,
+    ForkSessionRequest, GcOptions, Input, OpenSessionRequest, PermissionEffect, PermissionMode,
+    PermissionsConfig, PolicyRule, PruneReason, PruneSessionRequest, RepairTarget, ResyncReason,
+    RunStatus, Sequence, ServerEvent, ServerEventPayload, SessionId, SessionStorage,
+    StartRunRequest, Timestamp, UpdateSessionRequest,
 };
 use rpi_server::{
     AuthConfig, AuthToken, BoundAddr, HttpServer, ListenAddr, ModelProfile, ModelRegistry,
@@ -251,11 +251,11 @@ async fn run_contract_suite(client: Client, workspace: &Path, expected_local: bo
             cwd: Some(workspace.display().to_string()),
             title: Some("Equivalence Contract".into()),
             persistence: Some(SessionStorage::Persisted),
-            permissions: Some(PermissionsConfigDto {
-                mode: PermissionModeDto::Auto,
-                rules: vec![PolicyRuleDto {
+            permissions: Some(PermissionsConfig {
+                mode: PermissionMode::Auto,
+                rules: vec![PolicyRule {
                     tool: vec!["bash".into()],
-                    ..PolicyRuleDto::new("ask-bash", PermissionEffectDto::Ask)
+                    ..PolicyRule::new("ask-bash", PermissionEffect::Ask)
                 }],
             }),
             ..CreateSessionRequest::default()
@@ -464,7 +464,7 @@ async fn run_contract_suite(client: Client, workspace: &Path, expected_local: bo
             .await
             .expect("session_node");
         assert_eq!(full_node.id, tree_node.id);
-        assert_eq!(full_node.node_kind(), tree_node.kind);
+        assert_eq!(full_node.kind(), tree_node.kind);
     }
 
     // Fork session.

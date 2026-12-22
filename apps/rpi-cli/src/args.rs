@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use rpi_protocol::{ExportFormat, ItemId, PermissionModeDto, ReasoningEffort, SessionKind};
+use rpi_protocol::{ExportFormat, ItemId, PermissionMode, ReasoningEffort, SessionKind};
 use rpi_server::ListenAddr;
 use std::path::PathBuf;
 
@@ -519,7 +519,7 @@ impl From<PermissionModeArg> for rpi_policy::PermissionMode {
     }
 }
 
-impl From<PermissionModeArg> for PermissionModeDto {
+impl From<PermissionModeArg> for PermissionMode {
     fn from(value: PermissionModeArg) -> Self {
         match value {
             PermissionModeArg::ReadOnly => Self::ReadOnly,

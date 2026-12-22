@@ -1,5 +1,5 @@
 import type {
-  ContextBreakdownView,
+  ContextBreakdown,
   ContextBudgetView,
   ContextNodeView,
   ContextToolGroupView,
@@ -140,7 +140,7 @@ export function lookupNodeContext(
 export type FourBlockKey = "system" | "tools" | "runtime" | "messages";
 
 export interface BreakdownEntry {
-  key: keyof ContextBreakdownView;
+  key: keyof ContextBreakdown;
   block: FourBlockKey;
   label: string;
   tokens: number;
@@ -282,7 +282,7 @@ export interface InspectorAnalytics {
   environmentSource: EnvironmentSource | null;
   prefixHash: string | null;
   budget: ContextBudgetView | null;
-  breakdown: ContextBreakdownView | null;
+  breakdown: ContextBreakdown | null;
   systemBlocks: SystemBlockView[];
   toolGroups: ContextToolGroupView[];
   toolsTotalCount: number;
@@ -431,7 +431,7 @@ export function computeInspectorAnalytics(
           ["assistantText", "messages", "助手文本与调用", b.assistantText, BLOCK_COLORS.assistantText],
           ["assistantThinking", "messages", "助手思考块", b.assistantThinking, BLOCK_COLORS.assistantThinking],
           ["toolResults", "messages", "工具结果", b.toolResults, BLOCK_COLORS.toolResults],
-        ] as Array<[keyof ContextBreakdownView, FourBlockKey, string, number, string]>
+        ] as Array<[keyof ContextBreakdown, FourBlockKey, string, number, string]>
       ).map(([key, block, label, tokens, color]) => ({
         key,
         block,

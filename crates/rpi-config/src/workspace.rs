@@ -19,7 +19,7 @@ use rpi_policy::{
     PersistScope, PolicyFile, PolicyLayer, PolicySnapshot, RuleDraft, SandboxConfig, ServerTrust,
     WorkspaceTrust,
 };
-use rpi_protocol::{ReasoningEffort, WorkspaceTrustActionDto};
+use rpi_protocol::{ReasoningEffort, WorkspaceTrustAction};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -399,7 +399,7 @@ impl WorkspaceConfig {
         (decision.to_workspace_trust(), decision.is_known())
     }
 
-    /// Applies a [`WorkspaceTrustActionDto`] to `$RPI_HOME/workspaces.toml` (when persistent) and
+    /// Applies a [`WorkspaceTrustAction`] to `$RPI_HOME/workspaces.toml` (when persistent) and
     /// returns the resulting effective [`WorkspaceTrust`].
     ///
     /// # Errors
@@ -407,28 +407,28 @@ impl WorkspaceConfig {
     pub fn update_trust(
         &self,
         cwd: &Path,
-        action: WorkspaceTrustActionDto,
+        action: WorkspaceTrustAction,
     ) -> Result<WorkspaceTrust, ConfigError> {
         match action {
-            WorkspaceTrustActionDto::Trust => {
+            WorkspaceTrustAction::Trust => {
                 if let Some(store) = &self.workspace_store {
                     store.set_trusted(cwd, WorkspaceTrust::Trusted)?;
                 }
                 Ok(WorkspaceTrust::Trusted)
             }
-            WorkspaceTrustActionDto::TrustParent => {
+            WorkspaceTrustAction::TrustParent => {
                 if let Some(store) = &self.workspace_store {
                     store.trust_parent(cwd)?;
                 }
                 Ok(WorkspaceTrust::Trusted)
             }
-            WorkspaceTrustActionDto::Untrust => {
+            WorkspaceTrustAction::Untrust => {
                 if let Some(store) = &self.workspace_store {
                     store.set_trusted(cwd, WorkspaceTrust::Untrusted)?;
                 }
                 Ok(WorkspaceTrust::Untrusted)
             }
-            WorkspaceTrustActionDto::SessionUntrusted => Ok(WorkspaceTrust::Untrusted),
+            WorkspaceTrustAction::SessionUntrusted => Ok(WorkspaceTrust::Untrusted),
         }
     }
 
@@ -834,7 +834,7 @@ enabled = false
         assert!(!ws.join(".rpi/config.local.toml").exists());
 
         let new_trust = ws_cfg
-            .update_trust(&ws, WorkspaceTrustActionDto::Trust)
+            .update_trust(&ws, WorkspaceTrustAction::Trust)
             .unwrap();
         assert_eq!(new_trust, WorkspaceTrust::Trusted);
 

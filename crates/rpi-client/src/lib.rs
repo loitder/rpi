@@ -42,12 +42,12 @@ use rpi_protocol::{
     CheckoutResponse, ClearInputsResponse, CloseSessionResponse, CompactSessionRequest,
     CompactSessionResponse, CreateSessionRequest, DeleteSessionResponse, EnqueueInputRequest,
     EnqueueInputResponse, ExpandSkillRequest, ExpandSkillResponse, ExportedSession,
-    ForkSessionRequest, GcOptions, GcReport, HealthResponse, HistoryNode, Item, ItemId, ListPage,
-    ModelInfo, OpenSessionRequest, OpenSessionResponse, PruneSessionRequest, PruneSessionResponse,
+    ForkSessionRequest, GcOptions, GcReport, HealthResponse, Item, ItemId, ListPage, ModelInfo,
+    OpenSessionRequest, OpenSessionResponse, PruneSessionRequest, PruneSessionResponse,
     PublicConfig, ReadyResponse, RepairReport, RepairTarget, ResolveSessionPrefixResponse,
     RevokeGrantResponse, Run, RunId, ServerEvent, ServerInfo, Session, SessionContextView,
     SessionId, SessionPermissionsView, SessionResources, SessionTreeView, StartRunRequest,
-    StepSummary, UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    StepSummary, UpdateSessionPermissionsRequest, UpdateSessionRequest, node::HistoryNode,
 };
 use std::{fmt, future::Future, pin::Pin, sync::Arc};
 

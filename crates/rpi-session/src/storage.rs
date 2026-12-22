@@ -6,8 +6,8 @@ use crate::{
     record::{LogRecord, SCHEMA_VERSION},
 };
 use rpi_protocol::{
-    Sequence, SessionId, SessionModelRef, SessionOrigin, SessionStatus, Timestamp, TitleSource,
-    Usage, WorkspaceIdentity,
+    ModelRef, Sequence, SessionId, SessionOrigin, SessionStatus, Timestamp, TitleSource, Usage,
+    WorkspaceIdentity,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -51,7 +51,7 @@ pub struct SessionMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_source: Option<TitleSource>,
     /// Configured model reference.
-    pub model: SessionModelRef,
+    pub model: ModelRef,
     /// Persisted inferred status (`idle`, `busy`, or `requires_action`).
     pub status: SessionStatus,
     /// Total number of accepted runs.

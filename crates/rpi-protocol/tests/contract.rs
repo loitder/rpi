@@ -1,29 +1,30 @@
 //! Wire contract and OpenAPI 3.1 schema tests for `rpi-protocol`.
 
-use rpi_protocol::EnvironmentSource;
+use rpi_protocol::node::NodeKind;
 use rpi_protocol::{
-    ApiErrorBody, ApiErrorEnvelope, ApprovalDecision, ApprovalId, ApprovalKind, ApprovalOutcome,
-    ApprovalReply, ApprovalRequest, ApprovalScope, ApprovalStatus, ApprovalStatusFilter,
-    ArchivedFilter, ArtifactId, ArtifactLinesPage, BudgetSource, CheckoutRequest, CheckoutResponse,
+    ApiErrorBody, ApiErrorEnvelope, ApprovalDecision, ApprovalId, ApprovalKind, ApprovalReply,
+    ApprovalRequest, ApprovalScope, ApprovalStatus, ApprovalStatusFilter, ArchivedFilter,
+    ArtifactId, ArtifactLinesPage, BudgetSource, CheckoutRequest, CheckoutResponse,
     ClearInputsResponse, CloseSessionRequest, CloseSessionResponse, CompactSessionRequest,
-    CompactSessionResponse, ContentPart, ContextBreakdownView, ContextBudgetView,
-    ContextNodeStatus, ContextNodeView, ContextToolGroupView, ContextToolsView, ContextTrigger,
-    CreateSessionRequest, EnqueueInputRequest, EnqueueInputResponse, ErrorCode, ErrorType,
-    EventEnvelope, ExpandSkillRequest, ExpandSkillResponse, ExportFormat, ExportedSession,
-    ForkSessionRequest, GcOptions, GcReport, HealthResponse, IncompleteDetails, IncompleteReason,
-    Input, InputDelivery, Item, ItemDelta, ItemId, ItemStatus, ListMeta, ListPage, MessagePhase,
-    ModelCapabilitiesDto, ModelInfo, ModelOptionsPatch, OpenSessionRequest, OpenSessionResponse,
-    PageQuery, ParseIdError, ParseSequenceError, ParseTimestampError, PermissionEffectDto,
-    PermissionModeDto, PermissionsConfigDto, PolicyRuleDto, PruneReason, PruneSessionRequest,
-    PruneSessionResponse, PublicConfig, ReadyResponse, ReasoningEffort, RecoverySummary,
-    RepairReport, RepairTarget, RequiredAction, ResolveSessionPrefixResponse, ResourceEntry,
-    ResyncReason, RiskLevelDto, Run, RunId, RunStatus, Sequence, ServerEvent, ServerEventPayload,
-    ServerInfo, Session, SessionCloseReason, SessionContextView, SessionId, SessionKind,
-    SessionModelRef, SessionOrigin, SessionResources, SessionScopeFilter, SessionStatus,
-    SessionStorage, SessionTreeNode, SessionTreeView, SortOrder, StartRunRequest,
-    StepCacheStatsView, StepFinishReason, StepStatus, StepSummary, SystemBlockKind,
-    SystemBlockView, ThinkingStatus, Timestamp, TitleSource, ToolDeclaration, ToolOrigin,
-    ToolOriginKind, TreeNodeKind, UpdateSessionRequest, Usage, WorkspaceIdentity,
+    CompactSessionResponse, ContentPart, ContextBreakdown, ContextBreakdownSummary,
+    ContextBudgetView, ContextNodeStatus, ContextNodeView, ContextToolGroupView, ContextToolsView,
+    ContextTrigger, CorruptSessionRecord, CreateSessionRequest, EffectiveRule, EnqueueInputRequest,
+    EnqueueInputResponse, EnvironmentSource, ErrorCode, ErrorType, ExpandSkillRequest,
+    ExpandSkillResponse, ExportFormat, ExportedSession, ForkSessionRequest, GcOptions, GcReport,
+    HealthResponse, IncompleteReason, Input, InputDelivery, Item, ItemDelta, ItemId, ItemStatus,
+    ListMeta, ListPage, MessagePhase, ModelCapabilities, ModelInfo, ModelOptionsPatch, ModelRef,
+    OpenSessionRequest, OpenSessionResponse, ParseIdError, ParseSequenceError, ParseTimestampError,
+    PermissionEffect, PermissionMode, PermissionsConfig, PolicyRule, PolicyTier, PruneReason,
+    PruneSessionRequest, PruneSessionResponse, PublicConfig, ReadyResponse, ReasoningEffort,
+    RecoverySummary, RepairReport, RepairTarget, RepoPolicySummary, RequiredAction,
+    ResolveSessionPrefixResponse, ResyncReason, RiskLevel, Run, RunId, RunStatus, SandboxMode,
+    Sequence, ServerEvent, ServerEventPayload, ServerInfo, Session, SessionCloseReason,
+    SessionContextView, SessionGrant, SessionId, SessionKind, SessionOrigin,
+    SessionPermissionsView, SessionResources, SessionScopeFilter, SessionStatus, SessionStorage,
+    SessionTreeNode, SessionTreeView, SkillRef, SortOrder, StartRunRequest, StepCacheStatsView,
+    StepFinishReason, StepStatus, StepSummary, SystemBlockKind, SystemBlockView, ThinkingStatus,
+    Timestamp, TitleSource, ToolDeclaration, ToolGroupKey, ToolOrigin, TruncatedTailRecord,
+    UpdateSessionRequest, Usage, WorkspaceIdentity, WorkspaceTrust, WorkspaceTrustAction,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -115,7 +116,7 @@ fn sample_session() -> Session {
         loaded: true,
         storage: SessionStorage::Persisted,
         status: SessionStatus::RequiresAction,
-        model: SessionModelRef {
+        model: ModelRef {
             id: "claude-sonnet-4".into(),
             provider: Some("anthropic".into()),
         },
@@ -147,7 +148,7 @@ fn sample_run() -> Run {
             approvals: vec![sample_approval()],
         }),
         output_text: None,
-        incomplete_details: None,
+        incomplete_reason: None,
         error: None,
         usage: sample_usage(),
         created_at: ts(),
@@ -483,9 +484,7 @@ fn core_models_round_trip_with_exact_camel_and_snake_case_keys() {
     // Run
     let mut run = sample_run();
     run.status = RunStatus::Incomplete;
-    run.incomplete_details = Some(IncompleteDetails {
-        reason: IncompleteReason::MaxSteps,
-    });
+    run.incomplete_reason = Some(IncompleteReason::MaxSteps);
     run.output_text = Some("partial answer".into());
     run.completed_at = Some(ts());
     assert!(run.status.is_terminal());
@@ -499,7 +498,7 @@ fn core_models_round_trip_with_exact_camel_and_snake_case_keys() {
     assert_eq!(run_json["currentStepIndex"], 1);
     assert_eq!(run_json["requiredAction"]["type"], "approvals");
     assert_eq!(run_json["outputText"], "partial answer");
-    assert_eq!(run_json["incompleteDetails"]["reason"], "max_steps");
+    assert_eq!(run_json["incompleteReason"], "max_steps");
     assert_eq!(run_json["createdAt"], "2026-12-15T10:00:00.000Z");
     assert_eq!(run_json["startedAt"], "2026-12-15T10:00:00.000Z");
     assert_eq!(run_json["completedAt"], "2026-12-15T10:00:00.000Z");
@@ -625,7 +624,7 @@ fn all_six_item_variants_and_four_deltas_match_wire_contract() {
             metadata: Some(tool_meta),
             is_error: Some(false),
             approval_id: Some(apr_id()),
-            approval_outcome: Some(ApprovalOutcome::Allowed),
+            approval_outcome: Some(ApprovalStatus::Allowed),
             created_at: ts(),
         },
         Item::Compaction {
@@ -658,7 +657,6 @@ fn all_six_item_variants_and_four_deltas_match_wire_contract() {
     ];
 
     for (item, expected_type) in items.iter().zip(expected_types) {
-        assert_eq!(item.item_type(), expected_type);
         assert_eq!(item.session_id(), &ses_id());
         let val = serde_json::to_value(item).unwrap();
         assert_eq!(val["type"], expected_type);
@@ -877,7 +875,7 @@ fn all_seventeen_server_events_flatten_envelope_and_match_sse_names() {
     assert_eq!(payloads.len(), 17);
 
     for (idx, (expected_name, payload)) in payloads.into_iter().enumerate() {
-        let event: EventEnvelope = ServerEvent::new(
+        let event = ServerEvent::new(
             format!("evt_{idx}"),
             ts(),
             ses_id(),
@@ -1155,11 +1153,10 @@ fn error_codes_cover_all_design_codes_and_envelope_round_trips() {
     ];
 
     assert_eq!(cases.len(), 34);
-    for (code, wire, err_type, status, retryable) in cases {
+    for (code, wire, err_type, _status, retryable) in cases {
         assert_eq!(code.as_str(), wire);
         assert_eq!(wire.parse::<ErrorCode>().unwrap(), code);
         assert_eq!(code.error_type(), err_type);
-        assert_eq!(code.default_http_status(), status);
         assert_eq!(code.default_retryable(), retryable);
         assert_eq!(
             serde_json::to_value(code).unwrap(),
@@ -1169,11 +1166,11 @@ fn error_codes_cover_all_design_codes_and_envelope_round_trips() {
 
     let mut details = serde_json::Map::new();
     details.insert("activeRunId".into(), json!("run_01"));
-    let envelope = ApiErrorBody::new(ErrorCode::SessionBusy, "session already has an active run")
+    let mut body = ApiErrorBody::new(ErrorCode::SessionBusy, "session already has an active run")
         .with_param("sessionId")
-        .with_request_id("req_123")
-        .with_details(details)
-        .into_envelope();
+        .with_details(details);
+    body.request_id = Some("req_123".into());
+    let envelope = body.into_envelope();
     assert_eq!(envelope.error.known_code(), Some(ErrorCode::SessionBusy));
 
     let env_json = serde_json::to_value(&envelope).unwrap();
@@ -1223,12 +1220,12 @@ fn api_dtos_tree_and_resources_round_trip_in_camel_case() {
             max_tokens: Some(4096),
             reasoning: Some(ReasoningEffort::High),
         }),
-        permissions: Some(PermissionsConfigDto {
-            mode: PermissionModeDto::Auto,
-            rules: vec![PolicyRuleDto {
+        permissions: Some(PermissionsConfig {
+            mode: PermissionMode::Auto,
+            rules: vec![PolicyRule {
                 tool: vec!["file_read".into()],
                 external_directory: Some(false),
-                ..PolicyRuleDto::new("allow-read", PermissionEffectDto::Allow)
+                ..PolicyRule::new("allow-read", PermissionEffect::Allow)
             }],
         }),
         approval_timeout_ms: Some(30_000),
@@ -1293,7 +1290,7 @@ fn api_dtos_tree_and_resources_round_trip_in_camel_case() {
         default_cwd: "/workspace/rpi".into(),
         allowed_roots: vec!["/workspace".into()],
         default_model_id: Some("claude-sonnet-4".into()),
-        permissions_ceiling: PermissionsConfigDto::default(),
+        permissions_ceiling: PermissionsConfig::default(),
         allow_full_access: false,
         builtin_tools: vec!["read".into(), "bash".into()],
         default_max_steps: 32,
@@ -1308,7 +1305,7 @@ fn api_dtos_tree_and_resources_round_trip_in_camel_case() {
         is_default: true,
         context_window: Some(200_000),
         max_output_tokens: Some(8_192),
-        capabilities: ModelCapabilitiesDto {
+        capabilities: ModelCapabilities {
             image_input: true,
             reasoning: true,
             tool_calling: true,
@@ -1342,7 +1339,7 @@ fn api_dtos_tree_and_resources_round_trip_in_camel_case() {
         nodes: vec![SessionTreeNode {
             id: item_id(),
             parent_id: None,
-            kind: TreeNodeKind::User,
+            kind: NodeKind::User,
             run_id: Some(run_id()),
             step_index: Some(1),
             on_active_path: true,
@@ -1353,7 +1350,7 @@ fn api_dtos_tree_and_resources_round_trip_in_camel_case() {
     };
     let resources = SessionResources {
         instructions: vec!["/workspace/rpi/AGENTS.md".into()],
-        skills: vec![ResourceEntry {
+        skills: vec![SkillRef {
             name: "rpi-rust-style".into(),
             path: "/workspace/rpi/.agents/skills/rpi-rust-style/SKILL.md".into(),
             description: Some("Rust style rules".into()),
@@ -1535,27 +1532,35 @@ fn api_dtos_tree_and_resources_round_trip_in_camel_case() {
 
 #[test]
 fn session_context_view_known_and_unknown_windows_breakdown_and_prune_dtos_match_wire_contract() {
-    // Verify ToolOrigin::origin_kind() and deterministic ToolOriginKind ordering
-    let builtin = ToolOrigin::Builtin.origin_kind();
-    let extension = ToolOrigin::Extension {
+    // Verify deterministic ToolGroupKey ordering
+    let builtin = ToolGroupKey::from(&ToolOrigin::Builtin);
+    let extension = ToolGroupKey::from(&ToolOrigin::Extension {
         name: "lint".into(),
-    }
-    .origin_kind();
-    let mcp = ToolOrigin::Mcp {
+    });
+    let mcp = ToolGroupKey::from(&ToolOrigin::Mcp {
         server: "github".into(),
         tool: "get_issue".into(),
         connection: "c1".into(),
-    }
-    .origin_kind();
-    let dynamic = ToolOrigin::Dynamic.origin_kind();
-    assert_eq!(builtin, ToolOriginKind::Builtin);
-    assert_eq!(extension, ToolOriginKind::Extension);
-    assert_eq!(mcp, ToolOriginKind::Mcp);
-    assert_eq!(dynamic, ToolOriginKind::Dynamic);
+    });
+    let dynamic = ToolGroupKey::from(&ToolOrigin::Dynamic);
+    assert_eq!(builtin, ToolGroupKey::Builtin);
+    assert_eq!(
+        extension,
+        ToolGroupKey::Extension {
+            extension: "lint".into()
+        }
+    );
+    assert_eq!(
+        mcp,
+        ToolGroupKey::Mcp {
+            server: "github".into()
+        }
+    );
+    assert_eq!(dynamic, ToolGroupKey::Dynamic);
     assert!(builtin < extension && extension < mcp && mcp < dynamic);
 
     // Known 200k window matching 01-context-design.md Example 5 wire JSON
-    let breakdown = ContextBreakdownView {
+    let breakdown = ContextBreakdown {
         system_base: 420,
         instructions: 1430,
         skills_catalog: 380,
@@ -1634,9 +1639,7 @@ fn session_context_view_known_and_unknown_windows_breakdown_and_prune_dtos_match
             cache_breakpoint: true,
             groups: vec![
                 ContextToolGroupView {
-                    origin: ToolOriginKind::Builtin,
-                    server: None,
-                    extension: None,
+                    key: ToolGroupKey::Builtin,
                     count: 7,
                     tokens: 2100,
                     names: vec![
@@ -1650,9 +1653,9 @@ fn session_context_view_known_and_unknown_windows_breakdown_and_prune_dtos_match
                     ],
                 },
                 ContextToolGroupView {
-                    origin: ToolOriginKind::Mcp,
-                    server: Some("github".into()),
-                    extension: None,
+                    key: ToolGroupKey::Mcp {
+                        server: "github".into(),
+                    },
                     count: 6,
                     tokens: 1850,
                     names: vec!["mcp__github__get_issue".into()],
@@ -1663,7 +1666,7 @@ fn session_context_view_known_and_unknown_windows_breakdown_and_prune_dtos_match
         nodes: vec![
             ContextNodeView {
                 item_id: ItemId::from_suffix("0001").unwrap(),
-                node_kind: TreeNodeKind::User,
+                node_kind: NodeKind::User,
                 status: ContextNodeStatus::Full,
                 tokens: 42,
                 delivery: Some(InputDelivery::Prompt),
@@ -1680,7 +1683,7 @@ fn session_context_view_known_and_unknown_windows_breakdown_and_prune_dtos_match
             },
             ContextNodeView {
                 item_id: ItemId::from_suffix("0002").unwrap(),
-                node_kind: TreeNodeKind::Assistant,
+                node_kind: NodeKind::Assistant,
                 status: ContextNodeStatus::Full,
                 tokens: 680,
                 delivery: None,
@@ -1697,7 +1700,7 @@ fn session_context_view_known_and_unknown_windows_breakdown_and_prune_dtos_match
             },
             ContextNodeView {
                 item_id: ItemId::from_suffix("0003").unwrap(),
-                node_kind: TreeNodeKind::ToolResult,
+                node_kind: NodeKind::ToolResult,
                 status: ContextNodeStatus::Pruned,
                 tokens: 36,
                 delivery: None,
@@ -1705,7 +1708,7 @@ fn session_context_view_known_and_unknown_windows_breakdown_and_prune_dtos_match
                 thinking_status: None,
                 tool_calls: Vec::new(),
                 tool_name: Some("read".into()),
-                origin: Some(ToolOriginKind::Builtin),
+                origin: Some(ToolOrigin::Builtin),
                 prune_reason: Some(PruneReason::Superseded),
                 original_tokens: Some(4236),
                 original_bytes: None,
@@ -1714,7 +1717,7 @@ fn session_context_view_known_and_unknown_windows_breakdown_and_prune_dtos_match
             },
             ContextNodeView {
                 item_id: ItemId::from_suffix("0018").unwrap(),
-                node_kind: TreeNodeKind::ToolResult,
+                node_kind: NodeKind::ToolResult,
                 status: ContextNodeStatus::Truncated,
                 tokens: 3200,
                 delivery: None,
@@ -1722,7 +1725,7 @@ fn session_context_view_known_and_unknown_windows_breakdown_and_prune_dtos_match
                 thinking_status: None,
                 tool_calls: Vec::new(),
                 tool_name: Some("bash".into()),
-                origin: Some(ToolOriginKind::Builtin),
+                origin: Some(ToolOrigin::Builtin),
                 prune_reason: None,
                 original_tokens: None,
                 original_bytes: Some(121_240),
@@ -1779,7 +1782,7 @@ fn session_context_view_known_and_unknown_windows_breakdown_and_prune_dtos_match
             compact_at_tokens: None,
             last_step_cache: None,
         },
-        breakdown: ContextBreakdownView::default(),
+        breakdown: ContextBreakdown::default(),
         system: Vec::new(),
         tools: ContextToolsView {
             total_count: 0,
@@ -1879,7 +1882,6 @@ fn openapi_feature_generates_valid_openapi_3_1_document_for_all_types() {
         Usage,
         SortOrder,
         ListMeta,
-        PageQuery,
         ListPage<Session>,
         ListPage<Run>,
         ListPage<StepSummary>,
@@ -1893,17 +1895,16 @@ fn openapi_feature_generates_valid_openapi_3_1_document_for_all_types() {
         TitleSource,
         SessionStorage,
         ContextTrigger,
-        TreeNodeKind,
-        SessionModelRef,
+        NodeKind,
+        ModelRef,
         Session,
         SessionTreeNode,
         SessionTreeView,
-        ResourceEntry,
+        SkillRef,
         ToolDeclaration,
         SessionResources,
         RunStatus,
         IncompleteReason,
-        IncompleteDetails,
         RequiredAction,
         Run,
         StepStatus,
@@ -1916,12 +1917,11 @@ fn openapi_feature_generates_valid_openapi_3_1_document_for_all_types() {
         ToolOrigin,
         ApprovalKind,
         ApprovalDecision,
-        ApprovalOutcome,
         ApprovalStatus,
         ApprovalScope,
         ApprovalRequest,
         ApprovalReply,
-        RiskLevelDto,
+        RiskLevel,
         ResyncReason,
         SessionCloseReason,
         ServerEvent,
@@ -1930,16 +1930,24 @@ fn openapi_feature_generates_valid_openapi_3_1_document_for_all_types() {
         ReadyResponse,
         ServerInfo,
         PublicConfig,
-        ModelCapabilitiesDto,
+        ModelCapabilities,
         ModelInfo,
         SessionScopeFilter,
         ArchivedFilter,
         ReasoningEffort,
         ModelOptionsPatch,
-        PermissionModeDto,
-        PermissionEffectDto,
-        PolicyRuleDto,
-        PermissionsConfigDto,
+        PermissionMode,
+        PermissionEffect,
+        SandboxMode,
+        WorkspaceTrust,
+        PolicyTier,
+        PolicyRule,
+        PermissionsConfig,
+        EffectiveRule,
+        SessionGrant,
+        RepoPolicySummary,
+        SessionPermissionsView,
+        WorkspaceTrustAction,
         CreateSessionRequest,
         UpdateSessionRequest,
         OpenSessionRequest,
@@ -1966,14 +1974,17 @@ fn openapi_feature_generates_valid_openapi_3_1_document_for_all_types() {
         GcOptions,
         GcReport,
         RepairTarget,
+        TruncatedTailRecord,
+        CorruptSessionRecord,
         RepairReport,
         BudgetSource,
         PruneReason,
-        ToolOriginKind,
+        ToolGroupKey,
         SessionContextView,
         ContextBudgetView,
         StepCacheStatsView,
-        ContextBreakdownView,
+        ContextBreakdown,
+        ContextBreakdownSummary,
         SystemBlockKind,
         SystemBlockView,
         ContextToolsView,
@@ -2030,7 +2041,7 @@ fn openapi_feature_generates_valid_openapi_3_1_document_for_all_types() {
         "StartRunRequest",
         "SessionContextView",
         "ContextBudgetView",
-        "ContextBreakdownView",
+        "ContextBreakdown",
         "PruneSessionRequest",
         "PruneSessionResponse",
     ] {

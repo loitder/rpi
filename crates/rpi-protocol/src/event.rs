@@ -36,9 +36,6 @@ pub enum SessionCloseReason {
     Faulted,
 }
 
-/// Alias for [`ServerEvent`], representing the self-contained SSE event envelope.
-pub type EventEnvelope = ServerEvent;
-
 /// Self-contained SSE event frame flattening common envelope metadata with [`ServerEventPayload`].
 ///
 /// Serializes with flat top-level fields: `type`, `eventId`, `timestamp`, `sessionId`, `eventSeq`,

@@ -29,11 +29,11 @@ use rpi_ai::{
     canonicalize_json_value,
 };
 use rpi_protocol::{
-    ArtifactId, ContextBreakdownView, ContextTrigger, ItemId, PruneReason, Timestamp, ToolOrigin,
+    ArtifactId, ContextBreakdown, ContextTrigger, ItemId, PruneReason, Timestamp, ToolOrigin,
 };
 use rpi_session::{
     ArtifactStore, AssistantBlock, CompactionNode, DiscoveredInstruction, FrozenEnvironment,
-    HistoryNode, NodeKind, PruneTarget, SessionState, StoredPart, ToolResultNode, WorkingSet,
+    HistoryNode, NodePayload, PruneTarget, SessionState, StoredPart, ToolResultNode, WorkingSet,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -793,18 +793,18 @@ fn discover_nested_agents_md(
 pub(crate) fn active_window_nested_paths(state: &SessionState) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
     for node in state.effective_active_nodes() {
-        match &node.kind {
-            NodeKind::Compaction(c) => {
+        match &node.payload {
+            NodePayload::Compaction(c) => {
                 for p in &c.working_set.nested_instructions {
                     paths.insert(p.clone());
                 }
             }
-            NodeKind::ToolResult(tr) => {
+            NodePayload::ToolResult(tr) => {
                 for d in &tr.discovered_instructions {
                     paths.insert(d.path.clone());
                 }
             }
-            NodeKind::User(_) | NodeKind::Assistant(_) => {}
+            NodePayload::User(_) | NodePayload::Assistant(_) => {}
         }
     }
     paths
@@ -923,7 +923,10 @@ pub(crate) fn evaluate_prune(
     // Collect distinct chronological step keys `(run_id, step_index)` along `effective`.
     let mut step_keys: Vec<(Option<rpi_protocol::RunId>, Option<usize>)> = Vec::new();
     for node in &effective {
-        if matches!(node.kind, NodeKind::Assistant(_) | NodeKind::ToolResult(_)) {
+        if matches!(
+            node.payload,
+            NodePayload::Assistant(_) | NodePayload::ToolResult(_)
+        ) {
             let key = (node.run_id.clone(), node.step_index);
             if step_keys.last() != Some(&key) {
                 step_keys.push(key);
@@ -936,7 +939,7 @@ pub(crate) fn evaluate_prune(
     // Map call_id -> ToolCall arguments for identical-query / covering-read detection.
     let mut call_args_by_id: BTreeMap<&str, &Value> = BTreeMap::new();
     for node in &effective {
-        if let NodeKind::Assistant(assistant) = &node.kind {
+        if let NodePayload::Assistant(assistant) = &node.payload {
             for block in &assistant.content {
                 if let AssistantBlock::ToolCall { id, arguments, .. } = block {
                     call_args_by_id.insert(id.as_str(), arguments);
@@ -957,7 +960,7 @@ pub(crate) fn evaluate_prune(
     let mut tier2: Vec<Candidate<'_>> = Vec::new();
 
     for (idx, node) in effective.iter().enumerate() {
-        let NodeKind::ToolResult(tr) = &node.kind else {
+        let NodePayload::ToolResult(tr) = &node.payload else {
             continue;
         };
         let step_key = (node.run_id.clone(), node.step_index);
@@ -1133,7 +1136,7 @@ fn is_superseded_tool_result(
 ) -> bool {
     let older_args = call_args_by_id.get(tr.call_id.as_str()).copied();
     for newer_node in &effective[idx + 1..] {
-        let NodeKind::ToolResult(newer) = &newer_node.kind else {
+        let NodePayload::ToolResult(newer) = &newer_node.payload else {
             continue;
         };
         if newer.is_error {
@@ -1266,8 +1269,8 @@ pub(crate) fn plan_compaction(
     };
 
     let folded_slice = &effective[..retained_idx];
-    let previous_compaction = folded_slice.first().and_then(|first| match &first.kind {
-        NodeKind::Compaction(c) => Some(c),
+    let previous_compaction = folded_slice.first().and_then(|first| match &first.payload {
+        NodePayload::Compaction(c) => Some(c),
         _ => None,
     });
     let previous_summary = previous_compaction.map(|c| c.summary.clone());
@@ -1345,7 +1348,7 @@ fn select_compaction_boundary(
                     "retained_from node is outside active context".into(),
                 ))
             })?;
-        let is_split_run = matches!(effective[retained_idx].kind, NodeKind::Assistant(_));
+        let is_split_run = matches!(effective[retained_idx].payload, NodePayload::Assistant(_));
         return Ok(Some((
             summarized_through,
             retained_from,
@@ -1355,8 +1358,8 @@ fn select_compaction_boundary(
     }
 
     let min_idx = if matches!(
-        effective.first().map(|n| &n.kind),
-        Some(NodeKind::Compaction(_))
+        effective.first().map(|n| &n.payload),
+        Some(NodePayload::Compaction(_))
     ) {
         2
     } else {
@@ -1373,22 +1376,25 @@ fn select_compaction_boundary(
     for (idx, node) in effective.iter().enumerate() {
         if idx >= min_idx
             && open_calls == 0
-            && matches!(node.kind, NodeKind::User(_) | NodeKind::Assistant(_))
+            && matches!(
+                node.payload,
+                NodePayload::User(_) | NodePayload::Assistant(_)
+            )
         {
             valid_indices.push(idx);
         }
-        match &node.kind {
-            NodeKind::Assistant(a) => {
+        match &node.payload {
+            NodePayload::Assistant(a) => {
                 open_calls += a
                     .content
                     .iter()
                     .filter(|b| matches!(b, AssistantBlock::ToolCall { .. }))
                     .count();
             }
-            NodeKind::ToolResult(_) => {
+            NodePayload::ToolResult(_) => {
                 open_calls = open_calls.saturating_sub(1);
             }
-            NodeKind::User(_) | NodeKind::Compaction(_) => {}
+            NodePayload::User(_) | NodePayload::Compaction(_) => {}
         }
     }
 
@@ -1408,13 +1414,13 @@ fn select_compaction_boundary(
         .iter()
         .copied()
         .find(|&idx| {
-            matches!(effective[idx].kind, NodeKind::User(_))
+            matches!(effective[idx].payload, NodePayload::User(_))
                 && tail_tokens_at(idx) <= compact_keep_tokens
         })
         // Priority 2: Earliest valid `Assistant` node within `compact_keep_tokens` (`Split-Run`).
         .or_else(|| {
             valid_indices.iter().copied().find(|&idx| {
-                matches!(effective[idx].kind, NodeKind::Assistant(_))
+                matches!(effective[idx].payload, NodePayload::Assistant(_))
                     && tail_tokens_at(idx) <= compact_keep_tokens
             })
         })
@@ -1426,7 +1432,7 @@ fn select_compaction_boundary(
     };
     let summarized_through = effective[retained_idx - 1].id.clone();
     let retained_from = effective[retained_idx].id.clone();
-    let is_split_run = matches!(effective[retained_idx].kind, NodeKind::Assistant(_));
+    let is_split_run = matches!(effective[retained_idx].payload, NodePayload::Assistant(_));
     Ok(Some((
         summarized_through,
         retained_from,
@@ -1456,8 +1462,8 @@ fn extract_working_set(
 
     // Scan newest -> oldest across newly folded nodes.
     for node in folded_slice.iter().rev() {
-        match &node.kind {
-            NodeKind::ToolResult(tr) => {
+        match &node.payload {
+            NodePayload::ToolResult(tr) => {
                 for disc in tr.discovered_instructions.iter().rev() {
                     push_unique(&mut nested_instructions, disc.path.clone(), None);
                 }
@@ -1489,7 +1495,7 @@ fn extract_working_set(
                     }
                 }
             }
-            NodeKind::User(user) => {
+            NodePayload::User(user) => {
                 if let Some(skill) = &user.skill {
                     push_unique(&mut active_skills, skill.name.clone(), None);
                 }
@@ -1502,7 +1508,7 @@ fn extract_working_set(
                     }
                 }
             }
-            NodeKind::Assistant(_) | NodeKind::Compaction(_) => {}
+            NodePayload::Assistant(_) | NodePayload::Compaction(_) => {}
         }
     }
 
@@ -1556,7 +1562,7 @@ fn extract_split_run_user_prompt(
 ) -> Option<String> {
     let retained_run_id = effective[retained_idx].run_id.as_ref();
     effective[..retained_idx].iter().rev().find_map(|node| {
-        let NodeKind::User(user) = &node.kind else {
+        let NodePayload::User(user) = &node.payload else {
             return None;
         };
         if retained_run_id.is_some() && node.run_id.as_ref() != retained_run_id {
@@ -1589,19 +1595,19 @@ fn slice_fast_path_prefix(
     let mut expected_tool_results = 0_usize;
     let mut expected_users = 0_usize;
     for (i, node) in retained_slice.iter().enumerate() {
-        match &node.kind {
-            NodeKind::User(_) => expected_users += 1,
-            NodeKind::ToolResult(tr) => {
+        match &node.payload {
+            NodePayload::User(_) => expected_users += 1,
+            NodePayload::ToolResult(tr) => {
                 expected_tool_results += 1;
                 let batch_closes = !retained_slice
                     .get(i + 1)
-                    .is_some_and(|next| matches!(next.kind, NodeKind::ToolResult(_)));
+                    .is_some_and(|next| matches!(next.payload, NodePayload::ToolResult(_)));
                 if batch_closes && !tr.discovered_instructions.is_empty() {
                     // May have emitted a trailing nested_instructions user message; fall back to
                     // conservative match below if message count diverges.
                 }
             }
-            NodeKind::Assistant(_) | NodeKind::Compaction(_) => {}
+            NodePayload::Assistant(_) | NodePayload::Compaction(_) => {}
         }
     }
 
@@ -1626,11 +1632,11 @@ fn slice_fast_path_prefix(
             Message::Assistant(_) => {}
         }
     }
-    // If `retained_slice[0]` is `NodeKind::Assistant(_)` (`Split-Run`), step back across that
+    // If `retained_slice[0]` is `NodePayload::Assistant(_)` (`Split-Run`), step back across that
     // assistant message as well so `msgs[..cutoff_msg_idx]` ends cleanly on a completed step!
     if matches!(
-        retained_slice.first().map(|n| &n.kind),
-        Some(NodeKind::Assistant(_))
+        retained_slice.first().map(|n| &n.payload),
+        Some(NodePayload::Assistant(_))
     ) && cutoff_msg_idx > 0
         && matches!(msgs.get(cutoff_msg_idx - 1), Some(Message::Assistant(_)))
     {
@@ -1655,13 +1661,13 @@ fn build_pre_shrunk_chunks(
     let mut units: Vec<(String, u64)> = Vec::new();
 
     for node in folded_slice {
-        match &node.kind {
-            NodeKind::Compaction(prev) => {
+        match &node.payload {
+            NodePayload::Compaction(prev) => {
                 let text = format!("[Prior Compaction Summary]\n{}", prev.summary.trim());
                 let tok = estimate_text_tokens(&text).saturating_add(MESSAGE_ENVELOPE_TOKENS);
                 units.push((text, tok));
             }
-            NodeKind::User(user) => {
+            NodePayload::User(user) => {
                 let mut parts_text = Vec::new();
                 for part in &user.parts {
                     match part {
@@ -1678,7 +1684,7 @@ fn build_pre_shrunk_chunks(
                 let tok = estimate_text_tokens(&joined).saturating_add(MESSAGE_ENVELOPE_TOKENS);
                 units.push((joined, tok));
             }
-            NodeKind::Assistant(assistant) => {
+            NodePayload::Assistant(assistant) => {
                 // Pre-shrink rule 1: strip all Thinking / RedactedThinking blocks!
                 let mut blocks_text = Vec::new();
                 for block in &assistant.content {
@@ -1702,7 +1708,7 @@ fn build_pre_shrunk_chunks(
                     units.push((joined, tok));
                 }
             }
-            NodeKind::ToolResult(tr) => {
+            NodePayload::ToolResult(tr) => {
                 // Pre-shrink rule 3: > 4 KB tool results flattened to 2 KB (40% head + 60% tail).
                 let shrunk = if tr.content.len() > 4_096 {
                     shrink_large_text(&tr.content, 2_048)
@@ -2076,7 +2082,7 @@ pub(crate) fn build_context_overflow_error(
     tokens_after: u64,
     overflow_attempts: u8,
     circuit_open: bool,
-    breakdown: &ContextBreakdownView,
+    breakdown: &ContextBreakdown,
 ) -> SessionError {
     let model_id = canonical_model_id(model);
     let sys_tok = breakdown.system_total();

@@ -1,6 +1,6 @@
 //! Immutable conversation tree (`SessionTree`) with `head` pointer and reverse UI-item indexing.
 
-use crate::{AssistantBlock, CompactionNode, HistoryNode, NodeKind, StoreError};
+use crate::{AssistantBlock, CompactionNode, HistoryNode, NodePayload, StoreError};
 use rpi_protocol::ItemId;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -147,7 +147,7 @@ impl SessionTree {
         let path = self.ancestors_of(tip)?;
         let mut effective: Vec<&HistoryNode> = Vec::with_capacity(path.len());
         for node in path {
-            if let NodeKind::Compaction(compaction) = &node.kind {
+            if let NodePayload::Compaction(compaction) = &node.payload {
                 let retained_idx = validate_compaction_against_effective(compaction, &effective)?;
                 let mut next = Vec::with_capacity(1 + effective.len() - retained_idx);
                 next.push(node);
@@ -187,8 +187,8 @@ impl SessionTree {
 pub(crate) fn pending_calls_in_slice(nodes: &[&HistoryNode]) -> Result<Vec<String>, StoreError> {
     let mut pending: Vec<String> = Vec::new();
     for node in nodes {
-        match &node.kind {
-            NodeKind::Assistant(assistant) => {
+        match &node.payload {
+            NodePayload::Assistant(assistant) => {
                 if !pending.is_empty() {
                     return Err(StoreError::Invalid(
                         "assistant node before pending tool calls settled".into(),
@@ -205,7 +205,7 @@ pub(crate) fn pending_calls_in_slice(nodes: &[&HistoryNode]) -> Result<Vec<Strin
                     }
                 }
             }
-            NodeKind::ToolResult(result) => {
+            NodePayload::ToolResult(result) => {
                 if pending.first().map(String::as_str) != Some(result.call_id.as_str()) {
                     return Err(StoreError::Invalid(
                         "tool results must match assistant tool call order".into(),
@@ -213,12 +213,12 @@ pub(crate) fn pending_calls_in_slice(nodes: &[&HistoryNode]) -> Result<Vec<Strin
                 }
                 pending.remove(0);
             }
-            NodeKind::User(_) if !pending.is_empty() => {
+            NodePayload::User(_) if !pending.is_empty() => {
                 return Err(StoreError::Invalid(
                     "user node cannot split an unsettled tool batch".into(),
                 ));
             }
-            NodeKind::User(_) | NodeKind::Compaction(_) => {}
+            NodePayload::User(_) | NodePayload::Compaction(_) => {}
         }
     }
     Ok(pending)

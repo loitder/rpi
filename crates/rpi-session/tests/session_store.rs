@@ -2,22 +2,22 @@
 //! artifact store, crash recovery, forking, prefix resolution, and offline ops.
 
 use rpi_protocol::{
-    ApprovalDecision, ApprovalId, ApprovalKind, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
-    ArchivedFilter, ContextTrigger, ExportFormat, GcOptions, InputDelivery, ItemId, RepairTarget,
-    Run, RunId, RunStatus, SessionKind, SessionModelRef, SessionOrigin, SessionStorage,
-    StepFinishReason, StepStatus, StepSummary, Timestamp, TitleSource, ToolOrigin, TreeNodeKind,
-    Usage,
+    ApprovalDecision, ApprovalId, ApprovalKind, ApprovalRequest, ApprovalStatus, ArchivedFilter,
+    ContextTrigger, ExportFormat, GcOptions, InputDelivery, ItemId, ModelRef, RepairTarget, Run,
+    RunId, RunStatus, SessionKind, SessionOrigin, SessionStorage, StepFinishReason, StepStatus,
+    StepSummary, Timestamp, TitleSource, ToolOrigin, Usage,
 };
 use rpi_session::{
     ArchiveUpdate, ArtifactStore, AssistantBlock, AssistantNode, BudgetSource, CompactionNode,
-    ContextPrunedEvent, ContextTokenBreakdown, CreateSessionOptions, DiscoveredInstruction,
+    ContextBreakdownSummary, ContextPrunedEvent, CreateSessionOptions, DiscoveredInstruction,
     EnvironmentSnapshot, ExportOptions, ForkOptions, FrozenEnvironment, HistoryNode, ItemQuery,
     LastStepTelemetry, LiveSessionOverlay, LogEvent, ModelOrigin, ModelWindowSnapshot, NodeKind,
-    OfflineMetadataPatch, PermissionDecidedEvent, PruneReason, PruneTarget, RecordedToolCall,
-    RunAcceptedEvent, RuntimeEnvSnapshot, SCHEMA_VERSION, SessionListQuery, SessionLog,
-    SessionMetadataPatch, SessionStore, StepCompletedEvent, StepContextSummary, StoreError,
-    StoredPart, TitleUpdate, ToolResultNode, UserNode, WorkingSet, detect_workspace_identity,
-    fresh_approval_id, fresh_session_id, item_id_for_number, run_id_for_number,
+    NodePayload, OfflineMetadataPatch, PermissionDecidedEvent, PruneReason, PruneTarget,
+    RecordedToolCall, RunAcceptedEvent, RuntimeEnvSnapshot, SCHEMA_VERSION, SessionListQuery,
+    SessionLog, SessionMetadataPatch, SessionStore, StepCompletedEvent, StepContextSummary,
+    StoreError, StoredPart, TitleUpdate, ToolResultNode, UserNode, WorkingSet,
+    detect_workspace_identity, fresh_approval_id, fresh_session_id, item_id_for_number,
+    run_id_for_number,
 };
 use serde_json::json;
 use std::{
@@ -34,7 +34,7 @@ fn default_create_opts(cwd: &Path) -> CreateSessionOptions {
         session_id: None,
         cwd: cwd.to_path_buf(),
         workspace: None,
-        model: SessionModelRef {
+        model: ModelRef {
             id: "anthropic/claude-sonnet-4-5".into(),
             provider: Some("anthropic".into()),
         },
@@ -75,7 +75,7 @@ fn commit_simple_exchange(
             run_id: Some(run_id.clone()),
             step_index: Some(1),
             created_at: now.clone(),
-            kind: NodeKind::User(UserNode {
+            payload: NodePayload::User(UserNode {
                 delivery: InputDelivery::Prompt,
                 input_id: Some(accept_receipt.record_seq.to_string()),
                 parts: vec![StoredPart::Text {
@@ -102,7 +102,7 @@ fn commit_simple_exchange(
             run_id: Some(run_id.clone()),
             step_index: Some(1),
             created_at: now.clone(),
-            kind: NodeKind::Assistant(AssistantNode {
+            payload: NodePayload::Assistant(AssistantNode {
                 origin: ModelOrigin {
                     provider: "anthropic".into(),
                     api: "anthropic-messages".into(),
@@ -157,7 +157,7 @@ fn commit_simple_exchange(
             current_step_index: None,
             required_action: None,
             output_text: Some(assistant_text.into()),
-            incomplete_details: None,
+            incomplete_reason: None,
             error: None,
             usage,
             created_at: now.clone(),
@@ -375,7 +375,7 @@ fn tree_reverse_indexing_prune_invalidation_fork_and_delete_locking() {
             run_id: Some(run_id.clone()),
             step_index: Some(1),
             created_at: now.clone(),
-            kind: NodeKind::User(UserNode {
+            payload: NodePayload::User(UserNode {
                 delivery: InputDelivery::Prompt,
                 input_id: Some(accept.record_seq.to_string()),
                 parts: vec![StoredPart::Text {
@@ -398,7 +398,7 @@ fn tree_reverse_indexing_prune_invalidation_fork_and_delete_locking() {
             run_id: Some(run_id.clone()),
             step_index: Some(1),
             created_at: now.clone(),
-            kind: NodeKind::Assistant(AssistantNode {
+            payload: NodePayload::Assistant(AssistantNode {
                 origin: ModelOrigin {
                     provider: "anthropic".into(),
                     api: "anthropic-messages".into(),
@@ -438,7 +438,7 @@ fn tree_reverse_indexing_prune_invalidation_fork_and_delete_locking() {
             run_id: Some(run_id.clone()),
             step_index: Some(1),
             created_at: now.clone(),
-            kind: NodeKind::ToolResult(ToolResultNode {
+            payload: NodePayload::ToolResult(ToolResultNode {
                 call_id: "call_1".into(),
                 tool_name: "bash".into(),
                 origin: ToolOrigin::Builtin,
@@ -451,7 +451,7 @@ fn tree_reverse_indexing_prune_invalidation_fork_and_delete_locking() {
                 target_path: None,
                 details: None,
                 approval_id: None,
-                approval_outcome: Some(ApprovalOutcome::Allowed),
+                approval_outcome: Some(ApprovalStatus::Allowed),
                 discovered_instructions: Vec::new(),
             }),
         },
@@ -468,7 +468,7 @@ fn tree_reverse_indexing_prune_invalidation_fork_and_delete_locking() {
             current_step_index: None,
             required_action: None,
             output_text: None,
-            incomplete_details: None,
+            incomplete_reason: None,
             error: None,
             usage: Usage::default(),
             created_at: now.clone(),
@@ -540,7 +540,7 @@ fn tree_reverse_indexing_prune_invalidation_fork_and_delete_locking() {
     assert!(log.state().effective_prunes().is_empty());
     let tree_view = log.state().tree_view();
     assert_eq!(tree_view.head_id, Some(user_id.clone()));
-    assert_eq!(tree_view.nodes[1].kind, TreeNodeKind::Assistant);
+    assert_eq!(tree_view.nodes[1].kind, NodeKind::Assistant);
     let assistant_node = log.state().get_node(&tree_view.nodes[1].id).unwrap();
     assert_eq!(assistant_node.owned_item_ids().len(), 3);
 
@@ -605,7 +605,7 @@ fn crash_recovery_repairs_tail_expires_approvals_and_never_replays_tools() {
             run_id: Some(run_id.clone()),
             step_index: Some(1),
             created_at: now.clone(),
-            kind: NodeKind::User(UserNode {
+            payload: NodePayload::User(UserNode {
                 delivery: InputDelivery::Prompt,
                 input_id: Some(accept.record_seq.to_string()),
                 parts: vec![StoredPart::Text {
@@ -632,7 +632,7 @@ fn crash_recovery_repairs_tail_expires_approvals_and_never_replays_tools() {
             run_id: Some(run_id.clone()),
             step_index: Some(1),
             created_at: now.clone(),
-            kind: NodeKind::Assistant(AssistantNode {
+            payload: NodePayload::Assistant(AssistantNode {
                 origin: ModelOrigin {
                     provider: "anthropic".into(),
                     api: "anthropic-messages".into(),
@@ -923,7 +923,7 @@ fn unsupported_schema_v3_rejected_and_git_project_aggregation_prefix_gc_export_r
 
     let repair = store.repair(RepairTarget::All).unwrap();
     assert!(repair.rebuilt_meta.contains(&s1_id));
-    assert!(repair.corrupt.iter().any(|(id, _)| id == &v3_id));
+    assert!(repair.corrupt.iter().any(|r| r.session_id == v3_id));
     assert!(store.session_dir(&s1_id).join("meta.json").is_file());
 
     // Verify archived filter behavior.
@@ -947,7 +947,7 @@ fn unsupported_schema_v3_rejected_and_git_project_aggregation_prefix_gc_export_r
                 run_id: None,
                 step_index: None,
                 created_at: Timestamp::now_utc(),
-                kind: NodeKind::Compaction(CompactionNode {
+                payload: NodePayload::Compaction(CompactionNode {
                     trigger: ContextTrigger::Manual,
                     is_split_run: false,
                     summarized_through: sum_through,
@@ -1077,7 +1077,7 @@ fn window_baseline_env_tracks_compactions_model_switches_multi_branch_checkout_a
             run_id: Some(r2.clone()),
             step_index: Some(1),
             created_at: now.clone(),
-            kind: NodeKind::User(UserNode {
+            payload: NodePayload::User(UserNode {
                 delivery: InputDelivery::Prompt,
                 input_id: Some(accept_input_id.clone()),
                 parts: vec![StoredPart::Text {
@@ -1107,7 +1107,7 @@ fn window_baseline_env_tracks_compactions_model_switches_multi_branch_checkout_a
             run_id: Some(r2.clone()),
             step_index: Some(1),
             created_at: now.clone(),
-            kind: NodeKind::Assistant(AssistantNode {
+            payload: NodePayload::Assistant(AssistantNode {
                 origin: ModelOrigin {
                     provider: "local".into(),
                     api: "openai-chat".into(),
@@ -1138,7 +1138,7 @@ fn window_baseline_env_tracks_compactions_model_switches_multi_branch_checkout_a
             run_id: Some(r2.clone()),
             step_index: Some(1),
             created_at: now.clone(),
-            kind: NodeKind::ToolResult(ToolResultNode {
+            payload: NodePayload::ToolResult(ToolResultNode {
                 call_id: "call_nested".into(),
                 tool_name: "read".into(),
                 origin: ToolOrigin::Builtin,
@@ -1165,7 +1165,7 @@ fn window_baseline_env_tracks_compactions_model_switches_multi_branch_checkout_a
         prefix_hash: "sha256:11223344".into(),
         budget_source: BudgetSource::Estimated,
         input_tokens: 450,
-        breakdown: ContextTokenBreakdown {
+        breakdown: ContextBreakdownSummary {
             system: 150,
             tools: 200,
             history: 100,
@@ -1229,7 +1229,7 @@ fn window_baseline_env_tracks_compactions_model_switches_multi_branch_checkout_a
             current_step_index: None,
             required_action: None,
             output_text: None,
-            incomplete_details: None,
+            incomplete_reason: None,
             error: None,
             usage: step_usage,
             created_at: now.clone(),
@@ -1269,7 +1269,7 @@ fn window_baseline_env_tracks_compactions_model_switches_multi_branch_checkout_a
             run_id: None,
             step_index: None,
             created_at: now.clone(),
-            kind: NodeKind::Compaction(CompactionNode {
+            payload: NodePayload::Compaction(CompactionNode {
                 trigger: ContextTrigger::Auto,
                 is_split_run: false,
                 summarized_through: a1.clone(),
@@ -1340,7 +1340,7 @@ fn window_baseline_env_tracks_compactions_model_switches_multi_branch_checkout_a
             run_id: None,
             step_index: None,
             created_at: Timestamp::now_utc(),
-            kind: NodeKind::Compaction(CompactionNode {
+            payload: NodePayload::Compaction(CompactionNode {
                 trigger: ContextTrigger::Manual,
                 is_split_run: false,
                 summarized_through: a1.clone(),

@@ -24,9 +24,9 @@ use rpi_client::{
     Client, ClientEventStream, CloseMode, ListApprovalsQuery, ListItemsQuery, ListSessionsQuery,
 };
 use rpi_protocol::{
-    ApprovalRequest, ApprovalStatusFilter, ArchivedFilter, Item, PermissionModeDto, ResourceEntry,
-    RunStatus, ServerEvent, ServerEventPayload, Session, SessionId, SessionPermissionsView,
-    SessionStatus, SortOrder, UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    ApprovalRequest, ApprovalStatusFilter, ArchivedFilter, Item, PermissionMode, RunStatus,
+    ServerEvent, ServerEventPayload, Session, SessionId, SessionPermissionsView, SessionStatus,
+    SkillRef, SortOrder, UpdateSessionPermissionsRequest, UpdateSessionRequest, WorkspaceTrust,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -82,7 +82,7 @@ struct ResyncPayload {
     session: Option<Session>,
     items: Vec<Item>,
     pending_approvals: Option<Vec<ApprovalRequest>>,
-    skills: Option<Vec<ResourceEntry>>,
+    skills: Option<Vec<SkillRef>>,
     permissions: Option<SessionPermissionsView>,
     rebaseline: bool,
 }
@@ -713,8 +713,8 @@ impl App {
                 if run.status != RunStatus::Completed {
                     notices.push(format!("Run {} {:?}", run.id, run.status));
                 }
-                if let Some(details) = &run.incomplete_details {
-                    notices.push(format!("Run incomplete ({:?})", details.reason));
+                if let Some(reason) = &run.incomplete_reason {
+                    notices.push(format!("Run incomplete ({reason:?})"));
                 }
                 if let Some(error) = &run.error {
                     notices.push(error.message.clone());
@@ -816,7 +816,7 @@ impl App {
                     .permissions
                     .as_ref()
                     .map(|p| p.mode)
-                    .unwrap_or(PermissionModeDto::Auto);
+                    .unwrap_or(PermissionMode::Auto);
                 let next = next_cycle_permission_mode(current_mode);
                 self.dispatch_set_permission_mode(next);
             }
@@ -1104,7 +1104,7 @@ impl App {
         );
     }
 
-    fn dispatch_set_permission_mode(&mut self, mode: PermissionModeDto) {
+    fn dispatch_set_permission_mode(&mut self, mode: PermissionMode) {
         self.dispatch_update_permissions(UpdateSessionPermissionsRequest {
             mode: Some(mode),
             ..UpdateSessionPermissionsRequest::default()
@@ -1205,7 +1205,7 @@ fn permissions_update_toast(
         && (prev.workspace_trust != updated.workspace_trust
             || (!prev.workspace_trust_known && updated.workspace_trust_known))
     {
-        return if updated.workspace_trust == "trusted" {
+        return if updated.workspace_trust == WorkspaceTrust::Trusted {
             "Workspace trusted".into()
         } else {
             "Continuing without repository allow rules".into()
@@ -1215,10 +1215,10 @@ fn permissions_update_toast(
     format!("Mode switched to {mode_label} ({})", updated.sandbox_mode)
 }
 
-pub(super) fn next_cycle_permission_mode(current: PermissionModeDto) -> PermissionModeDto {
+pub(super) fn next_cycle_permission_mode(current: PermissionMode) -> PermissionMode {
     match current {
-        PermissionModeDto::Auto => PermissionModeDto::ReadOnly,
-        PermissionModeDto::ReadOnly | PermissionModeDto::FullAccess => PermissionModeDto::Auto,
+        PermissionMode::Auto => PermissionMode::ReadOnly,
+        PermissionMode::ReadOnly | PermissionMode::FullAccess => PermissionMode::Auto,
     }
 }
 
@@ -1626,17 +1626,17 @@ tool = "write"
     #[test]
     fn shift_tab_cycles_safe_modes_and_never_enters_full_access() {
         assert_eq!(
-            next_cycle_permission_mode(PermissionModeDto::Auto),
-            PermissionModeDto::ReadOnly
+            next_cycle_permission_mode(PermissionMode::Auto),
+            PermissionMode::ReadOnly
         );
         assert_eq!(
-            next_cycle_permission_mode(PermissionModeDto::ReadOnly),
-            PermissionModeDto::Auto
+            next_cycle_permission_mode(PermissionMode::ReadOnly),
+            PermissionMode::Auto
         );
         // FullAccess returns safely to Auto and never cycles back into FullAccess.
         assert_eq!(
-            next_cycle_permission_mode(PermissionModeDto::FullAccess),
-            PermissionModeDto::Auto
+            next_cycle_permission_mode(PermissionMode::FullAccess),
+            PermissionMode::Auto
         );
     }
 

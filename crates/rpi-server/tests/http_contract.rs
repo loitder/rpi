@@ -14,10 +14,10 @@ use rpi_protocol::{
     ApiErrorEnvelope, ApprovalDecision, ApprovalReply, ApprovalRequest, ApprovalStatus,
     CloseSessionRequest, CloseSessionResponse, CreateSessionRequest, EnqueueInputRequest,
     ForkSessionRequest, HealthResponse, Input, InputDelivery, Item, ItemDelta, ItemStatus,
-    ListPage, ModelInfo, OpenSessionRequest, OpenSessionResponse, PermissionEffectDto,
-    PermissionModeDto, PermissionsConfigDto, PolicyRuleDto, PublicConfig, ResyncReason, Run,
-    RunStatus, ServerEvent, ServerEventPayload, ServerInfo, Session, SessionStatus,
-    SessionTreeView, StartRunRequest, StepSummary,
+    ListPage, ModelInfo, OpenSessionRequest, OpenSessionResponse, PermissionEffect, PermissionMode,
+    PermissionsConfig, PolicyRule, PublicConfig, ResyncReason, Run, RunStatus, ServerEvent,
+    ServerEventPayload, ServerInfo, Session, SessionStatus, SessionTreeView, StartRunRequest,
+    StepSummary,
 };
 use rpi_server::{
     AuthConfig, AuthToken, BoundAddr, HttpServer, IdleUnloadConfig, ListenAddr, ModelProfile,
@@ -290,11 +290,11 @@ async fn scenario_1_multistep_reasoning_and_approval_loop_over_http_and_sse() {
         .post(format!("{}/v1/sessions", server.base_url))
         .json(&CreateSessionRequest {
             title: Some("Multi-step test".into()),
-            permissions: Some(PermissionsConfigDto {
-                mode: PermissionModeDto::Auto,
-                rules: vec![PolicyRuleDto {
+            permissions: Some(PermissionsConfig {
+                mode: PermissionMode::Auto,
+                rules: vec![PolicyRule {
                     tool: vec!["write".into()],
-                    ..PolicyRuleDto::new("ask-write", PermissionEffectDto::Ask)
+                    ..PolicyRule::new("ask-write", PermissionEffect::Ask)
                 }],
             }),
             ..Default::default()
@@ -567,8 +567,8 @@ async fn scenario_2_headless_sdk_idempotency_and_wait_timeout() {
     let session: Session = http
         .post(format!("{}/v1/sessions", server.base_url))
         .json(&CreateSessionRequest {
-            permissions: Some(PermissionsConfigDto {
-                mode: PermissionModeDto::FullAccess,
+            permissions: Some(PermissionsConfig {
+                mode: PermissionMode::FullAccess,
                 rules: Vec::new(),
             }),
             ..Default::default()
@@ -736,11 +736,11 @@ async fn scenario_3_races_busy_stale_run_approval_conflict_and_mandatory_ask() {
     let session: Session = http
         .post(format!("{}/v1/sessions", server.base_url))
         .json(&CreateSessionRequest {
-            permissions: Some(PermissionsConfigDto {
-                mode: PermissionModeDto::FullAccess,
-                rules: vec![PolicyRuleDto {
+            permissions: Some(PermissionsConfig {
+                mode: PermissionMode::FullAccess,
+                rules: vec![PolicyRule {
                     tool: vec!["write".into()],
-                    ..PolicyRuleDto::new("client-try-allow-write", PermissionEffectDto::Allow)
+                    ..PolicyRule::new("client-try-allow-write", PermissionEffect::Allow)
                 }],
             }),
             ..Default::default()
@@ -1503,8 +1503,8 @@ async fn scenario_6_security_auth_origin_policy_ceiling_unix_socket_and_openapi(
         .post(format!("{}/v1/sessions", server.base_url))
         .bearer_auth("top-secret-bearer-token")
         .json(&CreateSessionRequest {
-            permissions: Some(PermissionsConfigDto {
-                mode: PermissionModeDto::FullAccess,
+            permissions: Some(PermissionsConfig {
+                mode: PermissionMode::FullAccess,
                 rules: Vec::new(),
             }),
             ..Default::default()
@@ -2779,13 +2779,13 @@ async fn scenario_10_context_observability_online_offline_prune_sse_and_422_cont
     for schema_name in [
         "SessionContextView",
         "ContextBudgetView",
-        "ContextBreakdownView",
+        "ContextBreakdown",
         "ContextNodeView",
         "PruneSessionRequest",
         "PruneSessionResponse",
         "BudgetSource",
         "PruneReason",
-        "ToolOriginKind",
+        "ToolGroupKey",
     ] {
         assert!(
             openapi["components"]["schemas"][schema_name].is_object(),
@@ -2799,8 +2799,8 @@ async fn scenario_10_context_observability_online_offline_prune_sse_and_422_cont
         .json(&CreateSessionRequest {
             cwd: Some(workspace.display().to_string()),
             persistence: Some(SessionStorage::Persisted),
-            permissions: Some(PermissionsConfigDto {
-                mode: PermissionModeDto::FullAccess,
+            permissions: Some(PermissionsConfig {
+                mode: PermissionMode::FullAccess,
                 rules: Vec::new(),
             }),
             ..Default::default()

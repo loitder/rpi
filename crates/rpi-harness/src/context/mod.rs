@@ -12,7 +12,7 @@ use rpi_ai::{
 };
 use rpi_protocol::SessionContextView;
 use rpi_session::{
-    ArtifactStore, AssistantNode, FrozenEnvironment, NodeKind, SessionState, StepContextSummary,
+    ArtifactStore, AssistantNode, FrozenEnvironment, NodePayload, SessionState, StepContextSummary,
 };
 use serde::{Deserialize, Serialize};
 
@@ -291,7 +291,7 @@ fn resolve_offline_model(state: &SessionState, fallback_model: Option<&Model>) -
 
     let matching_assistant: Option<&AssistantNode> =
         state.active_nodes().into_iter().rev().find_map(|node| {
-            let NodeKind::Assistant(assistant) = &node.kind else {
+            let NodePayload::Assistant(assistant) = &node.payload else {
                 return None;
             };
             (assistant.origin.provider == provider && assistant.origin.model == raw_id)

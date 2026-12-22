@@ -1,41 +1,13 @@
-//! Transport-independent tool provenance, approval requests, decisions, and outcomes.
+//! Transport-independent approval requests, decisions, statuses, scopes, and replies.
 
-use crate::{ApprovalId, ItemId, RunId, SessionId, Timestamp};
+use crate::{ApprovalId, ItemId, RunId, SessionId, Timestamp, ToolOrigin};
 use serde::{Deserialize, Serialize};
-
-/// Trusted tool registration provenance, independent of model-facing tool names.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(tag = "kind", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum ToolOrigin {
-    /// Built-in harness tool.
-    Builtin,
-    /// Compiled extension tool.
-    #[serde(rename_all = "camelCase")]
-    Extension {
-        /// Registered extension name.
-        name: String,
-    },
-    /// Remote Model Context Protocol (MCP) tool bound to one live connection.
-    #[serde(rename_all = "camelCase")]
-    Mcp {
-        /// Configured MCP server name.
-        server: String,
-        /// Original remote tool name.
-        tool: String,
-        /// Connection identity; never reused across reconnects.
-        connection: String,
-    },
-    /// Dynamically registered tool introduced at runtime.
-    Dynamic,
-}
 
 /// Ascending risk severity level surfaced on an [`ApprovalRequest`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
-pub enum RiskLevelDto {
+pub enum RiskLevel {
     /// Benign read-only or low-impact workspace operation.
     Low,
     /// Mutating workspace operation or bounded external inspection.
@@ -87,22 +59,7 @@ pub enum ApprovalDecision {
     CancelRun,
 }
 
-/// Terminal outcome of an approval request once settled by a client, policy, timeout, or cancellation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum ApprovalOutcome {
-    /// Tool execution was authorized.
-    Allowed,
-    /// Tool execution was rejected.
-    Denied,
-    /// Owning run was cancelled before execution.
-    Cancelled,
-    /// Approval timed out or the prior host process stopped before resolution.
-    Expired,
-}
-
-/// Lifecycle status of an [`ApprovalRequest`], covering pending and terminal outcomes.
+/// Lifecycle status of an [`ApprovalRequest`], covering pending and all terminal outcomes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -125,29 +82,18 @@ impl ApprovalStatus {
     pub const fn is_pending(self) -> bool {
         matches!(self, Self::Pending)
     }
-
-    /// Converts a resolved status into its terminal [`ApprovalOutcome`], or `None` if pending.
-    #[must_use]
-    pub const fn outcome(self) -> Option<ApprovalOutcome> {
-        match self {
-            Self::Pending => None,
-            Self::Allowed => Some(ApprovalOutcome::Allowed),
-            Self::Denied => Some(ApprovalOutcome::Denied),
-            Self::Cancelled => Some(ApprovalOutcome::Cancelled),
-            Self::Expired => Some(ApprovalOutcome::Expired),
-        }
-    }
 }
 
-impl From<ApprovalOutcome> for ApprovalStatus {
-    fn from(outcome: ApprovalOutcome) -> Self {
-        match outcome {
-            ApprovalOutcome::Allowed => Self::Allowed,
-            ApprovalOutcome::Denied => Self::Denied,
-            ApprovalOutcome::Cancelled => Self::Cancelled,
-            ApprovalOutcome::Expired => Self::Expired,
-        }
-    }
+/// Status filter for `GET /v1/approvals`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatusFilter {
+    /// Return only currently pending approvals (default).
+    #[default]
+    Pending,
+    /// Return both pending and resolved approvals.
+    All,
 }
 
 /// Exact scope proposed by the host for a reusable [`ApprovalDecision::AllowSession`] grant.
@@ -238,7 +184,7 @@ pub struct ApprovalRequest {
     pub expires_at: Option<Timestamp>,
     /// Assessed risk severity for UI badges and audit diagnostics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub risk_level: Option<RiskLevelDto>,
+    pub risk_level: Option<RiskLevel>,
     /// Structured risk warning badges (for example `"sensitive_path"`, `"outside_workspace"`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub risk_badges: Vec<String>,

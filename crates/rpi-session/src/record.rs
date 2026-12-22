@@ -2,10 +2,9 @@
 
 use crate::{HistoryNode, StoreError, StoredPart};
 use rpi_protocol::{
-    ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalScope, ArtifactId, ContextTrigger,
-    InputDelivery, ItemId, ResourceEntry, Run, RunId, Sequence, SessionId, SessionModelRef,
-    SessionOrigin, StepSummary, Timestamp, TitleSource, ToolDeclaration, ToolOrigin,
-    WorkspaceIdentity,
+    ApprovalId, ApprovalRequest, ApprovalScope, ApprovalStatus, ArtifactId, ContextTrigger,
+    InputDelivery, ItemId, ModelRef, Run, RunId, Sequence, SessionId, SessionOrigin, SkillRef,
+    StepSummary, Timestamp, TitleSource, ToolDeclaration, ToolOrigin, WorkspaceIdentity,
 };
 pub use rpi_protocol::{PruneReason, StepContextSummary};
 use serde::{Deserialize, Serialize};
@@ -211,7 +210,7 @@ pub struct SessionHeader {
     #[serde(default)]
     pub origin: SessionOrigin,
     /// Initial model reference bound to this session.
-    pub model: SessionModelRef,
+    pub model: ModelRef,
     /// Optional initial title.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -266,7 +265,7 @@ pub struct SessionMetadataPatch {
     pub archive: Option<ArchiveUpdate>,
     /// Optional bound model switch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<SessionModelRef>,
+    pub model: Option<ModelRef>,
     /// UTC timestamp when this patch was applied.
     pub updated_at: Timestamp,
 }
@@ -300,7 +299,7 @@ pub struct FrozenEnvironment {
     pub instructions: Vec<InstructionEntry>,
     /// Discovered workspace skills.
     #[serde(default)]
-    pub skills: Vec<ResourceEntry>,
+    pub skills: Vec<SkillRef>,
     /// Deterministically sorted tool declarations (including JSON Schemas).
     #[serde(default)]
     pub tools: Vec<ToolDeclaration>,
@@ -436,7 +435,7 @@ pub struct PermissionDecidedEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_id: Option<ApprovalId>,
     /// Final authorization outcome (`allowed`, `denied`, `cancelled`, `expired`).
-    pub outcome: ApprovalOutcome,
+    pub outcome: ApprovalStatus,
     /// Human-readable authorization rationale.
     pub reason: String,
     /// Trusted tool registration provenance.

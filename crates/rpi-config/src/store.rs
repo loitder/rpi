@@ -12,7 +12,7 @@ use rpi_policy::{
     PermissionMode, PersistScope, PolicyDecision, RuleConfig, RuleDraft, SandboxModeName,
     ServerTrust, WorkspaceTrust, rule_config_from_draft,
 };
-use rpi_protocol::RepoPolicySummaryDto;
+use rpi_protocol::RepoPolicySummary;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -38,10 +38,10 @@ impl UntrustedPolicySummary {
         !self.allow_rules.is_empty() || !self.mode_relaxations.is_empty()
     }
 
-    /// Converts this summary into a protocol [`RepoPolicySummaryDto`].
+    /// Converts this summary into a protocol [`RepoPolicySummary`].
     #[must_use]
-    pub fn to_dto(&self) -> RepoPolicySummaryDto {
-        RepoPolicySummaryDto {
+    pub fn to_dto(&self) -> RepoPolicySummary {
+        RepoPolicySummary {
             allow_rule_count: self.allow_rules.len(),
             mode_relaxations: self.mode_relaxations.clone(),
         }
