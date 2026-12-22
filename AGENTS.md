@@ -8,7 +8,7 @@
 apps/rpi-cli          纯客户端入口（TUI / resume / attach / run / serve / daemon / session / doctor）
   └─ crates/rpi-client   官方 Rust SDK 与双传输抽象（LocalClient / HttpClient）
        └─ crates/rpi-server    唯一控制面宿主（ServerHost / ServerCore / bootstrap / axum HTTP+SSE）
-            └─ crates/rpi-harness  多会话 Runtime、Skills/MCP/内置工具、上下文投影与审批屏障
+            └─ crates/rpi-harness  多会话 Runtime、Skills/MCP/内置工具、同源上下文与四层长会话治理、审批屏障
                  ├─ crates/rpi-session  纯同步会话域与 Schema v4 持久化（SessionLog / ArtifactStore / SessionStore / SessionTree）
                  └─ crates/rpi-agent    内存态 Run → Step 四阶段循环、工具调度、Hooks、队列、提交屏障
                       └─ crates/rpi-ai       OpenAI Chat / Anthropic Messages 流式适配与跨模型转换
@@ -83,5 +83,6 @@ RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features --lock
 - 控制面 API 与线协议：`docs/api.md`
 - 权限与审批体系：`docs/permission-approval/README.md`
 - 会话管理架构与存储规范：`docs/session-management/README.md`
+- 上下文引擎与长会话治理：`docs/context-management/README.md`
 - Rust 代码风格与 API 约定：`.agents/skills/rpi-rust-style/SKILL.md`（写/改/审 Rust 代码时加载）
 - 设计、多阶段协同、TUI 交互与提交清单：`.agents/skills/rpi-workflow/SKILL.md`（架构设计、重构、TUI 调整、文档收敛与提交时加载）

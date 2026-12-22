@@ -10,12 +10,12 @@
 //! 取消或失败后仍须等待已启动工具收尾，再发送 RunEnd 并返回。
 
 use crate::{
-    Agent, AgentError, AgentErrorKind, AgentEvent, AgentHooks, AgentInput, AgentMessage,
-    AgentState, AgentToolResult, BoxFuture, CancellationToken, EventSink, ExecutionFact,
-    ExecutionSink, LoopOutcome, MessageStart, ModelRetryContext, ModelRetryDecision,
-    RegisteredTool, RequestContext, RequestUpdate, RunResult, StepContext, StepDecision,
-    StepOutcome, ToolCallContext, ToolCallDecision, ToolContext, ToolExecutionMode,
-    ToolResultStage, ToolScheduling, ToolUpdateSink,
+    Agent, AgentContext, AgentError, AgentErrorKind, AgentEvent, AgentHooks, AgentInput,
+    AgentMessage, AgentState, AgentToolResult, BoxFuture, CancellationToken, EventSink,
+    ExecutionFact, ExecutionSink, HookError, LoopOutcome, MessageStart, ModelRetryContext,
+    ModelRetryDecision, RegisteredTool, RequestContext, RequestUpdate, RunResult, StepContext,
+    StepDecision, StepOutcome, ToolBatchContext, ToolCallContext, ToolCallDecision, ToolContext,
+    ToolExecutionMode, ToolResultStage, ToolScheduling, ToolUpdateSink,
     execution::Committer,
     tool::{self, ToolUpdate},
 };
@@ -470,7 +470,7 @@ impl AgentLoopDriver<'_> {
             return Ok(None);
         }
         Ok(Some(Context {
-            system_prompt: self.state.context.system_prompt.clone(),
+            system: self.state.context.system.clone(),
             messages,
             tools: self
                 .state
@@ -479,6 +479,7 @@ impl AgentLoopDriver<'_> {
                 .iter()
                 .map(|t| t.declaration().clone())
                 .collect(),
+            cache: self.state.context.cache.clone(),
         }))
     }
 
@@ -717,7 +718,8 @@ impl AgentLoopDriver<'_> {
         AgentLoopTransition::Next(AgentLoopPhase::FinishingStep(outcome))
     }
 
-    /// 调度整批调用，以原始下标收集结果；完成通知按完成顺序，历史按调用顺序。
+    /// 调度整批调用，以原始下标收集结果；整批汇合后执行 `after_tool_batch`，
+    /// 再严格按原始调用顺序依次提交 `Final`、广播 `ToolExecutionEnd` 并追加 `ToolResult` 历史。
     async fn tools(
         &mut self,
         assistant: &AssistantMessage,
@@ -727,6 +729,7 @@ impl AgentLoopDriver<'_> {
         if calls.is_empty() {
             return (Vec::new(), error);
         }
+        let batch_context_snapshot = self.state.context.clone();
         // 任一工具要求顺序执行时，整个批次串行，避免与其他工具的副作用交错。
         let sequential = match self.tool_execution {
             ToolScheduling::Sequential => true,
@@ -757,18 +760,17 @@ impl AgentLoopDriver<'_> {
                     "tool skipped because the run failed",
                 ))
             } else {
-                self.prepare_tool(assistant, call).await
+                self.prepare_tool(assistant, call, &batch_context_snapshot)
+                    .await
             };
             match prepared {
                 PreparedTool::Failure(e) => {
                     let result = AgentToolResult::error(e.to_string());
                     error.get_or_insert(e);
-                    self.finish_tool(index, call, result, &mut results, &mut error)
-                        .await;
+                    self.collect_tool_result(index, call, result, &mut results);
                 }
                 PreparedTool::Result(result) => {
-                    self.finish_tool(index, call, result, &mut results, &mut error)
-                        .await;
+                    self.collect_tool_result(index, call, result, &mut results);
                 }
                 PreparedTool::Execute(tool, context) => {
                     let future = execute_tool(
@@ -788,24 +790,88 @@ impl AgentLoopDriver<'_> {
                 }
             }
         }
-        // 即使取消或已有错误，也要等待所有已启动任务，并处理其进度与最终结果。
+        // 即使取消或已有错误，也要等待所有已启动任务，并处理其进度与单工具结果。
         self.drain_tools(&mut running, &mut updates, &mut results, &mut error)
             .await;
+
+        let mut ordered_results: Vec<AgentToolResult> = results
+            .into_iter()
+            .map(|result| {
+                result.expect("every committed tool call is collected before batch settlement")
+            })
+            .collect();
+
+        // 整批工具汇合完成后、任何 Final 提交与 ToolExecutionEnd 发出前，给上层单点聚合折叠窗口；
+        // 取消或已发生致命错误时跳过批次钩子，直接按收集结果完成配对收尾。
+        if error.is_none()
+            && !self.cancellation.is_cancelled()
+            && self.commits.failure().await.is_none()
+        {
+            let batch_ctx =
+                ToolBatchContext::new(assistant.clone(), calls.clone(), batch_context_snapshot);
+            match self
+                .hooks
+                .after_tool_batch(
+                    batch_ctx,
+                    ordered_results.clone(),
+                    self.cancellation.clone(),
+                )
+                .await
+            {
+                Ok(updated) if updated.len() == calls.len() => {
+                    ordered_results = updated;
+                }
+                Ok(updated) => {
+                    let mismatch = HookError::new(format!(
+                        "after_tool_batch returned {} results for {} tool calls",
+                        updated.len(),
+                        calls.len()
+                    ));
+                    error.get_or_insert_with(|| AgentError::new(AgentErrorKind::Hook(mismatch)));
+                }
+                Err(hook_err) => {
+                    error.get_or_insert_with(|| AgentError::new(AgentErrorKind::Hook(hook_err)));
+                }
+            }
+        }
+
         let mut ordered = Vec::with_capacity(calls.len());
-        for (call, result) in calls.iter().zip(results) {
-            let result =
-                result.expect("every committed tool call is settled before history insertion");
-            let message = AgentMessage::Model(Message::ToolResult(ToolResultMessage {
-                tool_call_id: call.id.clone(),
-                content: result.content.clone(),
-                is_error: result.is_error,
-            }));
-            // History pairing must complete even after an observer has failed.
-            let committed_count = self.new_messages.len();
-            if let Err(e) = self.append(message.clone()).await {
-                error.get_or_insert(e);
-                if self.new_messages.len() == committed_count {
-                    let _ = self.commit(message).await;
+        for (call, result) in calls.iter().zip(ordered_results) {
+            match self
+                .commits
+                .commit(ExecutionFact::ToolResult {
+                    call,
+                    result: &result,
+                    stage: ToolResultStage::Final,
+                })
+                .await
+            {
+                Ok(()) => {
+                    if let Err(e) = self
+                        .emit(AgentEvent::ToolExecutionEnd {
+                            call: call.clone(),
+                            result: result.clone(),
+                        })
+                        .await
+                    {
+                        error.get_or_insert(e);
+                    }
+                    let message = AgentMessage::Model(Message::ToolResult(ToolResultMessage {
+                        tool_call_id: call.id.clone(),
+                        content: result.content.clone(),
+                        is_error: result.is_error,
+                    }));
+                    // History pairing must complete even after an observer has failed.
+                    let committed_count = self.new_messages.len();
+                    if let Err(e) = self.append(message.clone()).await {
+                        error.get_or_insert(e);
+                        if self.new_messages.len() == committed_count {
+                            let _ = self.commit(message).await;
+                        }
+                    }
+                }
+                Err(e) => {
+                    error.get_or_insert_with(|| AgentError::new(AgentErrorKind::Commit(e)));
                 }
             }
             ordered.push(result);
@@ -814,7 +880,12 @@ impl AgentLoopDriver<'_> {
     }
     /// 依次检查取消、回复截断、工具注册、参数和执行前 hook。
     /// 普通拒绝转成工具结果供模型读取；配置或 hook 故障则使整轮失败。
-    async fn prepare_tool(&self, assistant: &AssistantMessage, call: &ToolCall) -> PreparedTool {
+    async fn prepare_tool(
+        &self,
+        assistant: &AssistantMessage,
+        call: &ToolCall,
+        batch_context_snapshot: &AgentContext,
+    ) -> PreparedTool {
         if self.cancellation.is_cancelled() {
             return PreparedTool::Result(AgentToolResult::error("tool cancelled before execution"));
         }
@@ -849,7 +920,7 @@ impl AgentLoopDriver<'_> {
         let context = ToolCallContext {
             assistant: assistant.clone(),
             call: call.clone(),
-            context: self.state.context.clone(),
+            context: batch_context_snapshot.clone(),
         };
         match self
             .hooks
@@ -866,39 +937,17 @@ impl AgentLoopDriver<'_> {
             Err(error) => PreparedTool::Failure(AgentError::new(AgentErrorKind::Hook(error))),
         }
     }
-    /// 统一结算真实或合成结果：保存批次结果，提交 Final，再发送 ToolExecutionEnd。
-    /// 对应的 ToolResultMessage 在整批结束后按调用顺序追加到历史。
-    async fn finish_tool(
+    /// 收集单个已完成或合成的工具结果，暂不提交 `Final` 或发出 `ToolExecutionEnd`，
+    /// 等待整批工具汇合经过 `after_tool_batch` 后按原始调用顺序统一结算。
+    fn collect_tool_result(
         &mut self,
         index: usize,
         call: &ToolCall,
         result: AgentToolResult,
         results: &mut [Option<AgentToolResult>],
-        error: &mut Option<AgentError>,
     ) {
         self.state.pending_tool_calls.remove(&call.id);
-        results[index] = Some(result.clone());
-        if let Err(e) = self
-            .commits
-            .commit(ExecutionFact::ToolResult {
-                call,
-                result: &result,
-                stage: ToolResultStage::Final,
-            })
-            .await
-        {
-            error.get_or_insert_with(|| AgentError::new(AgentErrorKind::Commit(e)));
-            return;
-        }
-        if let Err(e) = self
-            .emit(AgentEvent::ToolExecutionEnd {
-                call: call.clone(),
-                result,
-            })
-            .await
-        {
-            error.get_or_insert(e);
-        }
+        results[index] = Some(result);
     }
     /// 同时轮询工具任务和进度通道；进度发送方等待 ack，不能只等待工具完成。
     async fn drain_tools(
@@ -923,7 +972,7 @@ impl AgentLoopDriver<'_> {
                 }
                 Some(finished) = running.next() => {
                     if let Some(e) = finished.error { error.get_or_insert(e); }
-                    self.finish_tool(finished.index, &finished.call, finished.result, results, error).await;
+                    self.collect_tool_result(finished.index, &finished.call, finished.result, results);
                 }
             }
         }

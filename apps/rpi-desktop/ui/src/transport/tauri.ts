@@ -34,11 +34,14 @@ import type {
   ModelInfo,
   OpenSessionRequest,
   OpenSessionResponse,
+  PruneSessionRequest,
+  PruneSessionResponse,
   PublicConfig,
   RevokeGrantResponse,
   Run,
   ServerInfo,
   Session,
+  SessionContextView,
   SessionPermissionsView,
   SessionResources,
   SessionTreeView,
@@ -255,6 +258,14 @@ export class TauriIpcTransport implements RpiTransport {
 
   listItems(sessionId: string, params?: ListItemsParams): Promise<ListPage<Item>> {
     return invoke("list_items", { sessionId, input: params ?? null });
+  }
+
+  getSessionContext(sessionId: string): Promise<SessionContextView> {
+    return invoke("get_session_context", { sessionId });
+  }
+
+  pruneSession(sessionId: string, req?: PruneSessionRequest): Promise<PruneSessionResponse> {
+    return invoke("prune_session", { sessionId, req: req ?? null });
   }
 
   compactSession(

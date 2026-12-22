@@ -18,8 +18,9 @@ use rpi_protocol::{
     CheckoutResponse, CloseSessionRequest, CloseSessionResponse, CompactSessionRequest,
     CompactSessionResponse, CreateSessionRequest, DeleteSessionResponse, ExpandSkillRequest,
     ExpandSkillResponse, ExportFormat, ExportedSession, ForkSessionRequest, GcOptions, GcReport,
-    Item, ListPage, OpenSessionRequest, OpenSessionResponse, RepairReport, RepairTarget,
-    ResolveSessionPrefixResponse, RevokeGrantResponse, RunId, Session, SessionId, SessionKind,
+    Item, ListPage, OpenSessionRequest, OpenSessionResponse, PruneSessionRequest,
+    PruneSessionResponse, RepairReport, RepairTarget, ResolveSessionPrefixResponse,
+    RevokeGrantResponse, RunId, Session, SessionContextView, SessionId, SessionKind,
     SessionPermissionsView, SessionResources, SessionScopeFilter, SessionTreeView, SortOrder,
     UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
@@ -579,6 +580,54 @@ pub(crate) async fn list_items(
     Ok(Json(page))
 }
 
+/// Queries the authoritative compiled context view for a loaded or unloaded session
+/// (`GET /v1/sessions/{sessionId}/context`).
+#[utoipa::path(
+    get,
+    path = "/v1/sessions/{sessionId}/context",
+    tag = "items",
+    params(
+        ("sessionId" = SessionId, Path, description = "Session identifier (`ses_*`)")
+    ),
+    responses(
+        (status = 200, description = "Compiled model context budget, breakdown, and node dispositions", body = SessionContextView),
+        (status = 401, description = "Authentication failed", body = ApiErrorEnvelope),
+        (status = 404, description = "Session or referenced artifact not found", body = ApiErrorEnvelope)
+    )
+)]
+pub(crate) async fn get_session_context(
+    State(core): State<Arc<ServerCore>>,
+    ApiPath(session_id): ApiPath<SessionId>,
+) -> Result<Json<SessionContextView>, ServerError> {
+    Ok(Json(core.get_session_context(&session_id).await?))
+}
+
+/// Explicitly prunes historical tool outputs outside the recent protection window while idle
+/// (`POST /v1/sessions/{sessionId}/prune`).
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{sessionId}/prune",
+    tag = "items",
+    params(
+        ("sessionId" = SessionId, Path, description = "Session identifier (`ses_*`)")
+    ),
+    request_body = PruneSessionRequest,
+    responses(
+        (status = 200, description = "Historical tool outputs pruned", body = PruneSessionResponse),
+        (status = 400, description = "Invalid request or session not loaded", body = ApiErrorEnvelope),
+        (status = 401, description = "Authentication failed", body = ApiErrorEnvelope),
+        (status = 404, description = "Session not found", body = ApiErrorEnvelope),
+        (status = 409, description = "Session is busy", body = ApiErrorEnvelope)
+    )
+)]
+pub(crate) async fn prune_session(
+    State(core): State<Arc<ServerCore>>,
+    ApiPath(session_id): ApiPath<SessionId>,
+    OptionalApiJson(req): OptionalApiJson<PruneSessionRequest>,
+) -> Result<Json<PruneSessionResponse>, ServerError> {
+    Ok(Json(core.prune_session(&session_id, req).await?))
+}
+
 /// Compacts active context while preserving full original history (`POST /v1/sessions/{sessionId}/compact`).
 #[utoipa::path(
     post,
@@ -594,7 +643,7 @@ pub(crate) async fn list_items(
         (status = 401, description = "Authentication failed", body = ApiErrorEnvelope),
         (status = 404, description = "Session or item not found", body = ApiErrorEnvelope),
         (status = 409, description = "Session is busy", body = ApiErrorEnvelope),
-        (status = 422, description = "Invalid compaction boundary", body = ApiErrorEnvelope)
+        (status = 422, description = "Invalid compaction boundary or context overflow", body = ApiErrorEnvelope)
     )
 )]
 pub(crate) async fn compact_session(

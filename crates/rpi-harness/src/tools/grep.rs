@@ -46,19 +46,19 @@ pub struct GrepParams {
 #[derive(Debug, Clone)]
 pub struct GrepTool {
     cwd: PathBuf,
-    max_output_bytes: usize,
     executable: PathBuf,
 }
 impl GrepTool {
-    /// Uses rg from PATH and a byte budget for complete model-visible rows.
-    pub fn new(cwd: PathBuf, max_output_bytes: usize) -> Self {
+    /// Uses rg from PATH in `cwd`.
+    #[must_use]
+    pub fn new(cwd: PathBuf) -> Self {
         Self {
             cwd,
-            max_output_bytes,
             executable: "rg".into(),
         }
     }
     /// Selects a managed rg executable; no binaries are downloaded during execution.
+    #[must_use]
     pub fn with_executable(mut self, executable: PathBuf) -> Self {
         self.executable = executable;
         self
@@ -141,8 +141,7 @@ impl Tool for GrepTool {
                 args,
                 delimiter: b'\n',
             };
-            let mut matches =
-                Matches::new(root, is_directory, limit, context, self.max_output_bytes);
+            let mut matches = Matches::new(root, is_directory, limit, context);
             let exit = command
                 .run(&cx.cancellation, |record| matches.accept(record))
                 .await?;
@@ -202,7 +201,7 @@ struct Matches {
     rows: Rows,
 }
 impl Matches {
-    fn new(root: PathBuf, is_directory: bool, limit: u64, context: u64, bytes: usize) -> Self {
+    fn new(root: PathBuf, is_directory: bool, limit: u64, context: u64) -> Self {
         Self {
             root,
             is_directory,
@@ -213,7 +212,7 @@ impl Matches {
             lines_truncated: false,
             last_file: String::new(),
             trailing_end: 0,
-            rows: Rows::new(bytes),
+            rows: Rows::new(),
         }
     }
     fn accept(&mut self, record: &[u8]) -> Result<ControlFlow<()>, ToolError> {

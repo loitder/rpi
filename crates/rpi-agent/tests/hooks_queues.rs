@@ -5,9 +5,9 @@ use rpi_agent::{
     Agent, AgentErrorKind, AgentEvent, AgentHandle, AgentHooks, AgentMessage, AgentOptions,
     AgentState, AgentToolResult, BoxFuture, CancellationToken, EventSink, HookError, LoopOutcome,
     NextStepUpdate, QueueMode, RequestContext, RequestUpdate, StepContext, StepDecision,
-    StepOutcome, SubscriberError, ToolCallContext, ToolCallDecision,
+    StepOutcome, SubscriberError, ToolBatchContext, ToolCallContext, ToolCallDecision,
 };
-use rpi_ai::{Message, RequestOptions, StopReason};
+use rpi_ai::{Message, RequestOptions, StopReason, SystemBlock};
 use serde_json::json;
 use std::sync::{
     Arc, Mutex,
@@ -32,7 +32,7 @@ impl AgentHooks for Pipeline {
         self.record("request");
         Box::pin(async move {
             Ok(RequestUpdate {
-                context: Some(cx.context.with_system_prompt("updated")),
+                context: Some(cx.context.with_system(vec![SystemBlock::new("updated")])),
                 options: Some(RequestOptions {
                     max_tokens: Some(123),
                     ..RequestOptions::default()
@@ -88,6 +88,15 @@ impl AgentHooks for Pipeline {
         result.content = "rewritten".into();
         result.details = Some(json!({"application":"only"}));
         Box::pin(async move { Ok(result) })
+    }
+    fn after_tool_batch(
+        &self,
+        _: ToolBatchContext,
+        results: Vec<AgentToolResult>,
+        _: CancellationToken,
+    ) -> BoxFuture<'_, Result<Vec<AgentToolResult>, HookError>> {
+        self.record("batch");
+        Box::pin(async move { Ok(results) })
     }
     fn finish_step(
         &self,
@@ -147,6 +156,7 @@ async fn hooks_run_in_order_and_temporary_conversion_does_not_rewrite_history() 
             "before",
             "execute",
             "after",
+            "batch",
             "finish",
             "next",
             "request",
@@ -157,8 +167,8 @@ async fn hooks_run_in_order_and_temporary_conversion_does_not_rewrite_history() 
     );
     let requests = adapter.requests();
     assert_eq!(
-        requests[0].context.system_prompt.as_deref(),
-        Some("updated")
+        requests[0].context.system,
+        vec![SystemBlock::new("updated")]
     );
     assert_eq!(requests[0].options.max_tokens, Some(123));
     assert_eq!(
@@ -610,4 +620,172 @@ fn public_run_futures_are_send() {
             .prompt(vec![user("go")])
             .cancellation(CancellationToken::new()),
     );
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BatchHookFault {
+    LengthMismatch,
+    ExplicitError,
+}
+
+#[derive(Debug)]
+struct FaultyBatchHook {
+    fault: BatchHookFault,
+    finishes: AtomicUsize,
+}
+impl AgentHooks for FaultyBatchHook {
+    fn after_tool_batch(
+        &self,
+        _: ToolBatchContext,
+        mut results: Vec<AgentToolResult>,
+        _: CancellationToken,
+    ) -> BoxFuture<'_, Result<Vec<AgentToolResult>, HookError>> {
+        let fault = self.fault;
+        Box::pin(async move {
+            match fault {
+                BatchHookFault::LengthMismatch => {
+                    results.pop();
+                    Ok(results)
+                }
+                BatchHookFault::ExplicitError => Err(HookError::new("batch fold failed")),
+            }
+        })
+    }
+    fn finish_step(
+        &self,
+        cx: StepContext,
+        _: CancellationToken,
+    ) -> BoxFuture<'_, Result<StepDecision, HookError>> {
+        assert!(matches!(cx.outcome, StepOutcome::Failed(_)));
+        let paired = tool_results(&cx.new_messages);
+        assert_eq!(paired.len(), 2);
+        assert_eq!(paired[0].content, "a");
+        assert_eq!(paired[1].content, "b");
+        self.finishes.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(StepDecision::Default) })
+    }
+}
+
+#[tokio::test]
+async fn after_tool_batch_length_mismatch_or_error_fails_step_while_preserving_original_pairing() {
+    for fault in [
+        BatchHookFault::LengthMismatch,
+        BatchHookFault::ExplicitError,
+    ] {
+        let (options, _) = setup(vec![calls(
+            &[
+                ("1", "echo", json!({"text":"a"})),
+                ("2", "echo", json!({"text":"b"})),
+            ],
+            StopReason::ToolUse,
+        )]);
+        let hooks = Arc::new(FaultyBatchHook {
+            fault,
+            finishes: AtomicUsize::new(0),
+        });
+        let mut agent = Agent::new(AgentOptions {
+            hooks: hooks.clone(),
+            tools: vec![echo()],
+            ..options
+        })
+        .unwrap();
+        let error = agent
+            .prompt(vec![user("go")])
+            .cancellation(CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(error.kind(), AgentErrorKind::Hook(_)));
+        assert_eq!(hooks.finishes.load(Ordering::SeqCst), 1);
+        assert!(agent.state().pending_tool_calls().is_empty());
+        let paired = tool_results(error.new_messages());
+        assert_eq!(paired.len(), 2);
+        assert_eq!(paired[0].tool_call_id, "1");
+        assert_eq!(paired[0].content, "a");
+        assert_eq!(paired[1].tool_call_id, "2");
+        assert_eq!(paired[1].content, "b");
+    }
+}
+
+#[derive(Debug, Default)]
+struct BatchSpy {
+    fail_after_call: bool,
+    batch_called: AtomicUsize,
+}
+impl AgentHooks for BatchSpy {
+    fn after_tool_call(
+        &self,
+        _: ToolCallContext,
+        result: AgentToolResult,
+        _: CancellationToken,
+    ) -> BoxFuture<'_, Result<AgentToolResult, HookError>> {
+        let fail = self.fail_after_call;
+        Box::pin(async move {
+            if fail {
+                Err(HookError::new("single tool after-hook failed"))
+            } else {
+                Ok(result)
+            }
+        })
+    }
+    fn after_tool_batch(
+        &self,
+        _: ToolBatchContext,
+        results: Vec<AgentToolResult>,
+        _: CancellationToken,
+    ) -> BoxFuture<'_, Result<Vec<AgentToolResult>, HookError>> {
+        self.batch_called.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { Ok(results) })
+    }
+}
+
+#[tokio::test]
+async fn after_tool_batch_is_skipped_when_cancelled_or_after_earlier_fatal_error() {
+    // 1. Cancelled during tool execution -> after_tool_batch skipped.
+    let (options, _) = setup(vec![calls(
+        &[("1", "cancel_me", json!({"text":"a"}))],
+        StopReason::ToolUse,
+    )]);
+    let cancelling_tool = rpi_agent::RegisteredTool::from(tool("cancel_me", |_, cx| {
+        Box::pin(async move {
+            cx.cancellation.cancel();
+            Ok(AgentToolResult::text("cancelled"))
+        })
+    }));
+    let cancel_spy = Arc::new(BatchSpy::default());
+    let mut agent = Agent::new(AgentOptions {
+        hooks: cancel_spy.clone(),
+        tools: vec![cancelling_tool],
+        ..options
+    })
+    .unwrap();
+    let run = agent
+        .prompt(vec![user("go")])
+        .cancellation(CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(run.outcome, LoopOutcome::Cancelled);
+    assert_eq!(cancel_spy.batch_called.load(Ordering::SeqCst), 0);
+
+    // 2. Earlier fatal hook error -> after_tool_batch skipped.
+    let (options, _) = setup(vec![calls(
+        &[("1", "echo", json!({"text":"a"}))],
+        StopReason::ToolUse,
+    )]);
+    let error_spy = Arc::new(BatchSpy {
+        fail_after_call: true,
+        batch_called: AtomicUsize::new(0),
+    });
+    let mut agent = Agent::new(AgentOptions {
+        hooks: error_spy.clone(),
+        tools: vec![echo()],
+        ..options
+    })
+    .unwrap();
+    let err = agent
+        .prompt(vec![user("go")])
+        .cancellation(CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(matches!(err.kind(), AgentErrorKind::Hook(_)));
+    assert_eq!(error_spy.batch_called.load(Ordering::SeqCst), 0);
 }

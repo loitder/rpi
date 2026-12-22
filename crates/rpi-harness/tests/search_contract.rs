@@ -1,10 +1,9 @@
 //! Pi-compatible read-only exploration through real rg/fd processes.
 mod common;
-use common::Fixture;
-use rpi_agent::{AgentMessage, CancellationToken, RegisteredTool};
+use common::{Fixture, ToolResultEntry};
+use rpi_agent::{CancellationToken, RegisteredTool};
 use rpi_ai::{
-    ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderOptions, StopReason,
-    ToolResultMessage,
+    ApiKind, Auth, BlockKind, Client, ContentDelta, Model, ProviderOptions, StopReason,
     api::scripted::{ScriptStep, ScriptedAdapter},
     stream::AdapterEvent,
 };
@@ -85,7 +84,7 @@ fn scripted_client(scripts: Vec<Vec<ScriptStep>>) -> (Client, Model, ScriptedAda
 }
 
 struct SearchResult {
-    results: Vec<ToolResultMessage>,
+    results: Vec<ToolResultEntry>,
     details: BTreeMap<String, Value>,
 }
 fn readonly(root: &Path) -> WorkspaceOptions {
@@ -96,21 +95,25 @@ fn readonly(root: &Path) -> WorkspaceOptions {
 async fn run(settings: WorkspaceOptions, calls: &[(&str, &str, Value)]) -> SearchResult {
     let (client, model, adapter) = scripted_client(vec![response(calls), text("done")]);
     let mut session = Fixture::new(client, model, settings).await.unwrap();
-    let expected = session.projection().tools.clone();
+    let expected_names: Vec<String> = session
+        .resources()
+        .tools
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
     let mut events = session.subscribe();
     session
         .prompt(Input::from("inspect"), CancellationToken::new())
         .await
         .unwrap();
-    assert_eq!(adapter.requests()[0].context.tools, expected);
-    let results = session
-        .history()
+    let actual_names: Vec<String> = adapter.requests()[0]
+        .context
+        .tools
         .iter()
-        .filter_map(|entry| match entry {
-            AgentMessage::Model(Message::ToolResult(result)) => Some(result.clone()),
-            _ => None,
-        })
+        .map(|t| t.name.clone())
         .collect();
+    assert_eq!(actual_names, expected_names);
+    let results = session.tool_results();
     let mut details = BTreeMap::new();
     while let Ok(event) = events.try_recv() {
         if let ServerEventPayload::ItemCompleted { item, .. } = event
@@ -393,7 +396,7 @@ async fn search_outputs_keep_complete_rows_under_the_configured_byte_budget() {
         .unwrap();
     }
     let mut settings = readonly(root.path());
-    settings.max_output_bytes = 256;
+    settings.context.tool_output_max_bytes = 512;
     let output = run(
         settings,
         &[
@@ -403,12 +406,12 @@ async fn search_outputs_keep_complete_rows_under_the_configured_byte_budget() {
         ],
     )
     .await;
-    for (name, result) in ["grep", "find", "ls"].into_iter().zip(&output.results) {
+    for result in &output.results {
         assert!(!result.is_error);
-        assert_eq!(output.details[name]["truncation"]["truncated"], true);
-        assert_eq!(output.details[name]["truncation"]["totalLines"], 20);
-        let prefix = result.content.split("\n\n[").next().unwrap();
-        assert!(prefix.len() <= 256);
+        assert!(result.content.contains("truncated:"));
+        assert!(result.content.len() <= 512);
+        assert!(result.artifact_id.is_some());
+        let prefix = result.content.split("\n\n... [truncated:").next().unwrap();
         assert!(
             prefix
                 .lines()
@@ -439,10 +442,10 @@ async fn invalid_paths_patterns_and_missing_executables_become_tool_errors() {
         .retain(|tool| !matches!(tool, BuiltinTool::Grep | BuiltinTool::Find));
     let mut extension = Extension::new("missing-executables");
     extension.tools.push(RegisteredTool::new(
-        GrepTool::new(root.path().into(), 256).with_executable(root.path().join("no-rg")),
+        GrepTool::new(root.path().into()).with_executable(root.path().join("no-rg")),
     ));
     extension.tools.push(RegisteredTool::new(
-        FindTool::new(root.path().into(), 256).with_executable(root.path().join("no-fd")),
+        FindTool::new(root.path().into()).with_executable(root.path().join("no-fd")),
     ));
     settings.extensions.push(extension);
     let output = run(
@@ -482,9 +485,9 @@ async fn grep_and_find_reap_their_processes_before_a_cancelled_run_settles() {
         settings.builtin_tools.clear();
         let mut extension = Extension::new("slow");
         let tool: RegisteredTool = if name == "grep" {
-            RegisteredTool::new(GrepTool::new(root.path().into(), 256).with_executable(executable))
+            RegisteredTool::new(GrepTool::new(root.path().into()).with_executable(executable))
         } else {
-            RegisteredTool::new(FindTool::new(root.path().into(), 256).with_executable(executable))
+            RegisteredTool::new(FindTool::new(root.path().into()).with_executable(executable))
         };
         extension.tools.push(tool);
         settings.extensions.push(extension);
@@ -555,7 +558,7 @@ async fn grep_ignores_host_config_and_treats_shell_syntax_as_literal_data() {
     settings.builtin_tools.retain(|t| *t != BuiltinTool::Grep);
     let mut extension = Extension::new("configured");
     extension.tools.push(RegisteredTool::new(
-        GrepTool::new(root.path().into(), 4096).with_executable(executable),
+        GrepTool::new(root.path().into()).with_executable(executable),
     ));
     settings.extensions.push(extension);
     let output = run(

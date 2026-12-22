@@ -38,8 +38,12 @@ pub mod transform;
 pub mod transport;
 pub mod usage;
 pub use client::{Client, ClientBuilder};
-pub use context::{Context, Tool};
-pub use error::{CompleteError, ConfigError, RequestError, StreamError, StreamErrorKind};
+pub use context::{
+    AnthropicContextEditing, CacheHints, Context, SystemBlock, Tool, canonicalize_json_value,
+};
+pub use error::{
+    CompleteError, ConfigError, RequestError, StreamError, StreamErrorKind, classify_provider_error,
+};
 pub use message::{
     AssistantContent, AssistantMessage, Message, StopReason, ToolCall, ToolResultMessage,
     UserContent, UserMessage,
@@ -49,4 +53,5 @@ pub use provider::{Auth, ProviderOptions, Secret};
 pub use request::{ReasoningLevel, RequestControl, RequestOptions, ResourceLimits, ToolChoice};
 pub use stream::{AssistantStream, BlockKind, ContentDelta, StreamEvent};
 pub use tokio_util::sync::CancellationToken;
+pub use transform::{ResolvedModel, TransformReport, TransformedMessages, transform_messages};
 pub use usage::Usage;

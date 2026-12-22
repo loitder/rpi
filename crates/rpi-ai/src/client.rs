@@ -67,6 +67,25 @@ impl Client {
             })
             .ok_or_else(|| ConfigError::NotFound(format!("model {provider}/{id}")))
     }
+    /// Resolves `model` against this client's registered provider base URL into a [`ResolvedModel`].
+    #[must_use]
+    pub fn resolve_model(&self, model: &Model) -> ResolvedModel {
+        let endpoint = self
+            .0
+            .providers
+            .get(&model.key.provider)
+            .map(|p| p.base_url.clone())
+            .unwrap_or_default();
+        ResolvedModel {
+            model: model.clone(),
+            origin: MessageOrigin {
+                provider: model.key.provider.clone(),
+                api: model.api,
+                model: model.key.id.clone(),
+                endpoint,
+            },
+        }
+    }
     /// Validates all inputs and returns an owned lazy request.
     ///
     /// # Errors
@@ -103,7 +122,8 @@ impl Client {
                 model: model.clone(),
                 origin: origin.clone(),
             },
-        )?;
+        )?
+        .messages;
         let request = ApiRequest {
             model: model.clone(),
             provider: provider.clone(),

@@ -167,6 +167,8 @@ pub enum ErrorCode {
     InvalidCursor,
     /// Compaction boundary item does not lie on a valid retention boundary.
     InvalidCompactionBoundary,
+    /// Prompt context exceeded model window limits after bounded overflow recovery.
+    ContextOverflow,
     /// Session JSONL log is exclusively locked by another active owner.
     SessionLocked,
     /// Server capacity limits were exceeded; retry after backoff.
@@ -213,6 +215,7 @@ impl ErrorCode {
             Self::InvalidApprovalDecision => "invalid_approval_decision",
             Self::InvalidCursor => "invalid_cursor",
             Self::InvalidCompactionBoundary => "invalid_compaction_boundary",
+            Self::ContextOverflow => "context_overflow",
             Self::SessionLocked => "session_locked",
             Self::ServerOverloaded => "server_overloaded",
             Self::SessionFaulted => "session_faulted",
@@ -232,6 +235,7 @@ impl ErrorCode {
             | Self::InvalidApprovalDecision
             | Self::InvalidCursor
             | Self::InvalidCompactionBoundary
+            | Self::ContextOverflow
             | Self::NonTextArtifact
             | Self::UnsupportedMediaType => ErrorType::InvalidRequestError,
             Self::Unauthenticated | Self::InvalidToken => ErrorType::AuthenticationError,
@@ -295,6 +299,7 @@ impl ErrorCode {
             Self::InvalidApprovalDecision
             | Self::InvalidCursor
             | Self::InvalidCompactionBoundary
+            | Self::ContextOverflow
             | Self::NonTextArtifact => 422,
             Self::SessionLocked => 423,
             Self::ServerOverloaded => 429,
@@ -348,6 +353,7 @@ impl FromStr for ErrorCode {
             "invalid_approval_decision" => Ok(Self::InvalidApprovalDecision),
             "invalid_cursor" => Ok(Self::InvalidCursor),
             "invalid_compaction_boundary" => Ok(Self::InvalidCompactionBoundary),
+            "context_overflow" => Ok(Self::ContextOverflow),
             "session_locked" => Ok(Self::SessionLocked),
             "server_overloaded" => Ok(Self::ServerOverloaded),
             "session_faulted" => Ok(Self::SessionFaulted),

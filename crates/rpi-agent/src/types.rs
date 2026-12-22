@@ -1,6 +1,6 @@
 use crate::{AgentError, RegisteredTool, ToolRegistrationError};
 use rpi_ai::message::PartialAssistantMessage;
-use rpi_ai::{AssistantMessage, Message, Usage};
+use rpi_ai::{AssistantMessage, CacheHints, Message, SystemBlock, Usage};
 use serde::{Deserialize, Serialize};
 
 /// An application history entry, independently convertible to model input.
@@ -23,24 +23,34 @@ impl From<Message> for AgentMessage {
     }
 }
 
-/// History, system instructions and executable tools used by the loop.
+/// History, segmented system instructions, cache hints, and executable tools used by the loop.
 #[derive(Debug, Clone, Default)]
 pub struct AgentContext {
-    pub(crate) system_prompt: Option<String>,
+    pub(crate) system: Vec<SystemBlock>,
+    pub(crate) cache: CacheHints,
     pub(crate) messages: Vec<AgentMessage>,
     pub(crate) tools: Vec<RegisteredTool>,
 }
 impl AgentContext {
     /// Creates an empty context.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
-    /// Replaces the system instruction.
-    pub fn with_system_prompt(mut self, prompt: impl Into<String>) -> Self {
-        self.system_prompt = Some(prompt.into());
+    /// Replaces the ordered static system instruction segments.
+    #[must_use]
+    pub fn with_system(mut self, system: Vec<SystemBlock>) -> Self {
+        self.system = system;
+        self
+    }
+    /// Replaces the prompt-caching and server-side context-editing hints.
+    #[must_use]
+    pub fn with_cache_hints(mut self, cache: CacheHints) -> Self {
+        self.cache = cache;
         self
     }
     /// Replaces the history.
+    #[must_use]
     pub fn with_messages(mut self, messages: Vec<AgentMessage>) -> Self {
         self.messages = messages;
         self
@@ -78,15 +88,23 @@ impl AgentContext {
         crate::tool::validate_tools(&self.tools)?;
         Ok(self)
     }
-    /// Current system instruction.
-    pub fn system_prompt(&self) -> Option<&str> {
-        self.system_prompt.as_deref()
+    /// Current static system instruction segments.
+    #[must_use]
+    pub fn system(&self) -> &[SystemBlock] {
+        &self.system
+    }
+    /// Current prompt-caching and server-side context-editing hints.
+    #[must_use]
+    pub fn cache_hints(&self) -> &CacheHints {
+        &self.cache
     }
     /// Complete application history.
+    #[must_use]
     pub fn messages(&self) -> &[AgentMessage] {
         &self.messages
     }
     /// Executable tools, in registration order.
+    #[must_use]
     pub fn tools(&self) -> &[RegisteredTool] {
         &self.tools
     }

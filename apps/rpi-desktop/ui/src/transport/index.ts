@@ -29,12 +29,15 @@ import type {
   ModelInfo,
   OpenSessionRequest,
   OpenSessionResponse,
+  PruneSessionRequest,
+  PruneSessionResponse,
   PublicConfig,
   RevokeGrantResponse,
   Run,
   ServerEvent,
   ServerInfo,
   Session,
+  SessionContextView,
   SessionPermissionsView,
   SessionResources,
   SessionScopeFilter,
@@ -140,6 +143,8 @@ export interface RpiTransport {
   clearSessionGrants(sessionId: string): Promise<RevokeGrantResponse>;
 
   listItems(sessionId: string, params?: ListItemsParams): Promise<ListPage<Item>>;
+  getSessionContext(sessionId: string): Promise<SessionContextView>;
+  pruneSession(sessionId: string, req?: PruneSessionRequest): Promise<PruneSessionResponse>;
   compactSession(
     sessionId: string,
     req?: CompactSessionRequest

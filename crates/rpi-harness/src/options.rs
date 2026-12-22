@@ -47,6 +47,7 @@ pub struct SessionOptions {
 
 impl SessionOptions {
     /// Uses the current directory, in-memory persistence and the model's output token limit.
+    #[must_use]
     pub fn new(client: Client, model: Model) -> Self {
         let request_options = RequestOptions {
             max_tokens: model.max_output_tokens,
@@ -114,7 +115,7 @@ pub enum SessionPersistence {
     #[default]
     Memory,
     /// Create a lazy-materialized draft in memory; materialize under `store_root/<id>/` on first
-    /// substantive write (Run, Rename, Archive, Checkout, or Compact).
+    /// substantive write (Run, Rename, Archive, Checkout, Prune, or Compact).
     Draft {
         /// Root directory where the session directory will be created upon materialization.
         store_root: PathBuf,
@@ -126,15 +127,14 @@ pub enum SessionPersistence {
     },
 }
 
-/// Local workspace and per-run execution limits; no global process cwd is changed.
+/// Local workspace, context governance, and per-run execution limits; no global process cwd is changed.
 #[derive(Clone)]
 pub struct WorkspaceOptions {
-    /// Immutable tool permission policy; defaults to workspace reads only.
+    /// Immutable tool permission policy; defaults to workspace reads/edits under `auto` mode.
     pub permissions: crate::PermissionOptions,
-    /// Base directory for tools and ancestor AGENTS discovery.
+    /// Base directory for tools and ancestor `AGENTS.md` discovery.
     pub cwd: PathBuf,
-    /// Maximum model-inference + tool-batch steps per run (excluding in-step transient retries);
-    /// defaults to 32.
+    /// Maximum model-inference + tool-batch steps per run (excluding in-step retries); defaults to 32.
     pub max_steps: usize,
     /// Additional attempts per failed model generation within a step, default zero.
     /// Only transient stream failures are retried; tool execution is never replayed and
@@ -142,9 +142,6 @@ pub struct WorkspaceOptions {
     pub model_retries: usize,
     /// Default and maximum wall time for a bash call, default 120 seconds.
     pub bash_timeout: Duration,
-    /// Builtin preview byte budget, default 32 KiB; bash divides it between streams.
-    /// Truncation notices are extra. Extension and MCP outputs are not rewritten.
-    pub max_output_bytes: usize,
     /// Ordered built-in tool selection; defaults to read, edit, write and bash.
     /// An empty list disables builtins. Remove a builtin before replacing its name
     /// through an extension; duplicate names are rejected at session creation.
@@ -155,13 +152,10 @@ pub struct WorkspaceOptions {
     pub global_instruction_files: Vec<PathBuf>,
     /// Global baseline skill directories prepended before workspace ancestor skill directories.
     pub global_skill_directories: Vec<PathBuf>,
-    /// Additional directories containing skill subdirectories with SKILL.md files (highest precedence).
+    /// Additional directories containing skill subdirectories with `SKILL.md` files (highest precedence).
     pub skill_directories: Vec<PathBuf>,
-    /// Optional conservative context byte budget checked before model requests.
-    pub context_budget: Option<usize>,
-    /// Generate and durably append summaries when the byte budget is exceeded.
-    /// Requires `context_budget`; disabled by default.
-    pub auto_compact: bool,
+    /// Four-layer context assembly, prompt caching, output offloading, pruning, and compaction settings.
+    pub context: crate::context::ContextOptions,
     /// Optional pre-loaded multi-tier policy snapshot (`rpi-policy`).
     /// When `None`, defaults to [`rpi_policy::PolicySnapshot::empty`] without reading disk.
     pub policy_snapshot: Option<rpi_policy::PolicySnapshot>,
@@ -189,14 +183,12 @@ impl fmt::Debug for WorkspaceOptions {
             .field("max_steps", &self.max_steps)
             .field("model_retries", &self.model_retries)
             .field("bash_timeout", &self.bash_timeout)
-            .field("max_output_bytes", &self.max_output_bytes)
             .field("builtin_tools", &self.builtin_tools)
             .field("extensions", &self.extensions)
             .field("global_instruction_files", &self.global_instruction_files)
             .field("global_skill_directories", &self.global_skill_directories)
             .field("skill_directories", &self.skill_directories)
-            .field("context_budget", &self.context_budget)
-            .field("auto_compact", &self.auto_compact)
+            .field("context", &self.context)
             .field("policy_snapshot", &self.policy_snapshot)
             .field("repo_policy_summary", &self.repo_policy_summary)
             .field("has_rule_persister", &self.rule_persister.is_some())
@@ -210,7 +202,8 @@ impl fmt::Debug for WorkspaceOptions {
 }
 
 impl WorkspaceOptions {
-    /// Sets a working directory and conservative execution/output limits.
+    /// Sets a working directory and conservative execution/context defaults.
+    #[must_use]
     pub fn new(cwd: impl Into<PathBuf>) -> Self {
         Self {
             permissions: crate::PermissionOptions::default(),
@@ -218,14 +211,12 @@ impl WorkspaceOptions {
             max_steps: 32,
             model_retries: 0,
             bash_timeout: Duration::from_secs(120),
-            max_output_bytes: 32 * 1024,
             builtin_tools: crate::tools::BuiltinTool::coding(),
             extensions: Vec::new(),
             global_instruction_files: Vec::new(),
             global_skill_directories: Vec::new(),
             skill_directories: Vec::new(),
-            context_budget: None,
-            auto_compact: false,
+            context: crate::context::ContextOptions::default(),
             policy_snapshot: None,
             repo_policy_summary: None,
             rule_persister: None,

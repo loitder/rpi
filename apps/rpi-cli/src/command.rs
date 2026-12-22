@@ -12,9 +12,9 @@ use rpi_protocol::{
     ArchivedFilter, CheckoutRequest, CheckoutResponse, CompactSessionRequest,
     CompactSessionResponse, CreateSessionRequest, EnqueueInputRequest, ExpandSkillRequest,
     ForkSessionRequest, Input as ProtocolInput, InputDelivery, ItemId, ModelInfo,
-    OpenSessionRequest, PermissionModeDto, ResourceEntry, RunId, Session, SessionId,
-    SessionPermissionsView, SessionTreeView, StartRunRequest, UpdateSessionPermissionsRequest,
-    UpdateSessionRequest,
+    OpenSessionRequest, PermissionModeDto, PruneSessionRequest, PruneSessionResponse,
+    ResourceEntry, RunId, Session, SessionContextView, SessionId, SessionPermissionsView,
+    SessionTreeView, StartRunRequest, UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 
 #[derive(Debug, Parser)]
@@ -70,11 +70,21 @@ enum Slash {
     Tree,
     /// Check out ITEM (or root) as the active branch head
     Checkout { item: String },
-    /// Commit SUMMARY and retain history starting at ITEM
+    /// Inspect compiled model context budget, cache hit rate, breakdown, and node dispositions
+    Context,
+    /// Prune historical tool outputs outside the recent protection window while idle
+    Prune {
+        /// Optional override for the recent thermal protection window in tokens
+        protect_recent_tokens: Option<u64>,
+    },
+    /// Summarize older conversation history into an anchored compaction checkpoint
     Compact {
-        item: ItemId,
+        /// Retain verbatim history starting at ITEM_ID
+        #[arg(long = "keep", value_name = "ITEM_ID")]
+        keep: Option<ItemId>,
+        /// Optional focus instructions for automatic summarization
         #[arg(value_parser = nonblank, allow_hyphen_values = true)]
-        summary: String,
+        instructions: Option<String>,
     },
     /// List available workspace skills
     Skills,
@@ -138,7 +148,36 @@ impl Input {
                     argv.push(rest);
                 }
             }
-            "compact" | "skill" => {
+            "compact" => {
+                let trimmed = rest.trim_start();
+                if let Some(after_eq) = trimmed.strip_prefix("--keep=") {
+                    let (item_tok, tail) = field(after_eq);
+                    argv.push("--keep");
+                    if !item_tok.is_empty() {
+                        argv.push(item_tok);
+                    }
+                    if !tail.trim().is_empty() {
+                        argv.push(tail);
+                    }
+                } else if trimmed == "--keep"
+                    || trimmed
+                        .strip_prefix("--keep")
+                        .is_some_and(|s| s.starts_with(char::is_whitespace))
+                {
+                    let (_, after_flag) = field(trimmed);
+                    let (item_tok, tail) = field(after_flag.trim_start());
+                    argv.push("--keep");
+                    if !item_tok.is_empty() {
+                        argv.push(item_tok);
+                    }
+                    if !tail.trim().is_empty() {
+                        argv.push(tail);
+                    }
+                } else if !rest.trim().is_empty() {
+                    argv.push(rest);
+                }
+            }
+            "skill" => {
                 let (first, tail) = field(rest.trim_start());
                 if !first.is_empty() {
                     argv.push(first);
@@ -169,15 +208,10 @@ fn field(text: &str) -> (&str, &str) {
 
 pub(crate) enum Outcome {
     ApprovalResponded,
-    Started {
-        #[allow(dead_code)]
-        session_id: SessionId,
-        #[allow(dead_code)]
-        run_id: RunId,
-    },
-    Steering(#[allow(dead_code)] RunId),
-    Queued(#[allow(dead_code)] RunId),
-    Cancelled(#[allow(dead_code)] RunId),
+    Started,
+    Steering,
+    Queued,
+    Cancelled,
     Switched(Box<Session>),
     SessionUpdated(Box<Session>),
     SessionDeleted(SessionId),
@@ -191,11 +225,9 @@ pub(crate) enum Outcome {
     Models(Vec<ModelInfo>),
     CheckedOut(CheckoutResponse),
     Tree(SessionTreeView),
-    Compacted {
-        item: ItemId,
-        #[allow(dead_code)]
-        response: Box<CompactSessionResponse>,
-    },
+    Context(Box<SessionContextView>),
+    Pruned(PruneSessionResponse),
+    Compacted(Box<CompactSessionResponse>),
     Skills(Vec<ResourceEntry>),
     PermissionsPanel(Box<SessionPermissionsView>),
     PermissionsUpdated(Box<SessionPermissionsView>),
@@ -287,7 +319,7 @@ pub(crate) async fn execute(ctx: CommandContext, input: Input) -> anyhow::Result
         Slash::Cancel => {
             let run_id = active_run(&ctx)?;
             ctx.client.cancel_run(&ctx.session_id, &run_id).await?;
-            Outcome::Cancelled(run_id)
+            Outcome::Cancelled
         }
         Slash::FollowUp { text } => {
             let run_id = active_run(&ctx)?;
@@ -301,7 +333,7 @@ pub(crate) async fn execute(ctx: CommandContext, input: Input) -> anyhow::Result
                     },
                 )
                 .await?;
-            Outcome::Queued(run_id)
+            Outcome::Queued
         }
         Slash::New => {
             let created = ctx
@@ -357,22 +389,37 @@ pub(crate) async fn execute(ctx: CommandContext, input: Input) -> anyhow::Result
                 .await?;
             Outcome::CheckedOut(resp)
         }
-        Slash::Compact { item, summary } => {
+        Slash::Context => {
+            let view = ctx.client.get_session_context(&ctx.session_id).await?;
+            Outcome::Context(Box::new(view))
+        }
+        Slash::Prune {
+            protect_recent_tokens,
+        } => {
+            let resp = ctx
+                .client
+                .prune_session(
+                    &ctx.session_id,
+                    PruneSessionRequest {
+                        protect_recent_tokens,
+                    },
+                )
+                .await?;
+            Outcome::Pruned(resp)
+        }
+        Slash::Compact { keep, instructions } => {
             let resp = ctx
                 .client
                 .compact_session(
                     &ctx.session_id,
                     CompactSessionRequest {
-                        summary: Some(summary),
-                        retained_from_item_id: Some(item.clone()),
-                        instructions: None,
+                        summary: None,
+                        retained_from_item_id: keep,
+                        instructions,
                     },
                 )
                 .await?;
-            Outcome::Compacted {
-                item,
-                response: Box::new(resp),
-            }
+            Outcome::Compacted(Box::new(resp))
         }
         Slash::Skills => {
             let resources = ctx.client.session_resources(&ctx.session_id).await?;
@@ -448,10 +495,9 @@ async fn submit(ctx: &CommandContext, text: String) -> anyhow::Result<Outcome> {
                 },
             )
             .await?;
-        Ok(Outcome::Steering(run_id.clone()))
+        Ok(Outcome::Steering)
     } else {
-        let run = ctx
-            .client
+        ctx.client
             .start_run(
                 &ctx.session_id,
                 StartRunRequest {
@@ -462,10 +508,7 @@ async fn submit(ctx: &CommandContext, text: String) -> anyhow::Result<Outcome> {
                 None,
             )
             .await?;
-        Ok(Outcome::Started {
-            session_id: ctx.session_id.clone(),
-            run_id: run.id,
-        })
+        Ok(Outcome::Started)
     }
 }
 
@@ -478,7 +521,8 @@ mod tests {
         let tail = "  \"code\"\n  $HOME `echo x`  ";
         for line in [
             format!("/follow-up {tail}"),
-            format!("/compact itm_000012 {tail}"),
+            format!("/compact {tail}"),
+            format!("/compact --keep itm_000012 {tail}"),
             format!("/skill test {tail}"),
         ] {
             let Input(InputKind::Slash(command)) = Input::parse(&line).unwrap() else {
@@ -486,7 +530,7 @@ mod tests {
             };
             let actual = match command {
                 Slash::FollowUp { text } => text,
-                Slash::Compact { summary, .. } => summary,
+                Slash::Compact { instructions, .. } => instructions.expect("instructions"),
                 Slash::Skill { arguments, .. } => arguments,
                 _ => panic!("unexpected command for {line}"),
             };
@@ -495,11 +539,59 @@ mod tests {
     }
 
     #[test]
+    fn compact_context_and_prune_parse_cleanly() {
+        let Input(InputKind::Slash(Slash::Compact { keep, instructions })) =
+            Input::parse("/compact").unwrap()
+        else {
+            panic!("expected /compact");
+        };
+        assert!(keep.is_none());
+        assert!(instructions.is_none());
+
+        let Input(InputKind::Slash(Slash::Compact { keep, instructions })) =
+            Input::parse("/compact --keep itm_000042").unwrap()
+        else {
+            panic!("expected /compact --keep");
+        };
+        assert_eq!(keep, Some("itm_000042".parse().unwrap()));
+        assert!(instructions.is_none());
+
+        let Input(InputKind::Slash(Slash::Compact { keep, instructions })) =
+            Input::parse("/compact --keep=itm_000042 preserve auth invariants").unwrap()
+        else {
+            panic!("expected /compact --keep=...");
+        };
+        assert_eq!(keep, Some("itm_000042".parse().unwrap()));
+        assert_eq!(instructions.as_deref(), Some("preserve auth invariants"));
+
+        assert!(matches!(
+            Input::parse("/context").unwrap(),
+            Input(InputKind::Slash(Slash::Context))
+        ));
+        assert!(matches!(
+            Input::parse("/prune").unwrap(),
+            Input(InputKind::Slash(Slash::Prune {
+                protect_recent_tokens: None
+            }))
+        ));
+        assert!(matches!(
+            Input::parse("/prune 12000").unwrap(),
+            Input(InputKind::Slash(Slash::Prune {
+                protect_recent_tokens: Some(12_000)
+            }))
+        ));
+    }
+
+    #[test]
     fn commands_validate_arity_and_reject_removed_legacy_commands() {
         for input in [
             "/new extra",
             "/resume",
-            "/compact itm_000001",
+            "/compact --keep",
+            "/compact --keep bad_item_id",
+            "/context extra",
+            "/prune not_a_number",
+            "/prune 100 200",
             "/follow-up   ",
             "/status extra",
             "/model",

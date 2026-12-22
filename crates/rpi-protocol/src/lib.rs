@@ -16,6 +16,7 @@
 mod api;
 mod approval;
 mod content;
+mod context;
 mod error;
 mod event;
 mod id;
@@ -44,6 +45,12 @@ pub use approval::{
     ApprovalStatus, RiskLevelDto, ToolOrigin,
 };
 pub use content::{ContentPart, Input, InputDelivery};
+pub use context::{
+    BudgetSource, ContextBreakdownView, ContextBudgetView, ContextNodeStatus, ContextNodeView,
+    ContextToolGroupView, ContextToolsView, PruneReason, PruneSessionRequest, PruneSessionResponse,
+    SessionContextView, StepCacheStatsView, SystemBlockKind, SystemBlockView, ThinkingStatus,
+    ToolOriginKind,
+};
 pub use error::{
     ApiErrorBody, ApiErrorEnvelope, ErrorCode, ErrorType, ParseErrorCodeError, ParseIdError,
     ParseSequenceError, ParseTimestampError,

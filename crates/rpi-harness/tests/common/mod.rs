@@ -3,14 +3,15 @@
     dead_code,
     reason = "each integration suite uses a different subset of actor fixture helpers"
 )]
-use rpi_agent::{AgentMessage, CancellationToken};
+use rpi_agent::CancellationToken;
 use rpi_ai::{Client, Model};
 use rpi_harness::{
-    ContextProjection, PromptSnapshot, Runtime, RuntimeError, SessionError, SessionHandle,
-    SessionOptions, SessionPersistence, WorkspaceOptions,
+    Runtime, RuntimeError, SessionError, SessionHandle, SessionOptions, SessionPersistence,
+    WorkspaceOptions,
 };
 use rpi_protocol::{
-    Input, Run, RunId, RunStatus, ServerEvent, ServerEventPayload, SessionId, SessionTreeView,
+    Input, Item, Run, RunId, RunStatus, ServerEvent, ServerEventPayload, SessionContextView,
+    SessionId, SessionResources, SessionTreeView,
 };
 use std::{path::Path, sync::Arc};
 
@@ -18,11 +19,21 @@ pub struct Fixture {
     runtime: Runtime,
     handle: SessionHandle,
     settings: WorkspaceOptions,
-    resources: PromptSnapshot,
-    projection: ContextProjection,
+    resources: SessionResources,
+    context: SessionContextView,
+    items: Vec<Item>,
     tree: SessionTreeView,
     pending: Vec<Input>,
     last: Option<Run>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolResultEntry {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub content: String,
+    pub is_error: bool,
+    pub artifact_id: Option<rpi_protocol::ArtifactId>,
 }
 
 pub struct DisplayReceiver(tokio::sync::broadcast::Receiver<ServerEvent>);
@@ -118,31 +129,32 @@ impl Fixture {
         handle: SessionHandle,
         settings: WorkspaceOptions,
     ) -> Result<Self, RuntimeError> {
-        let resources = handle.prompt_snapshot().await?;
-        let mut fixture = Self {
+        let resources = handle.resources().await?;
+        let context = handle.context_view().await?;
+        let tree = handle.tree(true).await?;
+        let pending = handle.pending_inputs().await?;
+        let snap = handle.snapshot();
+        Ok(Self {
             runtime,
             handle,
             settings,
             resources,
-            projection: Default::default(),
-            tree: SessionTreeView {
-                session_id: SessionId::try_new("ses_placeholder").expect("valid"),
-                head_item_id: None,
-                record_seq: rpi_protocol::Sequence::ZERO,
-                nodes: Vec::new(),
-            },
-            pending: Vec::new(),
-            last: None,
-        };
-        fixture.refresh().await?;
-        Ok(fixture)
+            context,
+            items: snap.items,
+            tree,
+            pending,
+            last: snap.latest_run,
+        })
     }
 
-    async fn refresh(&mut self) -> Result<(), SessionError> {
-        self.projection = self.handle.projection().await?;
+    pub async fn refresh(&mut self) -> Result<(), SessionError> {
+        self.resources = self.handle.resources().await?;
+        self.context = self.handle.context_view().await?;
         self.tree = self.handle.tree(true).await?;
         self.pending = self.handle.pending_inputs().await?;
-        self.last = self.handle.snapshot().latest_run;
+        let snap = self.handle.snapshot();
+        self.items = snap.items;
+        self.last = snap.latest_run;
         Ok(())
     }
 
@@ -193,12 +205,49 @@ impl Fixture {
         self.run_accepted(run.id, cancellation).await
     }
 
-    pub fn history(&self) -> &[AgentMessage] {
-        &self.projection.messages
+    pub fn items(&self) -> &[Item] {
+        &self.items
     }
 
-    pub fn projection(&self) -> &ContextProjection {
-        &self.projection
+    pub fn tool_results(&self) -> Vec<ToolResultEntry> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                Item::ToolCall {
+                    call_id,
+                    tool_name,
+                    output: Some(parts),
+                    is_error,
+                    artifact_id,
+                    ..
+                } => {
+                    let content = parts
+                        .iter()
+                        .filter_map(|p| match p {
+                            rpi_protocol::ContentPart::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Some(ToolResultEntry {
+                        tool_call_id: call_id.clone(),
+                        tool_name: tool_name.clone(),
+                        content,
+                        is_error: is_error.unwrap_or(false),
+                        artifact_id: artifact_id.clone(),
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn context_view(&self) -> &SessionContextView {
+        &self.context
+    }
+
+    pub fn resources(&self) -> &SessionResources {
+        &self.resources
     }
 
     pub fn tree(&self) -> &SessionTreeView {
@@ -207,10 +256,6 @@ impl Fixture {
 
     pub fn pending_inputs(&self) -> &[Input] {
         &self.pending
-    }
-
-    pub fn prompt_snapshot(&self) -> &PromptSnapshot {
-        &self.resources
     }
 
     pub fn settings(&self) -> &WorkspaceOptions {

@@ -497,9 +497,13 @@ async fn checkout_and_compaction_update_the_active_projection_and_preserve_branc
         .await
         .unwrap();
     assert!(matches!(compaction_item, Item::Compaction { .. }));
-    let projection = session.projection().await.unwrap();
-    assert_eq!(projection.messages.len(), 3);
-    assert_eq!(projection.sources.len(), projection.messages.len());
+    let ctx = session.context_view().await.unwrap();
+    let non_compacted = ctx
+        .nodes
+        .iter()
+        .filter(|n| n.status != rpi_protocol::ContextNodeStatus::Compacted)
+        .count();
+    assert_eq!(non_compacted, 3);
     assert_eq!(session.tree(false).await.unwrap().nodes.len(), 7);
     session.checkout(Some(first_cursor)).await.unwrap();
     assert_eq!(session.snapshot().items.len(), 2);
@@ -527,7 +531,7 @@ impl rpi_agent::AgentHooks for PersistEnvironment {
                         .context
                         .with_tools(Vec::new())
                         .unwrap()
-                        .with_system_prompt("persistent system"),
+                        .with_system(vec![rpi_ai::SystemBlock::new("persistent system")]),
                 ),
                 model: Some(context.model),
                 options: Some(context.options),
@@ -565,12 +569,17 @@ async fn accepted_hook_environment_changes_persist_into_the_next_run() {
         assert_eq!(request.model.key.id, "persisted");
         assert_eq!(request.options.max_tokens, Some(37));
         assert_eq!(
-            request.context.system_prompt.as_deref(),
-            Some("persistent system")
+            request
+                .context
+                .system
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect::<Vec<_>>(),
+            ["persistent system"]
         );
         assert!(request.context.tools.is_empty());
     }
-    assert!(session.projection().await.unwrap().tools.is_empty());
+    assert_eq!(session.context_view().await.unwrap().tools.total_count, 0);
     runtime.shutdown().await.unwrap();
 }
 

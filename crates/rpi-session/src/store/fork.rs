@@ -51,16 +51,25 @@ impl SessionStore {
             source_artifacts.link_or_copy_to(art_id, &child_artifacts_dir)?;
         }
 
+        let trailing_latest_env = if snapshot.latest_env != snapshot.baseline_env {
+            snapshot.latest_env
+        } else {
+            None
+        };
         let mut events = Vec::with_capacity(
-            usize::from(snapshot.environment.is_some())
+            usize::from(snapshot.baseline_env.is_some())
                 + snapshot.nodes.len()
+                + usize::from(trailing_latest_env.is_some())
                 + snapshot.prunes.len(),
         );
-        if let Some(env) = snapshot.environment {
+        if let Some(env) = snapshot.baseline_env {
             events.push(LogEvent::EnvironmentSnapshot(env));
         }
         for node in snapshot.nodes {
             events.push(LogEvent::HistoryNode { node });
+        }
+        if let Some(env) = trailing_latest_env {
+            events.push(LogEvent::EnvironmentSnapshot(env));
         }
         for prune in snapshot.prunes {
             events.push(LogEvent::ContextPruned(prune));

@@ -104,10 +104,18 @@ pub fn build_router(core: Arc<ServerCore>) -> Router {
             "/v1/sessions/{sessionId}/permissions/grants/{grantId}",
             delete(routes::sessions::revoke_session_grant),
         )
-        // Items, compaction & tree
+        // Items, context, pruning, compaction & tree
         .route(
             "/v1/sessions/{sessionId}/items",
             get(routes::sessions::list_items),
+        )
+        .route(
+            "/v1/sessions/{sessionId}/context",
+            get(routes::sessions::get_session_context),
+        )
+        .route(
+            "/v1/sessions/{sessionId}/prune",
+            post(routes::sessions::prune_session),
         )
         .route(
             "/v1/sessions/{sessionId}/compact",

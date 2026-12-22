@@ -2,14 +2,15 @@ use super::{
     SessionStatus, SessionView,
     command::{Command, OpenSessionOverrides},
 };
-use crate::{ApprovalMode, ContextProjection, ItemQuery, PromptSnapshot, SessionError};
+use crate::{ApprovalMode, ItemQuery, SessionError};
 use rpi_agent::CancellationToken;
 use rpi_ai::{Client, Model, RequestOptions};
 use rpi_protocol::{
     ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ArtifactId,
-    ArtifactLinesPage, ExpandSkillResponse, Input, InputDelivery, Item, ItemId, ListPage, Run,
-    RunId, Sequence, ServerEvent, Session, SessionCloseReason, SessionId, SessionPermissionsView,
-    SessionResources, SessionTreeView, SortOrder, StepSummary, UpdateSessionRequest,
+    ArtifactLinesPage, ExpandSkillResponse, Input, InputDelivery, Item, ItemId, ListPage,
+    PruneSessionRequest, PruneSessionResponse, Run, RunId, Sequence, ServerEvent, Session,
+    SessionCloseReason, SessionContextView, SessionId, SessionPermissionsView, SessionResources,
+    SessionTreeView, SortOrder, StepSummary, UpdateSessionRequest,
 };
 use rpi_session::{ArtifactBlob, ArtifactStore};
 use std::sync::Arc;
@@ -545,13 +546,14 @@ impl SessionHandle {
         receive.await.map_err(|_| SessionError::Closed)?
     }
 
-    /// Reads the committed active context projection and source mapping.
+    /// Queries the authoritative compiled [`SessionContextView`] (`GET /context`) for this live
+    /// session without blocking active execution or manual compaction.
     ///
     /// # Errors
-    /// Returns [`SessionError::Closed`] when the owner no longer accepts requests.
-    pub async fn projection(&self) -> Result<ContextProjection, SessionError> {
+    /// Returns [`SessionError`] if a referenced artifact cannot be read or the session is closed.
+    pub async fn context_view(&self) -> Result<SessionContextView, SessionError> {
         let (reply, receive) = oneshot::channel();
-        self.send(Command::Projection { reply }).await?;
+        self.send(Command::Context { reply }).await?;
         receive.await.map_err(|_| SessionError::Closed)?
     }
 
@@ -565,13 +567,17 @@ impl SessionHandle {
         receive.await.map_err(|_| SessionError::Closed)?
     }
 
-    /// Reads the loaded prompt snapshot (system prompt, instruction sources, and skill catalog).
+    /// Explicitly prunes historical tool result outputs outside the requested recent protection
+    /// window while idle, recording an orthogonal `ContextPruned` event and emitting `context.pruned`.
     ///
     /// # Errors
-    /// Returns [`SessionError::Closed`] when the owner no longer accepts requests.
-    pub async fn prompt_snapshot(&self) -> Result<PromptSnapshot, SessionError> {
+    /// Rejects active runs/compaction (`StoreError::Busy`) or storage failures.
+    pub async fn prune(
+        &self,
+        request: PruneSessionRequest,
+    ) -> Result<PruneSessionResponse, SessionError> {
         let (reply, receive) = oneshot::channel();
-        self.send(Command::PromptSnapshot { reply }).await?;
+        self.send(Command::Prune { request, reply }).await?;
         receive.await.map_err(|_| SessionError::Closed)?
     }
 

@@ -1,5 +1,5 @@
 use crate::{AgentHooks, AgentMessage, NoHooks, RegisteredTool, ToolExecutionMode};
-use rpi_ai::{Client, Model, RequestOptions};
+use rpi_ai::{CacheHints, Client, Model, RequestOptions, SystemBlock};
 use std::sync::Arc;
 
 /// Initial agent configuration, validated together by [`crate::Agent::new`].
@@ -9,8 +9,10 @@ pub struct AgentOptions {
     pub client: Client,
     /// Initial model; explicit hook updates can replace it persistently.
     pub model: Model,
-    /// Initial system instruction.
-    pub system_prompt: Option<String>,
+    /// Ordered static system instruction segments.
+    pub system: Vec<SystemBlock>,
+    /// Cross-protocol prompt-caching and server-side context-editing hints.
+    pub cache: CacheHints,
     /// Existing working history, preceding new prompt inputs.
     pub messages: Vec<AgentMessage>,
     /// Executable tools, validated together when constructing the agent.
@@ -29,7 +31,8 @@ impl AgentOptions {
         Self {
             client,
             model,
-            system_prompt: None,
+            system: Vec::new(),
+            cache: CacheHints::default(),
             messages: Vec::new(),
             tools: Vec::new(),
             request_options: RequestOptions::default(),

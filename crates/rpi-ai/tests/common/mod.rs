@@ -98,7 +98,7 @@ pub fn setup(url: &str, api: ApiKind) -> (Client, Model) {
 }
 pub fn input() -> Context {
     Context {
-        system_prompt: Some("instruction".into()),
+        system: vec![SystemBlock::new("instruction")],
         messages: vec![Message::User(UserMessage {
             content: vec![UserContent::Text("hello".into())],
         })],

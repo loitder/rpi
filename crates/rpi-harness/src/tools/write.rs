@@ -21,17 +21,16 @@ pub struct WriteParams {
 #[derive(Debug, Clone)]
 pub struct WriteTool {
     cwd: PathBuf,
-    max_output_bytes: usize,
 }
+
 impl WriteTool {
-    /// Uses the supplied cwd and result preview byte budget; paths are not sandboxed.
-    pub fn new(cwd: PathBuf, max_output_bytes: usize) -> Self {
-        Self {
-            cwd,
-            max_output_bytes,
-        }
+    /// Uses the supplied cwd; paths are governed by session permission policy.
+    #[must_use]
+    pub fn new(cwd: PathBuf) -> Self {
+        Self { cwd }
     }
 }
+
 impl Tool for WriteTool {
     type Params = WriteParams;
     fn name(&self) -> &str {
@@ -62,12 +61,11 @@ impl Tool for WriteTool {
             tokio::fs::write(&path, &params.content)
                 .await
                 .map_err(|e| tool_failure("write file", e))?;
-            files::result(
-                format!("wrote {} bytes to {}", params.content.len(), path.display()),
-                json!({"path":path,"bytes_written":params.content.len()}),
-                self.max_output_bytes,
-            )
-            .await
+            Ok(AgentToolResult {
+                content: format!("wrote {} bytes to {}", params.content.len(), path.display()),
+                details: Some(json!({ "path": path, "bytes_written": params.content.len() })),
+                ..Default::default()
+            })
         })
     }
 }

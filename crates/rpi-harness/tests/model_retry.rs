@@ -6,7 +6,7 @@ use rpi_agent::{
     StepContext, StepDecision, StepOutcome,
 };
 use rpi_ai::{
-    ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderOptions, StopReason,
+    ApiKind, Auth, BlockKind, Client, ContentDelta, Model, ProviderOptions, StopReason,
     StreamErrorKind,
     api::scripted::{ScriptStep, ScriptedAdapter},
     error::GenerationError,
@@ -132,7 +132,8 @@ async fn retry_after_a_tool_batch_preserves_exactly_once_side_effects() {
         adapter.requests()[1].context.messages,
         adapter.requests()[2].context.messages
     );
-    assert_eq!(session.history().len(), 4);
+    assert_eq!(session.items().len(), 3);
+    assert_eq!(session.tool_results().len(), 1);
     let mut retries = 0;
     while let Ok(event) = events.try_recv() {
         if let ServerEventPayload::StepRetrying {
@@ -172,15 +173,12 @@ async fn a_failed_draft_is_discarded_before_retry_without_executing_its_tools() 
     assert_eq!(result.step_count, 1);
     assert_eq!(adapter.calls(), 2);
     assert!(!root.path().join("must-not-exist").exists());
-    assert_eq!(session.history().len(), 2);
+    assert_eq!(session.items().len(), 2);
     assert_eq!(
         adapter.requests()[0].context.messages,
         adapter.requests()[1].context.messages
     );
-    assert!(!session.history().iter().any(|entry| matches!(
-        entry,
-        rpi_agent::AgentMessage::Model(Message::ToolResult(_))
-    )));
+    assert!(session.tool_results().is_empty());
 }
 
 #[tokio::test]
@@ -317,7 +315,7 @@ async fn cooperative_cancellation_while_awaiting_a_request_hook_is_a_cancelled_r
     let (result, _) = tokio::join!(run, cancel);
     assert_eq!(result.unwrap().status, RunStatus::Cancelled);
     assert_eq!(adapter.calls(), 0);
-    assert_eq!(session.history().len(), 1);
+    assert_eq!(session.items().len(), 1);
 }
 
 fn unrestricted_workspace(cwd: impl Into<std::path::PathBuf>) -> rpi_harness::WorkspaceOptions {

@@ -44,7 +44,9 @@ pub use model::{
     SandboxMode, ServerTrust, ToolAction, TraceCandidate, WorkspaceTrust, WorkspaceWriteConfig,
     WriteOpKind,
 };
-pub use normalizer::{ActionNormalizer, DefaultActionNormalizer, NormalizeContext};
+pub use normalizer::{
+    ActionNormalizer, DefaultActionNormalizer, NormalizeContext, is_valid_artifact_uri,
+};
 pub use risk::compute_risk_badges;
 pub use sandbox::{
     DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_SECRET_ENV_SCRUB_KEYS, DEFAULT_SHELL_TIMEOUT,

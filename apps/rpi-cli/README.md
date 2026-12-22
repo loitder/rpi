@@ -80,7 +80,7 @@ max_steps = 32
 ```
 
 - `providers.*.api_key`、`providers.*.headers.*`、`mcp_servers.*.env.*` 与 `server.token` 支持 `${ENV_VAR}` 占位符展开（未设置或为空时启动阶段报错），并在日志与接口中严格脱敏。
-- 会话日志默认全局保存在 `$RPI_HOME/sessions/<SessionId>.jsonl`（默认 `~/.rpi/sessions/`，仅读写 Schema v3），可通过 `--session-dir <DIR>` 或全局 `[server].session_dir` 覆盖。
+- 会话默认全局保存在目录型存储 `$RPI_HOME/sessions/<SessionId>/`（默认 `~/.rpi/sessions/`，Schema v4，包含 `events.jsonl`、`meta.json`、`artifacts/` 与 `backups/`），可通过 `--session-dir <DIR>` 或全局 `[server].session_dir` 覆盖。
 
 ## 参数组、短参数与退出码
 
@@ -117,9 +117,11 @@ max_steps = 32
 | **权限与审批** | `/permissions` | 查看实时权限模式、沙箱状态、规则与临时授权 |
 | | `/permissions mode <mode>` | 热切换当前会话权限模式 |
 | | `/permissions revoke <id>` / `clear` | 撤销单条或清空全部会话临时授权 |
-| **对话树与压缩** | `/tree` | 查看不可变对话树与当前分支指针（`session_tree`） |
+| **对话树与上下文** | `/tree` | 查看不可变对话树与当前分支指针（`session_tree`） |
 | | `/checkout <ITEM_ID \| root>` | 空闲时原地切换分支游标，不回滚文件修改（`checkout_session`） |
-| | `/compact <ITEM_ID> <SUMMARY>` | 空闲时提交摘要并保留指定节点及之后历史（`compact_session`） |
+| | `/context` | 查看同源上下文窗口预算、缓存命中率、12 项分类拆解与节点状态（`get_session_context`） |
+| | `/prune [PROTECT_RECENT_TOKENS]` | 空闲时批量裁剪保护窗口外的历史工具输出（`prune_session`） |
+| | `/compact [--keep <ITEM_ID>] [INSTRUCTIONS]` | 空闲时生成 5 节锚定摘要压缩旧历史（可选保留指定节点起原文与自定义摘要指令，`compact_session`） |
 | **技能扩展** | `/skills` | 打开可搜索的工作区 Skills 面板（`session_resources`） |
 | | `/skill <NAME> [ARGS]` | 调用服务端展开 Skill 并提交为 Run / `steer`（`expand_skill`） |
 | **通用** | `/help`、`/exit`（别名 `/quit`） | 查看帮助 / 退出 TUI |

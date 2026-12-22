@@ -192,6 +192,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sessions/gc": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Runs explicit garbage collection over persisted session storage (`POST /v1/sessions/gc`). */
+        post: operations["gc_sessions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/repair": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Repairs truncated tails, orphan temp files, and stale `meta.json` sidecars (`POST /v1/sessions/repair`). */
+        post: operations["repair_sessions"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Resolves a short session ID prefix uniquely (`GET /v1/sessions/resolve?prefix=...`). */
+        get: operations["resolve_session_prefix"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sessions/{sessionId}": {
         parameters: {
             query?: never;
@@ -209,6 +260,46 @@ export interface paths {
         head?: never;
         /** Partially updates session title, metadata, archive state, or idle-only model / options (`PATCH /v1/sessions/{sessionId}`). */
         patch: operations["update_session"];
+        trace?: never;
+    };
+    "/v1/sessions/{sessionId}/artifacts/{artifactId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Downloads raw bytes of a session artifact with its exact `Content-Type`
+         *     (`GET /v1/sessions/{sessionId}/artifacts/{artifactId}`).
+         */
+        get: operations["get_artifact_raw"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/{sessionId}/artifacts/{artifactId}/lines": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Reads 1-based UTF-8 lines of a text or JSON artifact
+         *     (`GET /v1/sessions/{sessionId}/artifacts/{artifactId}/lines`).
+         */
+        get: operations["get_artifact_lines"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/v1/sessions/{sessionId}/checkout": {
@@ -262,6 +353,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sessions/{sessionId}/context": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Queries the authoritative compiled context view for a loaded or unloaded session
+         *     (`GET /v1/sessions/{sessionId}/context`).
+         */
+        get: operations["get_session_context"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sessions/{sessionId}/events": {
         parameters: {
             query?: never;
@@ -271,6 +382,23 @@ export interface paths {
         };
         /** Real-time SSE stream for one loaded session (`GET /v1/sessions/{sessionId}/events`). */
         get: operations["session_events"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/{sessionId}/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Exports a persisted session as Markdown or JSON (`GET /v1/sessions/{sessionId}/export`). */
+        get: operations["export_session"];
         put?: never;
         post?: never;
         delete?: never;
@@ -383,6 +511,26 @@ export interface paths {
         post?: never;
         /** Revokes a single live session-scoped approval grant (`DELETE /v1/sessions/{sessionId}/permissions/grants/{grantId}`). */
         delete: operations["revoke_session_grant"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/{sessionId}/prune": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Explicitly prunes historical tool outputs outside the recent protection window while idle
+         *     (`POST /v1/sessions/{sessionId}/prune`).
+         */
+        post: operations["prune_session"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -688,6 +836,43 @@ export interface components {
          * @enum {string}
          */
         ArchivedFilter: "false" | "true" | "all";
+        /**
+         * @description Session-scoped identity of an externalized binary, text, or JSON artifact (`art_*`).
+         * @example art_0001
+         */
+        ArtifactId: string;
+        /**
+         * @description Paginated line slice returned by `GET /v1/sessions/{sessionId}/artifacts/{artifactId}/lines`.
+         *
+         *     `offset` is a 1-based starting line number; `lines` contains raw line strings without
+         *     pre-formatted line-number prefixes.
+         */
+        ArtifactLinesPage: {
+            /** @description Artifact identifier (`art_*`). */
+            artifactId: components["schemas"]["ArtifactId"];
+            /** @description Whether additional lines exist beyond this page. */
+            hasMore: boolean;
+            /** @description Maximum number of lines requested for this page. */
+            limit: number;
+            /** @description Raw UTF-8 lines in this page. */
+            lines: string[];
+            /** @description Media type of the text artifact (for example `"text/plain; charset=utf-8"`). */
+            mediaType: string;
+            /** @description 1-based starting line offset of this page. */
+            offset: number;
+            /**
+             * Format: int64
+             * @description Total byte length of the full artifact on disk or in memory.
+             */
+            totalBytes: number;
+            /** @description Total number of lines in the full artifact. */
+            totalLines: number;
+        };
+        /**
+         * @description Source of pre-step input token accounting shared across storage records and control-plane views.
+         * @enum {string}
+         */
+        BudgetSource: "provider_anchored" | "estimated";
         /** @description Request body for `POST /v1/sessions/{sessionId}/checkout`. */
         CheckoutRequest: {
             itemId?: null | components["schemas"]["ItemId"];
@@ -717,6 +902,8 @@ export interface components {
         };
         /** @description Request body for `POST /v1/sessions/{sessionId}/compact`. */
         CompactSessionRequest: {
+            /** @description Optional focus instructions guiding model-generated compaction summaries. */
+            instructions?: string | null;
             retainedFromItemId?: null | components["schemas"]["ItemId"];
             /** @description Optional caller-supplied summary text (generated by the model when omitted). */
             summary?: string | null;
@@ -762,6 +949,200 @@ export interface components {
             /** @enum {string} */
             type: "custom";
         };
+        /** @description Fine-grained 12-bucket input token breakdown aggregating identically into step summaries. */
+        ContextBreakdownView: {
+            /**
+             * Format: int64
+             * @description Assistant visible text and tool call invocations.
+             */
+            assistantText: number;
+            /**
+             * Format: int64
+             * @description Retained assistant thinking / reasoning blocks sent to the model.
+             */
+            assistantThinking: number;
+            /**
+             * Format: int64
+             * @description Active `<compaction_checkpoint>` continuation summary and working set.
+             */
+            compactionSummary: number;
+            /**
+             * Format: int64
+             * @description Global and ancestor `AGENTS.md` instruction segments.
+             */
+            instructions: number;
+            /**
+             * Format: int64
+             * @description Baseline `<environment_context>`, `<environment_delta>`, and `<nested_instructions>` blocks.
+             */
+            runtimeContext: number;
+            /**
+             * Format: int64
+             * @description Available skills catalog index segment.
+             */
+            skillsCatalog: number;
+            /**
+             * Format: int64
+             * @description Base `rpi` behavioral instructions segment.
+             */
+            systemBase: number;
+            /**
+             * Format: int64
+             * @description Tool execution result payloads (or folded prune placeholders).
+             */
+            toolResults: number;
+            /**
+             * Format: int64
+             * @description Built-in tool declarations and parameter schemas.
+             */
+            toolsBuiltin: number;
+            /**
+             * Format: int64
+             * @description Compiled extension tool declarations and parameter schemas.
+             */
+            toolsExtension: number;
+            /**
+             * Format: int64
+             * @description Remote MCP tool declarations and parameter schemas.
+             */
+            toolsMcp: number;
+            /**
+             * Format: int64
+             * @description User prompt, steer, and follow-up messages (including image token buckets).
+             */
+            userMessages: number;
+        };
+        /**
+         * @description Window capacity, governance watermarks, and previous-step cache metrics.
+         *
+         *     When the active model has no declared `context_window`, capacity-derived watermarks and
+         *     `utilization` remain `None` (omitted on the wire) while `current_input_tokens` and `source`
+         *     are still reported accurately.
+         */
+        ContextBudgetView: {
+            /**
+             * Format: int64
+             * @description Token watermark at which automatic anchored compaction triggers.
+             */
+            compactAtTokens?: number | null;
+            /**
+             * Format: int64
+             * @description Total model context window in tokens, if declared.
+             */
+            contextWindow?: number | null;
+            /**
+             * Format: int64
+             * @description Current compiled input token count for the next model request.
+             */
+            currentInputTokens: number;
+            lastStepCache?: null | components["schemas"]["StepCacheStatsView"];
+            /**
+             * Format: int64
+             * @description Reserved maximum output tokens per step, if declared.
+             */
+            maxOutputTokens?: number | null;
+            /**
+             * Format: int64
+             * @description Token watermark at which automatic cache-aware pruning is evaluated.
+             */
+            pruneAtTokens?: number | null;
+            /**
+             * Format: int64
+             * @description Safety buffer tokens reserved to absorb estimation drift, when `context_window` is known.
+             */
+            safetyReserveTokens?: number | null;
+            /** @description How [`Self::current_input_tokens`] was derived. */
+            source: components["schemas"]["BudgetSource"];
+            /**
+             * Format: int64
+             * @description Usable input token capacity (`context_window - max_output_tokens - safety_reserve_tokens`).
+             */
+            usableInputTokens?: number | null;
+            /**
+             * Format: double
+             * @description Ratio `current_input_tokens / usable_input_tokens`, when `usable_input_tokens` is known.
+             */
+            utilization?: number | null;
+        };
+        /**
+         * @description Model-context disposition of an active-branch conversation tree node.
+         * @enum {string}
+         */
+        ContextNodeStatus: "full" | "truncated" | "pruned" | "compacted";
+        /** @description Per-node context observability entry along the session's active branch. */
+        ContextNodeView: {
+            artifactId?: null | components["schemas"]["ArtifactId"];
+            delivery?: null | components["schemas"]["InputDelivery"];
+            /** @description Conversation tree node identifier (`itm_*`). */
+            itemId: components["schemas"]["ItemId"];
+            /** @description Tree node kind (`user`, `assistant`, `tool_result`, or `compaction`). */
+            nodeKind: components["schemas"]["TreeNodeKind"];
+            origin?: null | components["schemas"]["ToolOriginKind"];
+            /**
+             * Format: int64
+             * @description Pre-truncation byte count when [`Self::status`] is [`ContextNodeStatus::Truncated`].
+             */
+            originalBytes?: number | null;
+            /** @description Pre-truncation line count when [`Self::status`] is [`ContextNodeStatus::Truncated`]. */
+            originalLines?: number | null;
+            /**
+             * Format: int64
+             * @description Pre-prune token count when [`Self::status`] is [`ContextNodeStatus::Pruned`].
+             */
+            originalTokens?: number | null;
+            /** @description Optional single-line content preview. */
+            preview?: string | null;
+            pruneReason?: null | components["schemas"]["PruneReason"];
+            /** @description How this node is represented in the compiled model request. */
+            status: components["schemas"]["ContextNodeStatus"];
+            thinkingStatus?: null | components["schemas"]["ThinkingStatus"];
+            /**
+             * Format: int64
+             * @description Effective tokens contributed to the compiled model request (`0` when `compacted`).
+             */
+            tokens: number;
+            /** @description Tool names invoked by an assistant node. */
+            toolCalls?: string[];
+            /** @description Executed tool name when [`Self::node_kind`] is [`TreeNodeKind::ToolResult`]. */
+            toolName?: string | null;
+        };
+        /** @description One provenance group inside [`ContextToolsView::groups`]. */
+        ContextToolGroupView: {
+            /** @description Number of tools in this group. */
+            count: number;
+            /** @description Extension name when [`Self::origin`] is [`ToolOriginKind::Extension`]. */
+            extension?: string | null;
+            /** @description Sorted model-facing tool names in this group. */
+            names: string[];
+            /** @description Flat tool origin category. */
+            origin: components["schemas"]["ToolOriginKind"];
+            /** @description MCP server name when [`Self::origin`] is [`ToolOriginKind::Mcp`]. */
+            server?: string | null;
+            /**
+             * Format: int64
+             * @description Estimated schema tokens consumed by this group.
+             */
+            tokens: number;
+        };
+        /** @description Summary of tool declarations included in a compiled model context. */
+        ContextToolsView: {
+            /** @description Whether an explicit prompt-cache breakpoint is attached to the final tool declaration. */
+            cacheBreakpoint?: boolean;
+            /** @description Tools grouped deterministically by provenance (built-in, extension, MCP server). */
+            groups: components["schemas"]["ContextToolGroupView"][];
+            /** @description Total number of declared tools. */
+            totalCount: number;
+            /**
+             * Format: int64
+             * @description Total estimated tokens across all declared tool schemas.
+             */
+            totalTokens: number;
+        };
+        /**
+         * @description Trigger source for context governance actions (pruning and compaction).
+         * @enum {string}
+         */
+        ContextTrigger: "auto" | "manual" | "overflow_recovery";
         /** @description Request body for `POST /v1/sessions`. */
         CreateSessionRequest: {
             /**
@@ -769,12 +1150,8 @@ export interface components {
              * @description Optional approval timeout in milliseconds.
              */
             approvalTimeoutMs?: number | null;
-            /** @description Optional toggle for automatic context compaction. */
-            autoCompact?: boolean | null;
             /** @description Optional ordered list of enabled built-in tool names. */
             builtinTools?: string[] | null;
-            /** @description Optional conservative context byte budget. */
-            contextBudget?: number | null;
             /** @description Optional working directory (must fall within server `allowedRoots` when configured). */
             cwd?: string | null;
             /** @description Optional default `maxSteps` limit for runs in this session. */
@@ -786,8 +1163,9 @@ export interface components {
             /** @description Optional model profile identifier (defaults to server default model). */
             modelId?: string | null;
             options?: null | components["schemas"]["ModelOptionsPatch"];
+            origin?: null | components["schemas"]["SessionOrigin"];
             permissions?: null | components["schemas"]["PermissionsConfigDto"];
-            persistence?: null | components["schemas"]["PersistenceMode"];
+            persistence?: null | components["schemas"]["SessionStorage"];
             /** @description Optional human-readable session title. */
             title?: string | null;
         };
@@ -834,7 +1212,7 @@ export interface components {
          * @description Canonical machine-readable error codes defined by the `rpi-server` contract.
          * @enum {string}
          */
-        ErrorCode: "malformed_json" | "invalid_parameter" | "blank_input" | "unauthenticated" | "invalid_token" | "forbidden" | "workspace_not_allowed" | "policy_ceiling_exceeded" | "session_not_found" | "run_not_found" | "item_not_found" | "approval_not_found" | "model_not_found" | "skill_not_found" | "wait_timeout" | "session_busy" | "session_already_exists" | "stale_run" | "approval_conflict" | "idempotency_conflict" | "invalid_approval_decision" | "invalid_cursor" | "invalid_compaction_boundary" | "session_locked" | "server_overloaded" | "session_faulted" | "session_corrupt" | "internal_error" | "server_shutting_down";
+        ErrorCode: "malformed_json" | "invalid_parameter" | "blank_input" | "unauthenticated" | "invalid_token" | "forbidden" | "workspace_not_allowed" | "policy_ceiling_exceeded" | "session_not_found" | "run_not_found" | "item_not_found" | "approval_not_found" | "model_not_found" | "skill_not_found" | "artifact_not_found" | "non_text_artifact" | "unsupported_media_type" | "ambiguous_prefix" | "wait_timeout" | "session_busy" | "session_already_exists" | "stale_run" | "approval_conflict" | "idempotency_conflict" | "invalid_approval_decision" | "invalid_cursor" | "invalid_compaction_boundary" | "context_overflow" | "session_locked" | "server_overloaded" | "session_faulted" | "session_corrupt" | "internal_error" | "server_shutting_down";
         /**
          * @description High-level error category shared by HTTP REST and future RPC transports.
          * @enum {string}
@@ -854,6 +1232,20 @@ export interface components {
             /** @description Path to the skill's `SKILL.md` file on disk. */
             path: string;
         };
+        /**
+         * @description Output format for `GET /v1/sessions/{sessionId}/export`.
+         * @enum {string}
+         */
+        ExportFormat: "markdown" | "json";
+        /** @description Exported transcript payload returned by `GET /v1/sessions/{sessionId}/export`. */
+        ExportedSession: {
+            /** @description Rendered export payload. */
+            content: string;
+            /** @description Format of [`Self::content`]. */
+            format: components["schemas"]["ExportFormat"];
+            /** @description Exported session identity (`ses_*`). */
+            sessionId: components["schemas"]["SessionId"];
+        };
         /** @description Request body for `POST /v1/sessions/{sessionId}/fork`. */
         ForkSessionRequest: {
             fromItemId?: null | components["schemas"]["ItemId"];
@@ -863,6 +1255,42 @@ export interface components {
             } | null;
             /** @description Optional title for the forked child session. */
             title?: string | null;
+        };
+        /** @description Request body for `POST /v1/sessions/gc`. */
+        GcOptions: {
+            /**
+             * Format: int32
+             * @description Remove crash tail backup files under `backups/` older than this many days.
+             */
+            cleanBackupsOlderThanDays?: number | null;
+            /** @description Remove orphaned `.*.tmp` artifact/metadata temporary files in unlocked sessions. */
+            cleanOrphanTmp?: boolean;
+            /** @description When `true`, report reclaimable targets without removing any files. */
+            dryRun?: boolean;
+            /**
+             * Format: int32
+             * @description Remove archived sessions whose `updatedAt` is older than this many days (never removes
+             *     unarchived or currently locked sessions).
+             */
+            olderThanDays?: number | null;
+        };
+        /** @description Summary returned by `POST /v1/sessions/gc`. */
+        GcReport: {
+            /** @description Whether this run was a dry run. */
+            dryRun: boolean;
+            /**
+             * Format: int64
+             * @description Total bytes reclaimed (or reclaimable during dry run).
+             */
+            reclaimedBytes: number;
+            /** @description Number of stale tail backup files removed (or eligible during dry run). */
+            removedBackupFiles: number;
+            /** @description Number of orphaned temporary files removed (or eligible during dry run). */
+            removedOrphanTmpFiles: number;
+            /** @description Archived sessions removed (or eligible for removal during dry run). */
+            removedSessions?: components["schemas"]["SessionId"][];
+            /** @description Eligible archived sessions skipped because another owner holds their file lock. */
+            skippedLocked?: components["schemas"]["SessionId"][];
         };
         /** @description Response body for `GET /healthz`. */
         HealthResponse: {
@@ -949,6 +1377,7 @@ export interface components {
             arguments?: {
                 [key: string]: unknown;
             };
+            artifactId?: null | components["schemas"]["ArtifactId"];
             /** @description Model-provided tool call correlation identifier. */
             callId: string;
             /** @description UTC creation timestamp. */
@@ -1166,6 +1595,7 @@ export interface components {
                 arguments?: {
                     [key: string]: unknown;
                 };
+                artifactId?: null | components["schemas"]["ArtifactId"];
                 /** @description Model-provided tool call correlation identifier. */
                 callId: string;
                 /** @description UTC creation timestamp. */
@@ -1242,7 +1672,7 @@ export interface components {
                 /** @description Declared model capabilities. */
                 capabilities: components["schemas"]["ModelCapabilitiesDto"];
                 /**
-                 * Format: int32
+                 * Format: int64
                  * @description Informational context window size in tokens, if declared.
                  */
                 contextWindow?: number | null;
@@ -1251,7 +1681,7 @@ export interface components {
                 /** @description Whether this profile is the server's default model. */
                 isDefault?: boolean;
                 /**
-                 * Format: int32
+                 * Format: int64
                  * @description Maximum output tokens per inference step, if declared.
                  */
                 maxOutputTokens?: number | null;
@@ -1303,6 +1733,8 @@ export interface components {
             /** @description Page items in the requested sort order. */
             data: {
                 activeRunId?: null | components["schemas"]["RunId"];
+                /** @description Number of active live event subscribers (`0` when unloaded). */
+                activeSubscribers?: number;
                 archivedAt?: null | components["schemas"]["Timestamp"];
                 /** @description UTC timestamp when the session was created. */
                 createdAt: components["schemas"]["Timestamp"];
@@ -1311,7 +1743,14 @@ export interface components {
                 eventSeq?: null | components["schemas"]["Sequence"];
                 /** @description Stable session identity (`ses_*`). */
                 id: components["schemas"]["SessionId"];
+                /**
+                 * Format: int64
+                 * @description Number of projected UI [`Item`]s on the currently active branch.
+                 */
+                itemCount?: number;
                 lastError?: null | components["schemas"]["ApiErrorBody"];
+                /** @description Single-line preview (up to 120 chars) of the most recent active-branch message for list UIs. */
+                lastMessagePreview?: string | null;
                 /** @description Whether an active in-memory session owner currently holds this session open. */
                 loaded: boolean;
                 /** @description Arbitrary string key-value metadata attached by clients. */
@@ -1320,17 +1759,28 @@ export interface components {
                 };
                 /** @description Model reference configured for this session. */
                 model: components["schemas"]["SessionModelRef"];
-                parentSessionId?: null | components["schemas"]["SessionId"];
+                /** @description Provenance of how this session was created (`user`, `fork`, or `subagent`). */
+                origin?: components["schemas"]["SessionOrigin"];
                 /** @description Durable commit log sequence number (monotonic across restarts). */
                 recordSeq: components["schemas"]["Sequence"];
+                /**
+                 * Format: int64
+                 * @description Total number of runs accepted in this session.
+                 */
+                runCount?: number;
                 /** @description Current session lifecycle status. */
                 status: components["schemas"]["SessionStatus"];
+                /** @description Storage lifecycle representation (`memory`, `draft`, or `persisted`). */
+                storage?: components["schemas"]["SessionStorage"];
                 /** @description Optional human-readable session title. */
                 title?: string | null;
+                titleSource?: null | components["schemas"]["TitleSource"];
                 /** @description UTC timestamp when the session was last updated. */
                 updatedAt: components["schemas"]["Timestamp"];
                 /** @description Cumulative token usage across all runs in this session. */
                 usage: components["schemas"]["Usage"];
+                /** @description Stable project identity and Git workspace metadata orthogonal to `cwd`. */
+                workspace?: components["schemas"]["WorkspaceIdentity"];
             }[];
             /** @description Whether additional items exist beyond this page. */
             hasMore: boolean;
@@ -1390,7 +1840,7 @@ export interface components {
             /** @description Declared model capabilities. */
             capabilities: components["schemas"]["ModelCapabilitiesDto"];
             /**
-             * Format: int32
+             * Format: int64
              * @description Informational context window size in tokens, if declared.
              */
             contextWindow?: number | null;
@@ -1399,7 +1849,7 @@ export interface components {
             /** @description Whether this profile is the server's default model. */
             isDefault?: boolean;
             /**
-             * Format: int32
+             * Format: int64
              * @description Maximum output tokens per inference step, if declared.
              */
             maxOutputTokens?: number | null;
@@ -1409,7 +1859,7 @@ export interface components {
         /** @description Partial model generation option override for sessions and runs. */
         ModelOptionsPatch: {
             /**
-             * Format: int32
+             * Format: int64
              * @description Optional maximum output tokens per step.
              */
             maxTokens?: number | null;
@@ -1457,11 +1907,6 @@ export interface components {
             /** @description Explicit rules (deny outranks ask, which outranks allow). */
             rules?: components["schemas"]["PolicyRuleDto"][];
         };
-        /**
-         * @description Storage persistence mode requested when creating a new session.
-         * @enum {string}
-         */
-        PersistenceMode: "memory" | "jsonl";
         /** @description One explicit policy rule aligned with `rpi-policy`'s unified `[[permissions.rules]]` model. */
         PolicyRuleDto: {
             /** @description Optional token-level `argv` command prefixes for shell subcommands. */
@@ -1493,6 +1938,31 @@ export interface components {
             reason?: string | null;
             /** @description Optional tool selector(s) (for example `["file_read"]`, `["shell_exec"]`, or `["*"]`). */
             tool?: string[];
+        };
+        /**
+         * @description Classification explaining why a historical tool output was folded during context pruning.
+         * @enum {string}
+         */
+        PruneReason: "superseded" | "aged" | "manual";
+        /** @description Request body for `POST /v1/sessions/{sessionId}/prune`. */
+        PruneSessionRequest: {
+            /**
+             * Format: int64
+             * @description Optional override for the recent thermal protection window in tokens.
+             */
+            protectRecentTokens?: number | null;
+        };
+        /** @description Response body for `POST /v1/sessions/{sessionId}/prune`. */
+        PruneSessionResponse: {
+            /** @description Number of historical tool result nodes newly pruned. */
+            prunedCount: number;
+            /** @description Durable commit sequence after recording the prune event (unchanged when `pruned_count == 0`). */
+            recordSeq: components["schemas"]["Sequence"];
+            /**
+             * Format: int64
+             * @description Estimated input tokens reclaimed by pruning.
+             */
+            savedTokens: number;
         };
         /** @description Sanitized server default configuration returned by `GET /v1/config` (never contains secrets). */
         PublicConfig: {
@@ -1547,6 +2017,35 @@ export interface components {
              */
             truncatedTailBytes: number;
         };
+        /** @description Diagnostics returned by `POST /v1/sessions/repair`. */
+        RepairReport: {
+            /** @description Sessions whose `events.jsonl` failed structural integrity validation. */
+            corrupt?: [
+                string,
+                string
+            ][];
+            /** @description Sessions whose `meta.json` sidecar was rebuilt or refreshed. */
+            rebuiltMeta?: components["schemas"]["SessionId"][];
+            /** @description Total number of persisted session directories scanned. */
+            scanned: number;
+            /** @description Sessions skipped because an active owner holds their exclusive write lock. */
+            skippedLocked?: components["schemas"]["SessionId"][];
+            /** @description Sessions whose incomplete trailing JSONL bytes were backed up and truncated. */
+            truncatedTails?: [
+                string,
+                number
+            ][];
+        };
+        /** @description Target scope for `POST /v1/sessions/repair`. */
+        RepairTarget: {
+            /** @enum {string} */
+            scope: "one";
+            /** @description Target session identity (`ses_*`). */
+            sessionId: components["schemas"]["SessionId"];
+        } | {
+            /** @enum {string} */
+            scope: "all";
+        };
         /** @description Summary of trust-gated declarations inside `<workspace>/.rpi/policy.toml`. */
         RepoPolicySummaryDto: {
             /** @description Number of `allow` rules declared in repository-shared policy. */
@@ -1560,6 +2059,11 @@ export interface components {
             approvals: components["schemas"]["ApprovalRequest"][];
             /** @enum {string} */
             type: "approvals";
+        };
+        /** @description Response body for `GET /v1/sessions/resolve?prefix=...`. */
+        ResolveSessionPrefixResponse: {
+            /** @description Uniquely resolved session identity (`ses_*`). */
+            sessionId: components["schemas"]["SessionId"];
         };
         /** @description Metadata for a loaded workspace skill. */
         ResourceEntry: {
@@ -1646,7 +2150,7 @@ export interface components {
             /** @description UTC timestamp when the event was emitted. */
             timestamp: components["schemas"]["Timestamp"];
         };
-        /** @description Discriminated union of all 16 `ServerEvent` payloads defined by the `rpi-server` specification. */
+        /** @description Discriminated union of all 17 `ServerEvent` payloads defined by the `rpi-server` specification. */
         ServerEventPayload: {
             /** @description All pending approval requests active at the subscription anchor point. */
             pendingApprovals?: components["schemas"]["ApprovalRequest"][];
@@ -1757,6 +2261,20 @@ export interface components {
             approval: components["schemas"]["ApprovalRequest"];
             /** @enum {string} */
             type: "approval.resolved";
+        } | {
+            /** @description Active branch head item when pruning ran (`itm_*`). */
+            anchorItemId: components["schemas"]["ItemId"];
+            /** @description Number of historical tool result nodes pruned in this batch. */
+            prunedCount: number;
+            /**
+             * Format: int64
+             * @description Estimated input tokens reclaimed by this batch.
+             */
+            savedTokens: number;
+            /** @description What triggered pruning (`auto`, `manual`, or `overflow_recovery`). */
+            trigger: components["schemas"]["ContextTrigger"];
+            /** @enum {string} */
+            type: "context.pruned";
         };
         /** @description Response body for `GET /v1/info`. */
         ServerInfo: {
@@ -1774,6 +2292,8 @@ export interface components {
         /** @description Authoritative snapshot of a long-lived conversation container. */
         Session: {
             activeRunId?: null | components["schemas"]["RunId"];
+            /** @description Number of active live event subscribers (`0` when unloaded). */
+            activeSubscribers?: number;
             archivedAt?: null | components["schemas"]["Timestamp"];
             /** @description UTC timestamp when the session was created. */
             createdAt: components["schemas"]["Timestamp"];
@@ -1782,7 +2302,14 @@ export interface components {
             eventSeq?: null | components["schemas"]["Sequence"];
             /** @description Stable session identity (`ses_*`). */
             id: components["schemas"]["SessionId"];
+            /**
+             * Format: int64
+             * @description Number of projected UI [`Item`]s on the currently active branch.
+             */
+            itemCount?: number;
             lastError?: null | components["schemas"]["ApiErrorBody"];
+            /** @description Single-line preview (up to 120 chars) of the most recent active-branch message for list UIs. */
+            lastMessagePreview?: string | null;
             /** @description Whether an active in-memory session owner currently holds this session open. */
             loaded: boolean;
             /** @description Arbitrary string key-value metadata attached by clients. */
@@ -1791,23 +2318,58 @@ export interface components {
             };
             /** @description Model reference configured for this session. */
             model: components["schemas"]["SessionModelRef"];
-            parentSessionId?: null | components["schemas"]["SessionId"];
+            /** @description Provenance of how this session was created (`user`, `fork`, or `subagent`). */
+            origin?: components["schemas"]["SessionOrigin"];
             /** @description Durable commit log sequence number (monotonic across restarts). */
             recordSeq: components["schemas"]["Sequence"];
+            /**
+             * Format: int64
+             * @description Total number of runs accepted in this session.
+             */
+            runCount?: number;
             /** @description Current session lifecycle status. */
             status: components["schemas"]["SessionStatus"];
+            /** @description Storage lifecycle representation (`memory`, `draft`, or `persisted`). */
+            storage?: components["schemas"]["SessionStorage"];
             /** @description Optional human-readable session title. */
             title?: string | null;
+            titleSource?: null | components["schemas"]["TitleSource"];
             /** @description UTC timestamp when the session was last updated. */
             updatedAt: components["schemas"]["Timestamp"];
             /** @description Cumulative token usage across all runs in this session. */
             usage: components["schemas"]["Usage"];
+            /** @description Stable project identity and Git workspace metadata orthogonal to `cwd`. */
+            workspace?: components["schemas"]["WorkspaceIdentity"];
         };
         /**
          * @description Reason a live session owner was closed and unloaded.
          * @enum {string}
          */
-        SessionCloseReason: "client_closed" | "idle_timeout" | "server_shutdown" | "faulted";
+        SessionCloseReason: "client_closed" | "idle_timeout" | "evicted" | "server_shutdown" | "faulted";
+        /** @description Authoritative context observability view returned by `GET /v1/sessions/{sessionId}/context`. */
+        SessionContextView: {
+            /** @description Twelve-way input token breakdown across system, tools, and conversation history. */
+            breakdown: components["schemas"]["ContextBreakdownView"];
+            /** @description Window capacity, threshold watermarks, and previous-step prompt cache hit metrics. */
+            budget: components["schemas"]["ContextBudgetView"];
+            headItemId?: null | components["schemas"]["ItemId"];
+            /** @description Whether the session is currently loaded in a live in-memory owner. */
+            loaded: boolean;
+            /** @description Bound model profile identifier. */
+            modelId: string;
+            /** @description Chronological active-branch conversation tree nodes and their context disposition. */
+            nodes: components["schemas"]["ContextNodeView"][];
+            /** @description Deterministic hash (`sha256:...`) of the static `system + tools` cache prefix. */
+            prefixHash: string;
+            /** @description Durable commit sequence at which this context view was built. */
+            recordSeq: components["schemas"]["Sequence"];
+            /** @description Owning session identity (`ses_*`). */
+            sessionId: components["schemas"]["SessionId"];
+            /** @description Ordered static system prompt segments. */
+            system: components["schemas"]["SystemBlockView"][];
+            /** @description Deterministically grouped tool declarations and token totals. */
+            tools: components["schemas"]["ContextToolsView"];
+        };
         /** @description Summary of a single live session-scoped approval grant returned by `/permissions` introspection. */
         SessionGrantDto: {
             createdAt?: null | components["schemas"]["Timestamp"];
@@ -1823,12 +2385,39 @@ export interface components {
          * @example ses_01
          */
         SessionId: string;
+        /**
+         * @description Derived display/filter classification of a session (never stored separately from [`SessionOrigin`]).
+         * @enum {string}
+         */
+        SessionKind: "primary" | "subagent";
         /** @description Model profile identifier bound to a [`Session`]. */
         SessionModelRef: {
             /** @description Configured model profile or remote model identifier. */
             id: string;
             /** @description Optional provider name. */
             provider?: string | null;
+        };
+        /** @description Single authoritative provenance of how a [`Session`] was created. */
+        SessionOrigin: {
+            /** @enum {string} */
+            type: "user";
+        } | {
+            sourceItemId?: null | components["schemas"]["ItemId"];
+            /** @description Source session from which history was forked. */
+            sourceSessionId: components["schemas"]["SessionId"];
+            /** @enum {string} */
+            type: "fork";
+        } | {
+            /** @description Tool call identifier in the parent run that spawned this subagent. */
+            parentCallId: string;
+            /** @description Parent run that spawned this subagent. */
+            parentRunId: components["schemas"]["RunId"];
+            /** @description Owning parent session identity. */
+            parentSessionId: components["schemas"]["SessionId"];
+            /** @description Optional subagent role label. */
+            role?: string | null;
+            /** @enum {string} */
+            type: "subagent";
         };
         /** @description Live runtime `/permissions` introspection view for a session (`GET /v1/sessions/{sessionId}/permissions`). */
         SessionPermissionsView: {
@@ -1877,18 +2466,32 @@ export interface components {
          * @enum {string}
          */
         SessionStatus: "idle" | "busy" | "requires_action" | "cancelling" | "faulted" | "closed";
+        /**
+         * @description Three-state mutually exclusive storage representation of a session.
+         *
+         *     Orthogonal to `Session::loaded`:
+         *     - `loaded: true,  storage: Memory`    — ephemeral in-memory session (never touches disk).
+         *     - `loaded: true,  storage: Draft`     — lazy-materialized draft in memory (zero disk residue if closed unused).
+         *     - `loaded: true,  storage: Persisted` — live owner holding exclusive lock on `ses_*\/events.jsonl`.
+         *     - `loaded: false, storage: Persisted` — dormant on-disk session (lock-free read-only until opened).
+         * @enum {string}
+         */
+        SessionStorage: "memory" | "draft" | "persisted";
         /** @description Single node in a session's immutable conversation tree. */
         SessionTreeNode: {
             /** @description UTC timestamp when this node was created. */
             createdAt: components["schemas"]["Timestamp"];
-            item?: null | components["schemas"]["Item"];
-            /** @description Node item identity (`itm_*`). */
+            /** @description Tree node identity (`itm_*`). */
             itemId: components["schemas"]["ItemId"];
-            /** @description Wire-format item `type` discriminator (for example `"user_message"`). */
-            itemType: string;
+            /** @description Full projected UI items for this node, populated when `includeItems=true`. */
+            items?: components["schemas"]["Item"][];
+            /** @description Strongly typed conversation tree node kind (`user`, `assistant`, `tool_result`, `compaction`). */
+            nodeKind: components["schemas"]["TreeNodeKind"];
             /** @description Whether this node lies on the currently checked-out active branch. */
             onActivePath: boolean;
             parentItemId?: null | components["schemas"]["ItemId"];
+            /** @description Concise single-line preview (up to 120 chars) for tree UIs without expanding full items. */
+            preview?: string | null;
             runId?: null | components["schemas"]["RunId"];
             /** @description Associated one-based step index, if any. */
             stepIndex?: number | null;
@@ -1915,6 +2518,24 @@ export interface components {
             /** @description Optional per-run override for `maxSteps`. */
             maxSteps?: number | null;
             options?: null | components["schemas"]["ModelOptionsPatch"];
+        };
+        /** @description Prompt cache metrics reported by the provider on the most recently completed step. */
+        StepCacheStatsView: {
+            /**
+             * Format: int64
+             * @description Input tokens read from the provider's prompt cache.
+             */
+            cacheReadTokens: number;
+            /**
+             * Format: int64
+             * @description Input tokens written to the provider's prompt cache.
+             */
+            cacheWriteTokens: number;
+            /**
+             * Format: double
+             * @description Cache hit rate (`cache_read_tokens / input_tokens`) in `[0.0, 1.0]`.
+             */
+            hitRate: number;
         };
         /**
          * @description Reason a step concluded its model inference + tool phase.
@@ -1950,11 +2571,46 @@ export interface components {
             usage: components["schemas"]["Usage"];
         };
         /**
+         * @description Kind of static system prompt segment inside [`SessionContextView::system`].
+         * @enum {string}
+         */
+        SystemBlockKind: "base" | "agents_md" | "skills_catalog";
+        /** @description Observability descriptor for one static system prompt segment. */
+        SystemBlockView: {
+            /** @description UTF-8 byte length of this segment. */
+            bytes: number;
+            /** @description Whether an explicit prompt-cache breakpoint is attached to this segment. */
+            cacheBreakpoint?: boolean;
+            /** @description Entry count when [`Self::kind`] is [`SystemBlockKind::SkillsCatalog`]. */
+            count?: number | null;
+            /** @description Segment classification. */
+            kind: components["schemas"]["SystemBlockKind"];
+            /** @description Source file path when [`Self::kind`] is [`SystemBlockKind::AgentsMd`]. */
+            path?: string | null;
+            /** @description Optional segment text preview or full content. */
+            text?: string | null;
+            /**
+             * Format: int64
+             * @description Estimated token count of this segment.
+             */
+            tokens: number;
+        };
+        /**
+         * @description Disposition of reasoning / thinking blocks on an assistant tree node.
+         * @enum {string}
+         */
+        ThinkingStatus: "none" | "retained" | "stripped";
+        /**
          * Format: date-time
          * @description ISO-8601 UTC timestamp string (for example `"2026-12-15T10:00:00.000Z"`).
          * @example 2026-12-15T10:00:00.000Z
          */
         Timestamp: string;
+        /**
+         * @description Provenance of a session's display title so automatic titles never overwrite user titles.
+         * @enum {string}
+         */
+        TitleSource: "fallback" | "auto" | "user";
         /** @description Declaration of one tool registered in a session. */
         ToolDeclaration: {
             /** @description Tool description shown to the model. */
@@ -1988,6 +2644,16 @@ export interface components {
             /** @enum {string} */
             kind: "dynamic";
         };
+        /**
+         * @description Flat tool registration provenance category used for deterministic sorting and compact views.
+         * @enum {string}
+         */
+        ToolOriginKind: "builtin" | "extension" | "mcp" | "dynamic";
+        /**
+         * @description Kind of immutable node stored in a session's conversation tree.
+         * @enum {string}
+         */
+        TreeNodeKind: "user" | "assistant" | "tool_result" | "compaction";
         /** @description Request body for `PATCH /v1/sessions/{sessionId}/permissions`. */
         UpdateSessionPermissionsRequest: {
             mode?: null | components["schemas"]["PermissionModeDto"];
@@ -2044,6 +2710,19 @@ export interface components {
              * @description Total token count (`input_tokens + output_tokens`), when known.
              */
             totalTokens?: number | null;
+        };
+        /**
+         * @description Project affiliation orthogonal to the session's top-level `cwd`.
+         *
+         *     Aggregates sessions created across subdirectories and Git worktrees of the same repository.
+         */
+        WorkspaceIdentity: {
+            /** @description Most recently observed Git branch name (display and filtering hint). */
+            gitBranch?: string | null;
+            /** @description Stable project fingerprint (`git:<root_commit_12>` for Git repos, or `dir:<sha256_12>`). */
+            projectId: string;
+            /** @description Canonical Git repository root path, or `None` outside a Git repository. */
+            repoRoot?: string | null;
         };
         /**
          * @description Requested workspace trust update for `PATCH /v1/sessions/{sessionId}/permissions`.
@@ -2476,10 +3155,22 @@ export interface operations {
             path: {
                 /** @description Scope filter (`all`, `loaded`, or `persisted`). */
                 scope: components["schemas"]["SessionScopeFilter"];
-                /** @description Optional working directory filter. */
+                /** @description Optional explicit project fingerprint (`git:<12>` or `dir:<12>`). */
+                projectId: string | null;
+                /** @description Optional directory path whose project fingerprint is resolved server-side for project-root aggregation. */
+                projectCwd: string | null;
+                /** @description Optional exact working directory filter. */
                 cwd: string | null;
+                /** @description Optional session kind filter (`primary` or `subagent`; defaults to `primary` unless `parentSessionId` is set). */
+                kind: null | components["schemas"]["SessionKind"];
+                /** @description Optional parent session filter (`ses_*`). */
+                parentSessionId: null | components["schemas"]["SessionId"];
+                /** @description Optional substring search query matching ID, title, preview, cwd, or branch. */
+                q: string | null;
                 /** @description Archive filter (`false`, `true`, or `all`). */
                 archived: components["schemas"]["ArchivedFilter"];
+                /** @description Whether to include empty/unmaterialized sessions (defaults to `false`). */
+                includeEmpty: boolean;
                 /** @description Opaque pagination cursor. */
                 cursor: string | null;
                 /** @description Page size limit (1..=200). */
@@ -2587,6 +3278,167 @@ export interface operations {
             };
             /** @description Server is shutting down */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    gc_sessions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GcOptions"];
+            };
+        };
+        responses: {
+            /** @description Garbage collection report */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GcReport"];
+                };
+            };
+            /** @description Invalid GC parameters */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Authentication failed */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    repair_sessions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RepairTarget"];
+            };
+        };
+        responses: {
+            /** @description Session repair report */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepairReport"];
+                };
+            };
+            /** @description Invalid repair target */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Authentication failed */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Target session not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Target session is locked by an active owner */
+            423: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    resolve_session_prefix: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Non-empty session ID prefix (with or without `ses_` prefix). */
+                prefix: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Uniquely resolved session identifier */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResolveSessionPrefixResponse"];
+                };
+            };
+            /** @description Blank prefix */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Authentication failed */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description No session matches prefix */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Multiple sessions match prefix */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2788,6 +3640,112 @@ export interface operations {
             };
         };
     };
+    get_artifact_raw: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier (`ses_*`) */
+                sessionId: components["schemas"]["SessionId"];
+                /** @description Artifact identifier (`art_*`) */
+                artifactId: components["schemas"]["ArtifactId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Raw artifact bytes with actual Content-Type */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication failed */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Session or artifact not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_artifact_lines: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier (`ses_*`) */
+                sessionId: components["schemas"]["SessionId"];
+                /** @description Artifact identifier (`art_*`) */
+                artifactId: components["schemas"]["ArtifactId"];
+                /** @description 1-based starting line number (defaults to `1`). */
+                offset: number;
+                /** @description Maximum number of lines to return (defaults to `200`). */
+                limit: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Paginated UTF-8 lines of the artifact */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArtifactLinesPage"];
+                };
+            };
+            /** @description Invalid offset/limit */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Authentication failed */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Session or artifact not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Artifact is non-text (e.g. image) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
     checkout_session: {
         parameters: {
             query?: never;
@@ -2966,8 +3924,49 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorEnvelope"];
                 };
             };
-            /** @description Invalid compaction boundary */
+            /** @description Invalid compaction boundary or context overflow */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_session_context: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier (`ses_*`) */
+                sessionId: components["schemas"]["SessionId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Compiled model context budget, breakdown, and node dispositions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionContextView"];
+                };
+            };
+            /** @description Authentication failed */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Session or referenced artifact not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3002,6 +4001,60 @@ export interface operations {
                 };
             };
             /** @description Invalid session ID or session not loaded */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Authentication failed */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Session not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    export_session: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier (`ses_*`) */
+                sessionId: components["schemas"]["SessionId"];
+                /** @description Export format (`markdown` or `json`; defaults to `markdown`). */
+                format: components["schemas"]["ExportFormat"];
+                /** @description Whether to redact secrets before exporting (defaults to `true`). */
+                redact: boolean;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Exported session document */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExportedSession"];
+                };
+            };
+            /** @description Invalid export parameters or unmaterialized session */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -3431,6 +4484,69 @@ export interface operations {
             };
             /** @description Session not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
+    prune_session: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier (`ses_*`) */
+                sessionId: components["schemas"]["SessionId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PruneSessionRequest"];
+            };
+        };
+        responses: {
+            /** @description Historical tool outputs pruned */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PruneSessionResponse"];
+                };
+            };
+            /** @description Invalid request or session not loaded */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Authentication failed */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Session not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Session is busy */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

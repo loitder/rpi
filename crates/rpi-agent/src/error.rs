@@ -128,12 +128,20 @@ impl ToolError {
 }
 
 /// Application policy failure retaining an optional concrete source.
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("hook failed: {message}")]
+#[derive(Debug, Clone)]
 pub struct HookError {
     message: String,
-    #[source]
     source: Option<Arc<dyn Error + Send + Sync>>,
+}
+impl std::fmt::Display for HookError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "hook failed: {}", self.message)
+    }
+}
+impl Error for HookError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.source.as_deref().map(|source| source as &dyn Error)
+    }
 }
 impl HookError {
     /// Creates a policy failure with a diagnostic.

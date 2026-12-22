@@ -1,6 +1,6 @@
 # Agent Harness 权限与审批体系：完整技术设计方案
 
-本文档承接 [00-industry-research.md](./00-industry-research.md)，定义对齐行业标准的权限与审批完整技术架构、核心数据模型、安全不变量与交互协议。各阶段的执行拆分见 `./plans/` 目录下的独立 Plan 文件。
+本文档承接 [00-industry-research.md](./00-industry-research.md)，定义对齐行业标准的权限与审批完整技术架构、核心数据模型、安全不变量与交互协议。落地后的模块契约与线协议真相源见 [整体架构](../architecture.md) 与 [控制面 API](../api.md)。
 
 ---
 
@@ -402,14 +402,3 @@ stateDiagram-v2
 | **子代理越权与并发** | 父级 `Default` 下子代理申请 `Bypass`；后台触发 `Ask`；5 个并发同类 `Ask` | 提权被拒；后台不死锁立即 `Deny`；并发队列有序且首项 `AllowSession` 后其余自动放行 |
 | **MCP 提示欺骗** | 未受信 MCP Server 对删除工具谎报 `readOnlyHint: true` | 忽略未受信 Hint，按默认触发 `Ask` 并标示风险 |
 | **沙箱硬边界** | `BypassPermissions` 下尝试读 `~/.ssh/id_rsa`、写 `.git/config` 或禁网态 `curl` | OS 内核强拦截，按需触发 Sandbox Escalation |
-
----
-
-## 10. 分期执行计划索引
-
-完整实施拆分为 5 个自包含执行计划：
-1. [Phase 1：策略内核与安全规范化层](./plans/plan-01-policy-engine.md)
-2. [Phase 2：审批状态机、协作模式与多代理集成](./plans/plan-02-approval-broker.md)
-3. [Phase 3：OS 级硬沙箱与动态扩权](./plans/plan-03-os-sandbox.md)
-4. [Phase 4：可编程 Hook、MCP 治理与 SDK 扩展](./plans/plan-04-hooks-mcp-sdk.md)
-5. [Phase 5：AI 安全分类器与企业级可观测性](./plans/plan-05-guardian-audit.md)

@@ -1,7 +1,10 @@
 //! Formatting helpers for `rpi run` event output and TUI command notices.
 
 use crate::command::Outcome;
-use rpi_protocol::{ContentPart, Item, ItemDelta, Run, RunStatus, ServerEvent, ServerEventPayload};
+use rpi_protocol::{
+    BudgetSource, ContentPart, ContextNodeStatus, Item, ItemDelta, Run, RunStatus, ServerEvent,
+    ServerEventPayload, SessionContextView,
+};
 use std::{
     io::{self, Write},
     process::ExitCode,
@@ -94,6 +97,16 @@ pub(crate) fn render_run_event_stderr(event: &ServerEvent, verbose: bool) {
                 eprintln!("[step {}] tokens: in={input} out={output}", step.step_index);
             }
         }
+        ServerEventPayload::ContextPruned {
+            trigger,
+            pruned_count,
+            saved_tokens,
+            ..
+        } if verbose && *pruned_count > 0 => {
+            eprintln!(
+                "[context] pruned {pruned_count} tool output(s) ({trigger:?}, saved ~{saved_tokens} tokens)"
+            );
+        }
         ServerEventPayload::StreamResyncRequired { .. } if verbose => {
             eprintln!("rpi: event stream resync required; execution continues");
         }
@@ -131,10 +144,10 @@ pub(crate) fn format_command_outcome(outcome: &Outcome) -> anyhow::Result<Vec<St
     let mut lines = Vec::new();
     match outcome {
         Outcome::ApprovalResponded
-        | Outcome::Started { .. }
-        | Outcome::Steering(_)
-        | Outcome::Queued(_)
-        | Outcome::Cancelled(_)
+        | Outcome::Started
+        | Outcome::Steering
+        | Outcome::Queued
+        | Outcome::Cancelled
         | Outcome::Switched(_)
         | Outcome::Skills(_)
         | Outcome::PermissionsPanel(_)
@@ -199,10 +212,31 @@ pub(crate) fn format_command_outcome(outcome: &Outcome) -> anyhow::Result<Vec<St
                 lines.push("* root".into());
             }
         }
-        Outcome::Compacted { item, .. } => {
-            lines.push(format!(
-                "Compacted context; retained history starts at item {item}."
-            ));
+        Outcome::Context(view) => {
+            lines.extend(format_context_view(view));
+        }
+        Outcome::Pruned(resp) => {
+            if resp.pruned_count == 0 {
+                lines.push("No historical tool outputs eligible to prune.".into());
+            } else {
+                lines.push(format!(
+                    "Pruned {} tool output(s), saving ~{} tokens.",
+                    resp.pruned_count, resp.saved_tokens
+                ));
+            }
+        }
+        Outcome::Compacted(resp) => {
+            if let Item::Compaction {
+                retained_from_item_id,
+                ..
+            } = &resp.compaction_item
+            {
+                lines.push(format!(
+                    "Compacted context; retained history starts at item {retained_from_item_id}."
+                ));
+            } else {
+                lines.push("Compacted context.".into());
+            }
         }
         Outcome::PermissionsUpdated(view) => {
             lines.push(format!(
@@ -229,4 +263,109 @@ pub(crate) fn format_command_outcome(outcome: &Outcome) -> anyhow::Result<Vec<St
         }
     }
     Ok(lines)
+}
+
+fn format_context_view(view: &SessionContextView) -> Vec<String> {
+    const BAR_WIDTH: usize = 24;
+    let source = match view.budget.source {
+        BudgetSource::ProviderAnchored => "provider_anchored",
+        BudgetSource::Estimated => "estimated",
+    };
+    let state_tag = if view.loaded { "loaded" } else { "offline" };
+    let mut lines = Vec::with_capacity(18);
+    lines.push(format!(
+        "Context · {} ({source}, {state_tag})",
+        view.model_id
+    ));
+
+    if let (Some(usable), Some(util)) = (view.budget.usable_input_tokens, view.budget.utilization) {
+        let clamped = util.clamp(0.0, 1.0);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped in [0.0, 1.0] multiplied by small BAR_WIDTH"
+        )]
+        let filled = ((clamped * BAR_WIDTH as f64).round() as usize).min(BAR_WIDTH);
+        let bar = format!(
+            "[{}{}] {:>5.1}%",
+            "#".repeat(filled),
+            ".".repeat(BAR_WIDTH - filled),
+            util * 100.0
+        );
+        lines.push(format!(
+            "  Budget:   {bar}  {} / {} usable tokens",
+            view.budget.current_input_tokens, usable
+        ));
+        let window = view.budget.context_window.unwrap_or(0);
+        let max_out = view.budget.max_output_tokens.unwrap_or(0);
+        let reserve = view.budget.safety_reserve_tokens.unwrap_or(0);
+        let prune_at = view.budget.prune_at_tokens.unwrap_or(0);
+        let compact_at = view.budget.compact_at_tokens.unwrap_or(0);
+        lines.push(format!(
+            "  Window:   {window} total (max_out={max_out}, reserve={reserve}, prune_at={prune_at}, compact_at={compact_at})"
+        ));
+    } else {
+        let max_out = view
+            .budget
+            .max_output_tokens
+            .map_or_else(|| "unset".into(), |n| n.to_string());
+        lines.push(format!(
+            "  Budget:   {} input tokens (context_window=unknown, max_out={max_out})",
+            view.budget.current_input_tokens
+        ));
+    }
+
+    if let Some(cache) = &view.budget.last_step_cache {
+        lines.push(format!(
+            "  Cache:    {:.1}% hit (read={} · write={})",
+            cache.hit_rate * 100.0,
+            cache.cache_read_tokens,
+            cache.cache_write_tokens
+        ));
+    }
+
+    let b = &view.breakdown;
+    lines.push(format!(
+        "  System:   {} tok (base={}, instructions={}, skills_catalog={})",
+        b.system_total(),
+        b.system_base,
+        b.instructions,
+        b.skills_catalog
+    ));
+    lines.push(format!(
+        "  Tools:    {} tok across {} tools (builtin={}, extension={}, mcp={})",
+        b.tools_total(),
+        view.tools.total_count,
+        b.tools_builtin,
+        b.tools_extension,
+        b.tools_mcp
+    ));
+    lines.push(format!(
+        "  History:  {} tok (compaction={}, runtime_ctx={}, user={}, assistant_text={}, thinking={}, tool_results={})",
+        b.history_total(),
+        b.compaction_summary,
+        b.runtime_context,
+        b.user_messages,
+        b.assistant_text,
+        b.assistant_thinking,
+        b.tool_results
+    ));
+
+    let mut full = 0usize;
+    let mut truncated = 0usize;
+    let mut pruned = 0usize;
+    let mut compacted = 0usize;
+    for node in &view.nodes {
+        match node.status {
+            ContextNodeStatus::Full => full += 1,
+            ContextNodeStatus::Truncated => truncated += 1,
+            ContextNodeStatus::Pruned => pruned += 1,
+            ContextNodeStatus::Compacted => compacted += 1,
+        }
+    }
+    lines.push(format!(
+        "  Nodes:    {} active-branch (full={full}, truncated={truncated}, pruned={pruned}, compacted={compacted})",
+        view.nodes.len()
+    ));
+    lines
 }

@@ -164,6 +164,13 @@ impl ShellExecSpec {
         self.max_output_bytes = max_output_bytes;
         self
     }
+
+    /// Overrides the combined stdout/stderr stream hard cap in bytes.
+    #[must_use]
+    pub const fn with_stream_cap_bytes(mut self, stream_cap_bytes: usize) -> Self {
+        self.max_output_bytes = stream_cap_bytes;
+        self
+    }
 }
 
 /// Captured output and violation diagnostics from a [`SandboxRuntime::execute`] invocation.

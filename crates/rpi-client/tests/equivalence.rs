@@ -13,12 +13,12 @@ use rpi_client::{
     ListItemsQuery, ListRunsQuery, ListSessionsQuery, PageQuery, RpiClient, TreeItems,
 };
 use rpi_protocol::{
-    ApprovalDecision, ApprovalReply, CheckoutRequest, CompactSessionRequest, CreateSessionRequest,
-    ErrorCode, ExpandSkillRequest, ExportFormat, ForkSessionRequest, GcOptions, Input,
-    OpenSessionRequest, PermissionEffectDto, PermissionModeDto, PermissionsConfigDto,
-    PolicyRuleDto, RepairTarget, ResyncReason, RunStatus, Sequence, ServerEvent,
-    ServerEventPayload, SessionId, SessionStorage, StartRunRequest, Timestamp,
-    UpdateSessionRequest,
+    ApprovalDecision, ApprovalReply, CheckoutRequest, CompactSessionRequest, ContextNodeStatus,
+    ContextTrigger, CreateSessionRequest, ErrorCode, ExpandSkillRequest, ExportFormat,
+    ForkSessionRequest, GcOptions, Input, OpenSessionRequest, PermissionEffectDto,
+    PermissionModeDto, PermissionsConfigDto, PolicyRuleDto, PruneReason, PruneSessionRequest,
+    RepairTarget, ResyncReason, RunStatus, Sequence, ServerEvent, ServerEventPayload, SessionId,
+    SessionStorage, StartRunRequest, Timestamp, UpdateSessionRequest,
 };
 use rpi_server::{
     AuthConfig, AuthToken, BoundAddr, HttpServer, ListenAddr, ModelProfile, ModelRegistry,
@@ -139,7 +139,7 @@ fn build_contract_registry() -> ModelRegistry {
                 delta: ContentDelta::ToolCall {
                     id: "call_bash_1".into(),
                     name: "bash".into(),
-                    arguments: r#"{"command":"printf contract-ok"}"#.into(),
+                    arguments: r#"{"command":"cat big.txt"}"#.into(),
                 },
             }),
             ScriptStep::Event(AdapterEvent::BlockEnd {
@@ -204,6 +204,11 @@ fn setup_workspace_with_skill(workspace: &Path) {
         "---\nname: review\ndescription: Review Rust code\n---\nCheck invariants carefully.\n",
     )
     .expect("write skill file");
+    std::fs::write(
+        workspace.join("big.txt"),
+        "contract-ok-context-payload-line\n".repeat(30),
+    )
+    .expect("write big.txt fixture");
 }
 
 async fn next_event(stream: &mut rpi_client::ClientEventStream) -> ServerEvent {
@@ -528,6 +533,62 @@ async fn run_contract_suite(client: Client, workspace: &Path, expected_local: bo
         .expect("repair_sessions");
     assert_eq!(repair_fork.scanned, 1);
 
+    // Context observability (`get_session_context`) & cache-aware pruning (`prune_session` + `context.pruned` event)
+    let ctx_before_prune = client
+        .get_session_context(&session.id)
+        .await
+        .expect("get_session_context loaded");
+    assert!(ctx_before_prune.loaded);
+    assert_eq!(ctx_before_prune.session_id, session.id);
+    assert_eq!(ctx_before_prune.model_id, "offline/model-b");
+    assert!(
+        ctx_before_prune
+            .nodes
+            .iter()
+            .any(|n| n.tool_name.as_deref() == Some("bash") && n.status == ContextNodeStatus::Full)
+    );
+
+    let pruned = client
+        .prune_session(
+            &session.id,
+            PruneSessionRequest {
+                protect_recent_tokens: Some(0),
+            },
+        )
+        .await
+        .expect("prune_session");
+    assert_eq!(pruned.pruned_count, 1);
+    assert!(pruned.saved_tokens > 0);
+
+    loop {
+        let ev = next_event(&mut events).await;
+        if let ServerEventPayload::ContextPruned {
+            trigger,
+            pruned_count,
+            saved_tokens,
+            ..
+        } = ev.payload
+        {
+            assert_eq!(trigger, ContextTrigger::Manual);
+            assert_eq!(pruned_count, 1);
+            assert_eq!(saved_tokens, pruned.saved_tokens);
+            break;
+        }
+    }
+
+    let ctx_after_prune = client
+        .get_session_context(&session.id)
+        .await
+        .expect("get_session_context after prune");
+    assert!(
+        ctx_after_prune
+            .nodes
+            .iter()
+            .any(|n| n.tool_name.as_deref() == Some("bash")
+                && n.status == ContextNodeStatus::Pruned
+                && n.prune_reason == Some(PruneReason::Manual))
+    );
+
     // Compact session.
     let first_item_id = items_page.data[0].id().clone();
     let last_item_id = items_page.data.last().expect("last item").id().clone();
@@ -556,7 +617,13 @@ async fn run_contract_suite(client: Client, workspace: &Path, expected_local: bo
         .expect("checkout_session");
     assert_eq!(checkout.head_item_id, Some(first_item_id));
 
-    // 4. Lifecycle & read-only isolation: close -> get_session (loaded: false) -> open_session (loaded: true)
+    // 4. Lifecycle & read-only isolation: close -> get_session (loaded: false) -> offline get_session_context -> open_session (loaded: true)
+    let ctx_live_at_head = client
+        .get_session_context(&session.id)
+        .await
+        .expect("get_session_context before close");
+    assert!(ctx_live_at_head.loaded);
+
     drop(events);
     let closed = client
         .close_session(&session.id, CloseMode::Graceful)
@@ -569,6 +636,28 @@ async fn run_contract_suite(client: Client, workspace: &Path, expected_local: bo
         .await
         .expect("get_session after close");
     assert!(!unloaded.loaded);
+
+    // Offline `get_session_context` works lock-free without loading `SessionOwner` and matches live view.
+    let ctx_offline = client
+        .get_session_context(&session.id)
+        .await
+        .expect("offline get_session_context");
+    assert!(!ctx_offline.loaded);
+    assert_eq!(ctx_offline.record_seq, ctx_live_at_head.record_seq);
+    assert_eq!(ctx_offline.model_id, ctx_live_at_head.model_id);
+    assert_eq!(ctx_offline.prefix_hash, ctx_live_at_head.prefix_hash);
+    assert_eq!(ctx_offline.budget, ctx_live_at_head.budget);
+    assert_eq!(ctx_offline.breakdown, ctx_live_at_head.breakdown);
+    assert_eq!(ctx_offline.nodes, ctx_live_at_head.nodes);
+
+    let still_unloaded = client
+        .get_session(&session.id)
+        .await
+        .expect("get_session after offline context");
+    assert!(
+        !still_unloaded.loaded,
+        "offline get_session_context must not load the session"
+    );
 
     // Offline metadata PATCH works on unloaded persisted sessions (rename + archive + unarchive).
     let renamed_offline = client

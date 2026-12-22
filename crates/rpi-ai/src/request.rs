@@ -33,7 +33,7 @@ pub struct RequestOptions {
     /// Sampling temperature.
     pub temperature: Option<f32>,
     /// Positive output token limit.
-    pub max_tokens: Option<u32>,
+    pub max_tokens: Option<u64>,
     /// Reasoning effort.
     pub reasoning: Option<ReasoningLevel>,
     /// Tool selection.

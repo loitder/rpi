@@ -4,8 +4,8 @@ use common::*;
 use rpi_agent::{
     Agent, AgentErrorKind, AgentEvent, AgentHooks, AgentMessage, AgentOptions, AgentToolResult,
     BoxFuture, CancellationToken, ExecutionCommitError, ExecutionFact, ExecutionSink, HookError,
-    StepContext, StepDecision, SubscriberError, ToolCallContext, ToolCallDecision,
-    ToolExecutionMode, ToolResultStage, ToolScheduling,
+    StepContext, StepDecision, SubscriberError, ToolBatchContext, ToolCallContext,
+    ToolCallDecision, ToolExecutionMode, ToolResultStage, ToolScheduling,
 };
 use rpi_ai::{Message, StopReason};
 use serde_json::json;
@@ -217,11 +217,11 @@ async fn failure_at_every_barrier_stops_new_work_and_preserves_the_owner_error()
         );
         assert_eq!(
             executed.load(Ordering::Relaxed),
-            usize::from(reject_at > 2) + usize::from(reject_at > 5)
+            usize::from(reject_at > 2) + usize::from(reject_at > 4)
         );
         assert_eq!(
             hooks.calls.load(Ordering::Relaxed),
-            usize::from(reject_at > 3) + usize::from(reject_at > 6)
+            usize::from(reject_at > 3) + usize::from(reject_at > 5)
         );
         assert_eq!(
             adapter.calls(),
@@ -520,4 +520,185 @@ async fn cancellation_awaits_an_inflight_commit_before_returning() {
     assert_eq!(result.unwrap().outcome, rpi_agent::LoopOutcome::Cancelled);
     assert_eq!(agent.state().context().messages(), [user("go")]);
     assert_eq!(adapter.calls(), 0);
+}
+
+#[derive(Debug, Default)]
+struct BatchFoldHooks {
+    batch_invocations: AtomicUsize,
+    seen_call_ids: Mutex<Vec<String>>,
+}
+impl AgentHooks for BatchFoldHooks {
+    fn after_tool_call(
+        &self,
+        _: ToolCallContext,
+        result: AgentToolResult,
+        _: CancellationToken,
+    ) -> BoxFuture<'_, Result<AgentToolResult, HookError>> {
+        Box::pin(async move { Ok(AgentToolResult::text(format!("stage_a:{}", result.content))) })
+    }
+
+    fn after_tool_batch(
+        &self,
+        context: ToolBatchContext,
+        results: Vec<AgentToolResult>,
+        _: CancellationToken,
+    ) -> BoxFuture<'_, Result<Vec<AgentToolResult>, HookError>> {
+        self.batch_invocations.fetch_add(1, Ordering::SeqCst);
+        *self.seen_call_ids.lock().unwrap() = context.calls.iter().map(|c| c.id.clone()).collect();
+        Box::pin(async move {
+            Ok(results
+                .into_iter()
+                .map(|mut res| {
+                    res.content = format!("batch:{}", res.content);
+                    res
+                })
+                .collect())
+        })
+    }
+}
+
+#[tokio::test]
+async fn parallel_out_of_order_tools_commit_raw_realtime_fold_once_and_settle_final_in_call_order()
+{
+    let (options, _) = setup(vec![
+        calls(
+            &[
+                ("call_1", "work", json!({"text":"slow_first"})),
+                ("call_2", "work", json!({"text":"fast_second"})),
+            ],
+            StopReason::ToolUse,
+        ),
+        text("done"),
+    ]);
+
+    let both_started = Arc::new(tokio::sync::Barrier::new(2));
+    let fast_committed_raw = Arc::new(tokio::sync::Semaphore::new(0));
+
+    #[derive(Debug)]
+    struct SignalingOwner {
+        inner: Arc<Owner>,
+        fast_committed_raw: Arc<tokio::sync::Semaphore>,
+    }
+    impl ExecutionSink for SignalingOwner {
+        fn commit<'a>(
+            &'a self,
+            fact: ExecutionFact<'a>,
+        ) -> BoxFuture<'a, Result<(), ExecutionCommitError>> {
+            Box::pin(async move {
+                let signal = matches!(
+                    fact,
+                    ExecutionFact::ToolResult {
+                        call,
+                        stage: ToolResultStage::Raw,
+                        ..
+                    } if call.id == "call_2"
+                );
+                self.inner.commit(fact).await?;
+                if signal {
+                    self.fast_committed_raw.add_permits(1);
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let work = rpi_agent::RegisteredTool::from(tool("work", {
+        let both_started = both_started.clone();
+        let fast_committed_raw = fast_committed_raw.clone();
+        move |call, _| {
+            let both_started = both_started.clone();
+            let fast_committed_raw = fast_committed_raw.clone();
+            Box::pin(async move {
+                both_started.wait().await;
+                if call.id == "call_1" {
+                    // Wait until call_2 has already finished AND committed its Raw fact!
+                    fast_committed_raw.acquire().await.unwrap().forget();
+                }
+                Ok(AgentToolResult::text(
+                    call.arguments["text"].as_str().unwrap(),
+                ))
+            })
+        }
+    }));
+
+    let owner = Arc::new(Owner::default());
+    let signaling_owner = Arc::new(SignalingOwner {
+        inner: owner.clone(),
+        fast_committed_raw,
+    });
+    let hooks = Arc::new(BatchFoldHooks::default());
+    let observer = Arc::new(Observer {
+        owner: Some(owner.clone()),
+        fail_assistant: false,
+        fail_end: false,
+    });
+    let recorder = Arc::new(Recorder::default());
+    let mut events = Observers::default();
+    events.0.push(observer);
+    events.0.push(recorder.clone());
+
+    let mut agent = Agent::new(AgentOptions {
+        hooks: hooks.clone(),
+        tools: vec![work],
+        ..options
+    })
+    .unwrap();
+
+    let result = agent
+        .prompt(vec![user("go")])
+        .execution_sink(signaling_owner)
+        .events(&events)
+        .cancellation(CancellationToken::new())
+        .await
+        .unwrap();
+
+    assert_eq!(hooks.batch_invocations.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *hooks.seen_call_ids.lock().unwrap(),
+        vec!["call_1".to_owned(), "call_2".to_owned()]
+    );
+
+    let facts = owner.facts.lock().unwrap().clone();
+    // Both tools start; Raw facts arrive out-of-order (`fast_second` before `slow_first`);
+    // then Final + Message::ToolResult settle strictly in original `calls[0..N]` order!
+    let raw_fast_pos = facts.iter().position(|f| f == "Raw:fast_second").unwrap();
+    let raw_slow_pos = facts.iter().position(|f| f == "Raw:slow_first").unwrap();
+    assert!(raw_fast_pos < raw_slow_pos);
+    assert_eq!(
+        &facts[raw_slow_pos + 1..],
+        &[
+            "Final:batch:stage_a:slow_first",
+            "message:batch:stage_a:slow_first",
+            "Final:batch:stage_a:fast_second",
+            "message:batch:stage_a:fast_second",
+            "assistant",
+        ]
+    );
+
+    let end_events: Vec<(String, String)> = recorder
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(event, _)| match event {
+            AgentEvent::ToolExecutionEnd { call, result } => {
+                Some((call.id.clone(), result.content.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        end_events,
+        vec![
+            ("call_1".into(), "batch:stage_a:slow_first".into()),
+            ("call_2".into(), "batch:stage_a:fast_second".into()),
+        ]
+    );
+
+    let history_results = tool_results(&result.new_messages);
+    assert_eq!(history_results.len(), 2);
+    assert_eq!(history_results[0].tool_call_id, "call_1");
+    assert_eq!(history_results[0].content, "batch:stage_a:slow_first");
+    assert_eq!(history_results[1].tool_call_id, "call_2");
+    assert_eq!(history_results[1].content, "batch:stage_a:fast_second");
 }

@@ -12,6 +12,26 @@ use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf};
 use url::Url;
 
+/// Returns `true` iff `raw` strictly matches `^artifact://art_[A-Za-z0-9_-]+$`.
+///
+/// Rejects path separators, `..` segments, query strings, fragments, whitespace, or empty
+/// suffixes so session-scoped `artifact://` handles can never alias or traverse host paths.
+#[must_use]
+pub fn is_valid_artifact_uri(raw: &str) -> bool {
+    let Some(suffix) = raw.strip_prefix("artifact://art_") else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn has_artifact_scheme(raw: &str) -> bool {
+    raw.get(..11)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("artifact://"))
+}
+
 /// Environmental context needed to normalize raw tool calls deterministically.
 #[derive(Debug, Clone, Default)]
 pub struct NormalizeContext {
@@ -135,6 +155,21 @@ impl ActionNormalizer for DefaultActionNormalizer {
         match canonical_name.as_str() {
             "read" | "file_read" | "grep" | "find" | "ls" => {
                 let raw_path = extract_path_arg(raw_args).unwrap_or_else(|| ".".to_owned());
+                // Intercept session-scoped `artifact://` URIs before filesystem normalization:
+                // only `read` / `file_read` on a strictly valid `artifact://art_<id>` handle is
+                // treated as a safe in-workspace read; other tools or malformed URIs fail closed.
+                if has_artifact_scheme(&raw_path) {
+                    let is_safe_artifact_read =
+                        matches!(canonical_name.as_str(), "read" | "file_read")
+                            && is_valid_artifact_uri(&raw_path);
+                    return ToolAction::FileRead {
+                        canonical_path: PathBuf::from(&raw_path),
+                        raw_path,
+                        in_workspace: is_safe_artifact_read,
+                        is_sensitive: !is_safe_artifact_read,
+                        resolved: is_safe_artifact_read,
+                    };
+                }
                 let norm = path::normalize_path(&raw_path, ctx);
                 ToolAction::FileRead {
                     raw_path: norm.raw_path,
@@ -147,6 +182,17 @@ impl ActionNormalizer for DefaultActionNormalizer {
             "write" | "edit" | "file_write" => {
                 let raw_path = extract_path_arg(raw_args).unwrap_or_default();
                 let op_kind = extract_write_op_kind(&canonical_name, raw_args);
+                // Session artifacts are immutable; any write/edit targeting `artifact://` fails closed.
+                if has_artifact_scheme(&raw_path) {
+                    return ToolAction::FileWrite {
+                        canonical_path: PathBuf::from(&raw_path),
+                        raw_path,
+                        in_workspace: false,
+                        is_sensitive: true,
+                        resolved: false,
+                        op_kind,
+                    };
+                }
                 let norm = if raw_path.is_empty() {
                     path::NormalizedPath {
                         raw_path: String::new(),
@@ -321,4 +367,104 @@ fn extract_mcp_annotations(raw_args: &Value) -> McpAnnotations {
         ann.open_world_hint = v;
     }
     ann
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn valid_artifact_uri_strictly_matches_art_prefix_and_safe_id_chars() {
+        assert!(is_valid_artifact_uri("artifact://art_0001"));
+        assert!(is_valid_artifact_uri("artifact://art_01JXYZ_abc-123"));
+
+        for invalid in [
+            "",
+            "artifact://",
+            "artifact://art_",
+            "artifact://other_0001",
+            "artifact://art_../etc/passwd",
+            "artifact://art_0001/extra",
+            "artifact://art_0001?offset=1",
+            "artifact://art_0001#frag",
+            "artifact://art_0001.txt",
+            "ARTIFACT://art_0001",
+            " artifact://art_0001",
+            "artifact://art_0001 ",
+            "file://art_0001",
+        ] {
+            assert!(
+                !is_valid_artifact_uri(invalid),
+                "expected `{invalid}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn normalizer_allows_only_read_with_valid_artifact_uri_and_fails_closed_otherwise() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = NormalizeContext::for_workspace(tmp.path().to_path_buf());
+        let normalizer = DefaultActionNormalizer::new();
+
+        for tool_name in ["read", "file_read"] {
+            let action =
+                normalizer.normalize(tool_name, &json!({ "path": "artifact://art_0001" }), &ctx);
+            assert_eq!(
+                action,
+                ToolAction::FileRead {
+                    raw_path: "artifact://art_0001".to_owned(),
+                    canonical_path: PathBuf::from("artifact://art_0001"),
+                    in_workspace: true,
+                    is_sensitive: false,
+                    resolved: true,
+                }
+            );
+        }
+
+        for (tool_name, uri) in [
+            ("grep", "artifact://art_0001"),
+            ("find", "artifact://art_0001"),
+            ("ls", "artifact://art_0001"),
+            ("read", "artifact://"),
+            ("read", "artifact://art_"),
+            ("read", "artifact://art_../etc/passwd"),
+            ("read", "artifact://art_0001/extra"),
+            ("read", "ARTIFACT://art_0001"),
+        ] {
+            let action = normalizer.normalize(tool_name, &json!({ "path": uri }), &ctx);
+            assert_eq!(
+                action,
+                ToolAction::FileRead {
+                    raw_path: uri.to_owned(),
+                    canonical_path: PathBuf::from(uri),
+                    in_workspace: false,
+                    is_sensitive: true,
+                    resolved: false,
+                },
+                "tool={tool_name} uri={uri}"
+            );
+        }
+
+        for (tool_name, expected_op) in [
+            ("write", WriteOpKind::Create),
+            ("edit", WriteOpKind::Edit),
+            ("file_write", WriteOpKind::Create),
+        ] {
+            let action =
+                normalizer.normalize(tool_name, &json!({ "path": "artifact://art_0001" }), &ctx);
+            assert_eq!(
+                action,
+                ToolAction::FileWrite {
+                    raw_path: "artifact://art_0001".to_owned(),
+                    canonical_path: PathBuf::from("artifact://art_0001"),
+                    in_workspace: false,
+                    is_sensitive: true,
+                    resolved: false,
+                    op_kind: expected_op,
+                },
+                "tool={tool_name}"
+            );
+        }
+    }
 }

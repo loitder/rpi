@@ -35,12 +35,14 @@ impl RunPolicy {
         self.hit_max_steps.load(Ordering::SeqCst)
     }
 
-    /// Evaluates transient stream retries within the current step.
+    /// Evaluates transient stream retries within the current step using `transient_retries`
+    /// (excluding Layer 4 `ContextOverflow` recovery attempts).
     ///
     /// Retries are bounded strictly by `model_retries` and do NOT consume `max_steps`.
-    pub async fn retry_model(
+    pub async fn retry_transient_model(
         &self,
-        context: ModelRetryContext,
+        context: &ModelRetryContext,
+        transient_retries: usize,
         cancellation: CancellationToken,
     ) -> ModelRetryDecision {
         let retryable_status = context
@@ -53,11 +55,11 @@ impl RunPolicy {
             StreamErrorKind::Provider => retryable_status,
             _ => false,
         };
-        if !retryable || context.retries >= self.model_retries {
+        if !retryable || transient_retries >= self.model_retries {
             return ModelRetryDecision::Stop;
         }
         // A short bounded exponential backoff prevents hot loops on failed providers.
-        let delay = Duration::from_millis(100 * (1_u64 << context.retries.min(5)));
+        let delay = Duration::from_millis(100 * (1_u64 << transient_retries.min(5)));
         tokio::select! {
             _ = cancellation.cancelled() => ModelRetryDecision::Stop,
             _ = tokio::time::sleep(delay) => ModelRetryDecision::Retry,

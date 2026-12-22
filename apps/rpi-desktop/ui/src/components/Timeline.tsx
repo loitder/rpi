@@ -9,6 +9,7 @@ interface TimelineProps {
   items: Item[];
   streamingToolArgs: Record<string, string>;
   streamingToolOutput: Record<string, unknown[]>;
+  highlightedItemId?: string | null;
   loading: boolean;
   isBusy: boolean;
   contentWidthClass: string;
@@ -21,6 +22,7 @@ export function Timeline({
   items,
   streamingToolArgs,
   streamingToolOutput,
+  highlightedItemId,
   loading,
   isBusy,
   contentWidthClass,
@@ -42,6 +44,15 @@ export function Timeline({
   useEffect(() => {
     setStickToBottom(true);
   }, [sessionId]);
+
+  // Scroll to highlighted item when jumping from Context Browser or Conversation Tree.
+  useEffect(() => {
+    if (!highlightedItemId || items.length === 0) return;
+    const idx = items.findIndex((it) => it.id === highlightedItemId);
+    if (idx < 0) return;
+    setStickToBottom(false);
+    virtualizer.scrollToIndex(idx, { align: "center" });
+  }, [highlightedItemId, items, virtualizer]);
 
   // Auto-follow bottom when streaming or new items arrive.
   useEffect(() => {
@@ -114,11 +125,17 @@ export function Timeline({
           {virtualizer.getVirtualItems().map((vItem) => {
             const item = items[vItem.index];
             if (!item) return null;
+            const isHighlighted = highlightedItemId === item.id;
             return (
               <div
                 key={vItem.key}
                 data-index={vItem.index}
                 ref={virtualizer.measureElement}
+                className={
+                  isHighlighted
+                    ? "rounded-xl ring-2 ring-[var(--accent)] transition-all"
+                    : undefined
+                }
                 style={{
                   position: "absolute",
                   top: 0,

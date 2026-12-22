@@ -166,7 +166,7 @@ pub struct ModelOptionsPatch {
     pub temperature: Option<f32>,
     /// Optional maximum output tokens per step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_tokens: Option<u32>,
+    pub max_tokens: Option<u64>,
     /// Optional explicit reasoning effort.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningEffort>,
@@ -315,12 +315,6 @@ pub struct CreateSessionRequest {
     /// Optional default `maxSteps` limit for runs in this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_steps: Option<usize>,
-    /// Optional conservative context byte budget.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_budget: Option<usize>,
-    /// Optional toggle for automatic context compaction.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_compact: Option<bool>,
     /// Optional arbitrary key-value metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<BTreeMap<String, String>>,

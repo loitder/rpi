@@ -61,7 +61,7 @@ impl HistoryNode {
         }
     }
 
-    /// Collects every [`ArtifactId`] referenced by this node (images, tool outputs).
+    /// Collects every [`ArtifactId`] referenced by this node (images, tool outputs, discovered instructions).
     #[must_use]
     pub fn referenced_artifacts(&self) -> Vec<ArtifactId> {
         let mut out = Vec::new();
@@ -76,6 +76,9 @@ impl HistoryNode {
             NodeKind::ToolResult(result) => {
                 if let Some(artifact_id) = &result.artifact_id {
                     out.push(artifact_id.clone());
+                }
+                for instr in &result.discovered_instructions {
+                    out.push(instr.artifact_id.clone());
                 }
             }
             NodeKind::Assistant(_) | NodeKind::Compaction(_) => {}
@@ -362,7 +365,7 @@ pub struct ToolResultNode {
     pub discovered_instructions: Vec<DiscoveredInstruction>,
 }
 
-/// Nested instruction file discovered during tool execution.
+/// Nested instruction file discovered during tool execution and frozen in `artifacts/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoveredInstruction {
@@ -370,6 +373,8 @@ pub struct DiscoveredInstruction {
     pub path: String,
     /// SHA-256 content hash for change detection.
     pub sha256: String,
+    /// Frozen instruction content artifact stored in the session's `artifacts/` directory.
+    pub artifact_id: ArtifactId,
 }
 
 /// First-class compaction checkpoint node (never deletes original history nodes).

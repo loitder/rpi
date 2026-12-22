@@ -5,7 +5,7 @@
 > 说明：
 > - **全仓 JSON 100% 统一 `camelCase`**（`events.jsonl`、`meta.json`、冻结环境快照、HTTP 控制面 API、SSE、OpenAPI 全部 `camelCase`，枚举 tag/变体 `snake_case`）；仅 `config.toml` 遵循 TOML 惯例使用 `snake_case`；
 > - `Sequence`（`recordSeq`）全仓统一序列化为十进制字符串（如 `"1"`），防止 JS/JSON 64 位精度丢失；
-> - 文中的默认数字与具体 ID 均为参考示例，字段契约与 [01-concepts-and-architecture.md](./01-concepts-and-architecture.md)、[02-crate-boundaries-and-api.md](./02-crate-boundaries-and-api.md) 及 [03-session-persistence.md](../context-management/03-session-persistence.md) 的 Rust 结构体定义 100% 一致。
+> - 文中的默认数字与具体 ID 均为参考示例，字段契约与 [01-concepts-and-architecture.md](./01-concepts-and-architecture.md) 及 [02-crate-boundaries-and-api.md](./02-crate-boundaries-and-api.md) 的 Rust 结构体定义 100% 一致。
 
 ---
 
@@ -374,7 +374,7 @@
 | :--- | :--- | :--- |
 | **真相源：`HistoryNode`** | `rpi-session` | **2 个不可变树节点**：<br/>• `itm_000002` (`kind: assistant`, `content: [thinking, text, tool_call(toolu_01)]`)<br/>• `itm_000005` (`kind: tool_result`, `parentId: itm_000002`, `callId: toolu_01`, `artifactId: art_0002`) |
 | **视图 2：UI 卡片 (`GET /items`)** | `rpi-session::SessionState::query_items` | **3 张独立展示卡片**（结果已自动合并进对应工具卡片）：<br/>1. `itm_000002` (`type: reasoning`, text: `"先跑一下..."`)<br/>2. `itm_000003` (`type: assistant_message`, `phase: commentary`, text: `"我先运行..."`)<br/>3. `itm_000004` (`type: tool_call`, `callId: toolu_01`, `status: failed`, `output: "Compiling..."`, `artifactId: "art_0002"`, `approvalOutcome: "allow_once"`) |
-| **视图 3：模型输入 (`CompiledContext`)** | `rpi-harness::context::compile` | **2 条 LLM 消息**（若已被 `recordSeq: "18"` Prune，工具结果自动变为短占位符）：<br/>1. `role: assistant` -> `[thinking, text, tool_use(toolu_01)]`<br/>2. `role: user` -> `[tool_result(toolu_01): "[pruned: ... in artifact art_0002]"]` |
+| **视图 3：模型输入 (`SessionContext`)** | `rpi-harness::context::build_session_context` | **2 条 LLM 消息**（若已被 `recordSeq: "18"` Prune，工具结果自动变为短占位符）：<br/>1. `role: assistant` -> `[thinking, text, tool_use(toolu_01)]`<br/>2. `role: user` -> `[tool_result(toolu_01): "[pruned: ... in artifact art_0002]"]` |
 
 ---
 

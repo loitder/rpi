@@ -1,7 +1,9 @@
 //! Centralized error types for `rpi-harness`.
+
 use rpi_protocol::{ApiErrorBody, ErrorCode, ErrorType, RunId, SessionId};
 use rpi_session::StoreError;
-use std::{path::PathBuf, sync::Arc};
+use serde_json::{Map, Value};
+use std::{error::Error as _, path::PathBuf, sync::Arc};
 
 pub(crate) fn tool_failure(
     context: &str,
@@ -41,6 +43,14 @@ pub enum SessionError {
     /// Requested skill is not available in this session's workspace.
     #[error("unknown skill: {0}")]
     UnknownSkill(String),
+    /// Prompt context exceeded model window limits after bounded Layer 4 overflow recovery.
+    #[error("{message}")]
+    ContextOverflow {
+        /// Human-readable overflow diagnostic message.
+        message: String,
+        /// Structured diagnostic metadata (`modelId`, `tokensBefore`, `tokensAfter`, `breakdown`, `hint`).
+        details: Map<String, Value>,
+    },
     /// A previous uncertain commit prevents further work until the log is reopened.
     #[error("session storage faulted: {0}")]
     Faulted(String),
@@ -91,6 +101,14 @@ impl SessionError {
                     .with_param("decision")
             }
             Self::UnknownSkill(_) => ApiErrorBody::new(ErrorCode::SkillNotFound, self.to_string()),
+            Self::ContextOverflow { message, details } => {
+                let body = ApiErrorBody::new(ErrorCode::ContextOverflow, message.clone());
+                if details.is_empty() {
+                    body
+                } else {
+                    body.with_details(details.clone())
+                }
+            }
             Self::Faulted(_) | Self::Closed => {
                 ApiErrorBody::new(ErrorCode::SessionFaulted, self.to_string())
             }
@@ -112,6 +130,9 @@ impl SessionError {
 }
 
 pub(crate) fn sanitize_stream_error(error: &rpi_ai::StreamError) -> ApiErrorBody {
+    if error.kind() == rpi_ai::StreamErrorKind::ContextOverflow {
+        return ApiErrorBody::new(ErrorCode::ContextOverflow, error.to_string());
+    }
     let retryable_status = error
         .status()
         .is_some_and(|status| status == 408 || status == 429 || (500..600).contains(&status));
@@ -154,12 +175,21 @@ pub(crate) fn sanitize_agent_error(error: &rpi_agent::AgentError) -> ApiErrorBod
             req.to_string(),
             false,
         ),
-        rpi_agent::AgentErrorKind::Hook(hook) => ApiErrorBody::custom(
-            ErrorType::ServerError,
-            "hook_error",
-            hook.to_string(),
-            false,
-        ),
+        rpi_agent::AgentErrorKind::Hook(hook) => {
+            let mut cursor: Option<&(dyn std::error::Error + 'static)> = hook.source();
+            while let Some(err) = cursor {
+                if let Some(session_err) = err.downcast_ref::<SessionError>() {
+                    return session_err.to_api_error();
+                }
+                cursor = err.source();
+            }
+            ApiErrorBody::custom(
+                ErrorType::ServerError,
+                "hook_error",
+                hook.to_string(),
+                false,
+            )
+        }
         rpi_agent::AgentErrorKind::Commit(commit) => ApiErrorBody::custom(
             ErrorType::ServerError,
             "session_faulted",

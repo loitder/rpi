@@ -18,11 +18,12 @@ schemars = "1"
 base64 = "0.22"
 tokio = { workspace = true, features = ["fs", "process"] }
 thiserror.workspace = true
-tempfile.workspace = true
 similar = "2"
+sha2 = "0.10"
 
 [dev-dependencies]
 rpi-ai = { path = "../rpi-ai", features = ["test-util"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

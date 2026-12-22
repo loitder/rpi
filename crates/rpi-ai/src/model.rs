@@ -40,9 +40,9 @@ pub struct Model {
     /// Wire protocol.
     pub api: ApiKind,
     /// Informational context capacity; no automatic truncation is performed.
-    pub context_window: Option<u32>,
+    pub context_window: Option<u64>,
     /// Declared maximum output, and default for protocols requiring one.
-    pub max_output_tokens: Option<u32>,
+    pub max_output_tokens: Option<u64>,
     /// Explicit model abilities.
     pub capabilities: ModelCapabilities,
     /// Explicit protocol variations.

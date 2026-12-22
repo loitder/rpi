@@ -13,7 +13,7 @@ flowchart TB
     CLI["apps/rpi-cli\n纯客户端（零直连引擎与存储）"]
     Client["crates/rpi-client\nRpiClient / LocalClient / HttpClient / Daemon"]
     Server["crates/rpi-server\nServerHost / ServerCore / HTTP+SSE / LRU"]
-    Harness["crates/rpi-harness\n活体执行引擎：Runtime / SessionOwner\nContext 编译与治理 / Approvals / Tools / MCP / Skills"]
+    Harness["crates/rpi-harness\n活体执行引擎：Runtime / SessionOwner\nbuild_session_context 与治理 / Approvals / Tools / MCP / Skills"]
     Agent["crates/rpi-agent\n内存态 Run -> Step 循环"]
     AI["crates/rpi-ai\nOpenAI / Anthropic 流式与缓存"]
     Session["crates/rpi-session（新独立组件）\nSchema v4 日志 / 独占锁 / 状态机 / 对话树\nArtifactStore / meta.json / SessionStore / 运维"]
@@ -59,7 +59,7 @@ flowchart TB
 | `session/owner.rs` (2025) | **留在 `rpi-harness::session::owner`** | 大幅瘦身（预计 ~700 行）：所有写盘、锁、Draft 物化与状态校验委托 `rpi_session::SessionLog` |
 | `session/handle.rs`, `command.rs`, `view.rs`, `approval.rs`, `input.rs` | **留在 `rpi-harness::session`** | `input.rs` 改用 `ArtifactStore` 外置图片为 `ArtifactId`；其余职责不变 |
 | `runtime.rs` (284) | **留在 `rpi-harness::runtime`** | 修复 `tasks` 泄漏（`Vec` → `BTreeMap<SessionId, Arc<SessionTask>>`），提供活跃/空闲/Draft 会话查询 |
-| `execution.rs`, `display.rs`, `policy.rs`, `run_policy.rs` | **留在 `rpi-harness`** | `execution.rs` 接入每步 `context::compile` 与 `ContextOverflow` 应急恢复钩子 |
+| `execution.rs`, `display.rs`, `policy.rs`, `run_policy.rs` | **留在 `rpi-harness`** | `execution.rs` 接入每步 `context::build_session_context` 与 `ContextOverflow` 应急恢复钩子 |
 | `permissions/*`, `tools/*`, `mcp/*`, `extensions.rs`, `skills.rs`, `resources.rs`, `options.rs`, `error.rs` | **留在 `rpi-harness`** | `tools/output.rs` 升级为全工具统一截断出口，通过 `ArtifactStore` 覆盖 Builtin/Extension/MCP |
 
 ---
@@ -738,7 +738,7 @@ pub struct EnvironmentSnapshot {
     pub tool_count: usize,
 }
 
-/// 存入 `artifacts/<id>.json` 的冻结完整环境（离线/在线共用同一份编译输入）。
+/// 存入 `artifacts/<id>.json` 的冻结完整环境（离线/在线共用同一份上下文构建输入）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FrozenEnvironment {
@@ -791,6 +791,7 @@ pub struct PruneTarget {
     pub saved_tokens: u64,
 }
 
+// 说明：`PruneReason` 与后续 `BudgetSource` 均在上下文治理阶段上移至 `rpi-protocol` 单点定义，由 `rpi-session` 直接重导出复用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PruneReason {
@@ -826,7 +827,7 @@ pub struct StepCompletedEvent {
     /// 该步推理前的分支头，避免切分支后旧步骤统计串台。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_before: Option<ItemId>,
-    /// 该步送模前的上下文编译摘要（用于追踪缓存命中与各块占比变化）。
+    /// 该步送模前的上下文构建摘要（用于追踪缓存命中与各块占比变化）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<StepContextSummary>,
 }
@@ -1068,7 +1069,7 @@ pub struct ExportOptions {
 | 接口入口 | 所在模块 | 职责定位 | 典型调用方 |
 | :--- | :--- | :--- | :--- |
 | **ID & 工作区探测函数** | `identity.rs` | 全仓唯一 ID 生成与 Git 项目指纹探测 | `rpi-harness` / `rpi-server` |
-| **`SessionTree` / `SessionState`** | `tree.rs` / `state.rs` | 内存确定性状态机与不可变对话树（只读查询与协议视图投影） | `SessionOwner` / `context::compile` / `SessionStore` |
+| **`SessionTree` / `SessionState`** | `tree.rs` / `state.rs` | 内存确定性状态机与不可变对话树（只读查询与协议视图投影） | `SessionOwner` / `context::build_session_context` / `SessionStore` |
 | **`SessionLog`** | `log.rs` | 单会话唯一写句柄（独占锁、Draft 物化、原子提交、刷 `meta.json`） | `SessionOwner`（独占持有） |
 | **`ArtifactStore`** | `artifacts.rs` | 线程安全附件存储（文本/JSON/图片原子写入与分页/二进制读取） | `tools` / `input` / `context::inspect_offline` |
 | **`SessionStore`** | `store/` | 多会话无锁只读检索 + 锁校验离线操作（`fork`/`delete`/`gc`/`export`/`repair`） | `ServerCore` |
@@ -1112,12 +1113,12 @@ impl SessionState {
     pub fn session_snapshot(&self, live: LiveSessionOverlay) -> Session;
     pub fn to_meta(&self, events_len: u64) -> SessionMeta;
 
-    // --- 投影视图 3 原料：供给 rpi-harness::context::compile ---
+    // --- 投影视图 3 原料：供给 rpi-harness::context::build_session_context ---
     pub fn tree(&self) -> &SessionTree;
     pub fn active_nodes(&self) -> Vec<&HistoryNode>;
     pub fn effective_prunes(&self) -> BTreeMap<ItemId, &PruneTarget>;
     pub fn latest_environment_snapshot(&self) -> Option<&EnvironmentSnapshot>;
-    pub fn last_step_usage(&self) -> Option<(&ItemId, &Usage)>;
+    pub fn last_step_telemetry(&self) -> Option<&LastStepTelemetry>;
 
     // --- 投影视图 2：UI 展示流（在线/离线共用）---
     pub fn query_items(&self, query: ItemQuery) -> Result<ListPage<Item>, StoreError>;
@@ -1284,10 +1285,10 @@ pub enum StoreError {
 crates/rpi-harness/src/
 ├── lib.rs              # 精简重导出（不再承担 SessionStore 宿主职责）
 ├── error.rs            # SessionError (wraps StoreError) & RuntimeError
-├── options.rs          # RuntimeOptions / SessionOptions / WorkspaceOptions / ContextPolicy
+├── options.rs          # RuntimeOptions / SessionOptions / WorkspaceOptions / ContextOptions
 ├── runtime.rs          # Runtime（BTreeMap 任务表零泄漏 + 创建/打开/关闭/查询活体会话）
-├── context/            # 上下文核心引擎（唯一编译管线，执行与观测 100% 同源）
-│   ├── mod.rs          # compile() / inspect_offline() / CompiledContext
+├── context/            # 上下文核心引擎（唯一 build_session_context 管线，执行与观测 100% 同源）
+│   ├── mod.rs          # build_session_context() / inspect_offline() / SessionContext
 │   ├── build.rs        # SessionState -> System段 + 排序Tools + 环境Diff + rpi_ai::Message
 │   ├── budget.rs       # 窗口公式 + 双源 Token 计量 + TokenEstimator
 │   └── govern.rs       # 缓存感知批量 Prune + Split-Run Compact + ContextOverflow 恢复
@@ -1330,13 +1331,13 @@ crates/rpi-harness/src/
   - 上下文与附件：`context_view()` / `prune(req)` / `compact(req)` / `read_artifact_lines(...)` / `read_artifact_bytes(...)`
 - **`context::inspect_offline`**：
   ```rust
-  /// 对未加载会话运行与在线执行完全一致的上下文编译管线（无锁、零漂移）：
+  /// 对未加载会话运行与在线执行完全一致的 `build_session_context` 构建管线（无锁、零漂移）：
   /// 通过 `artifacts` 读取冻结的 `FrozenEnvironment` 快照（含完整 AGENTS.md 与 MCP 工具 Schema），
   /// 保证离线 `GET /context` 产出的 token 拆解与 `prefixHash` 与在线 100% 字节级一致。
   pub fn inspect_offline(
       state: &rpi_session::SessionState,
       artifacts: &rpi_session::ArtifactStore,
-      policy: &ContextPolicy,
+      options: &ContextOptions,
   ) -> Result<SessionContextView, SessionError>;
   ```
 
@@ -1403,7 +1404,7 @@ sequenceDiagram
     Harness->>Session: log.materialize() -> 建 ses_xxx/ + flock + Header + FrozenEnv Artifact + EnvSnapshot
     Harness->>Session: artifacts.write_image(...) -> art_0001.png
     Harness->>Session: log.commit(RunAccepted) -> sync_data
-    Harness->>Harness: context::compile(log.state()) -> 调 rpi-ai -> 执行工具
+    Harness->>Harness: context::build_session_context(log.state()) -> 调 rpi-ai -> 执行工具
     Harness->>Session: artifacts.write_text(超限输出) -> art_0002.txt
     Harness->>Session: log.commit(HistoryNode::ToolResult { artifact_id: art_0002 }) -> sync_data
     Harness->>Session: log.commit(RunSettled) -> sync_data + 原子刷新 meta.json
@@ -1416,7 +1417,7 @@ sequenceDiagram
 
     Client->>Server: GET /v1/sessions/{unloaded_id}/context
     Server->>Session: store.read_state(id) + store.artifacts(id)（无锁只读回放）
-    Server->>Harness: context::inspect_offline(&state, &artifacts, &context_policy)
+    Server->>Harness: context::inspect_offline(&state, &artifacts, &context_options)
     Server-->>Client: 200 SessionContextView（与在线 100% 字节级同源）
 ```
 

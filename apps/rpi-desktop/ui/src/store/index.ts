@@ -17,10 +17,12 @@ import type {
   Run,
   ServerEvent,
   Session,
+  SessionContextView,
   SessionPermissionsView,
   SessionResources,
   SessionTreeView,
   SettingsTab,
+  StageView,
   StepSummary,
   UpdateSessionPermissionsRequest,
   UpsertProfileInput,
@@ -34,6 +36,7 @@ export interface SessionViewState {
   items: Item[];
   streamingToolArgs: Record<string, string>;
   streamingToolOutput: Record<string, unknown[]>;
+  context: SessionContextView | null;
   tree: SessionTreeView | null;
   permissions: SessionPermissionsView | null;
   resources: SessionResources | null;
@@ -50,6 +53,7 @@ function emptySessionView(): SessionViewState {
     items: [],
     streamingToolArgs: {},
     streamingToolOutput: {},
+    context: null,
     tree: null,
     permissions: null,
     resources: null,
@@ -103,7 +107,9 @@ export interface DesktopStore {
   sessionData: Record<string, SessionViewState>;
   approvals: Record<string, ApprovalRequest>;
 
-  // Modals & Drawers
+  // Stage View, Modals & Drawers
+  activeStageView: StageView;
+  highlightedItemId: string | null;
   commandPaletteOpen: boolean;
   approvalDrawerOpen: boolean;
   settingsModalOpen: boolean;
@@ -156,11 +162,14 @@ export interface DesktopStore {
   clearSessionGrants: (sessionId: string) => Promise<void>;
   loadSessionTree: (sessionId: string) => Promise<void>;
   checkoutBranch: (sessionId: string, itemId: string | null) => Promise<void>;
+  pruneSession: (sessionId: string, protectRecentTokens?: number) => Promise<void>;
   compactSession: (
     sessionId: string,
     summary?: string,
-    retainedFromItemId?: string
+    retainedFromItemId?: string,
+    instructions?: string
   ) => Promise<void>;
+  refreshSessionContext: (sessionId: string) => Promise<void>;
   refreshInspectorData: (sessionId: string) => Promise<void>;
 
   // Approvals
@@ -171,13 +180,13 @@ export interface DesktopStore {
   ) => Promise<void>;
 
   // UI toggles
+  setActiveStageView: (view: StageView) => void;
+  jumpToChatItem: (itemId: string) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setApprovalDrawerOpen: (open: boolean) => void;
   openSettings: (tab?: SettingsTab) => void;
   setSettingsModalOpen: (open: boolean) => void;
   setSettingsTab: (tab: SettingsTab) => void;
-  toggleRightSurface: (tab?: "inspector" | "tree") => Promise<void>;
-  setRightSurfaceWidth: (width: number) => Promise<void>;
   showToast: (level: ToastNotice["level"], message: string) => void;
   clearToast: () => void;
 
@@ -308,6 +317,8 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
     sessionData: {},
     approvals: {},
 
+    activeStageView: "chat",
+    highlightedItemId: null,
     commandPaletteOpen: false,
     approvalDrawerOpen: false,
     settingsModalOpen: false,
@@ -518,10 +529,13 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
       }));
 
       try {
-        const [session, itemsPage, tree, approvalsPage] = await Promise.all([
+        // Lock-free offline-capable endpoints: session, items, tree, context, runs, and pending approvals.
+        const [session, itemsPage, tree, context, runsPage, approvalsPage] = await Promise.all([
           transport.getSession(sessionId),
           transport.listItems(sessionId, { limit: 200, order: "asc" }),
           transport.sessionTree(sessionId, false).catch(() => null),
+          transport.getSessionContext(sessionId).catch(() => null),
+          transport.listRuns(sessionId, undefined, 50).catch(() => ({ data: [], hasMore: false })),
           transport
             .listApprovals({ sessionId, status: "pending", limit: 100 })
             .catch(() => ({ data: [], hasMore: false })),
@@ -540,31 +554,29 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
           cursor = next.hasMore ? next.nextCursor ?? undefined : undefined;
         }
 
+        // Fetch steps for recent runs (up to 10) lock-free so ContextDashboard shows full history even unloaded.
+        const runs = runsPage.data;
+        const recentRuns = runs.slice(0, 10);
+        const stepResults = await Promise.all(
+          recentRuns.map((r) =>
+            transport
+              .listSteps(sessionId, r.id, undefined, 100)
+              .then((p) => [r.id, p.data] as const)
+              .catch(() => [r.id, [] as StepSummary[]] as const)
+          )
+        );
+        const stepsByRun = Object.fromEntries(stepResults);
+
         // Only query live permissions/resources when session is already loaded in daemon memory.
         let permissions: SessionPermissionsView | null = null;
         let resources: SessionResources | null = null;
-        let runs: Run[] = [];
-        let stepsByRun: Record<string, StepSummary[]> = {};
         if (session.loaded) {
-          const [perm, res, runsPage] = await Promise.all([
+          const [perm, res] = await Promise.all([
             transport.getSessionPermissions(sessionId).catch(() => null),
             transport.sessionResources(sessionId).catch(() => null),
-            transport.listRuns(sessionId, undefined, 50).catch(() => ({ data: [], hasMore: false })),
           ]);
           permissions = perm;
           resources = res;
-          runs = runsPage.data;
-          // Fetch steps for recent runs (up to 5) for Inspector per-step usage breakdown.
-          const recentRuns = runs.slice(0, 5);
-          const stepResults = await Promise.all(
-            recentRuns.map((r) =>
-              transport
-                .listSteps(sessionId, r.id, undefined, 100)
-                .then((p) => [r.id, p.data] as const)
-                .catch(() => [r.id, [] as StepSummary[]] as const)
-            )
-          );
-          stepsByRun = Object.fromEntries(stepResults);
         }
 
         set((state) => {
@@ -594,11 +606,12 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
                 items: allItems,
                 streamingToolArgs: {},
                 streamingToolOutput: {},
+                context: context ?? prev.context,
                 tree,
                 permissions: permissions ?? prev.permissions,
                 resources: resources ?? prev.resources,
-                runs: session.loaded ? runs : prev.runs,
-                stepsByRun: session.loaded ? stepsByRun : prev.stepsByRun,
+                runs,
+                stepsByRun,
                 lockedReadOnly: session.loaded ? false : prev.lockedReadOnly,
                 lastEventSeq: parseSeq(session.eventSeq),
                 lastRecordSeq: parseSeq(session.recordSeq),
@@ -868,6 +881,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
         set((state) => ({
           sessions: { ...state.sessions, [updated.id]: updated },
         }));
+        void get().refreshSessionContext(sessionId);
       } catch (err) {
         get().showToast("error", parseIpcError(err).message);
       }
@@ -949,13 +963,35 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
       }
     },
 
-    compactSession: async (sessionId, summary, retainedFromItemId) => {
+    pruneSession: async (sessionId, protectRecentTokens) => {
+      const opened = await get().ensureSessionOpen(sessionId);
+      if (!opened) return;
+      try {
+        const res = await get().transport.pruneSession(sessionId, {
+          protectRecentTokens: protectRecentTokens ?? null,
+        });
+        await get().refreshSessionContext(sessionId);
+        if (res.prunedCount === 0) {
+          get().showToast("info", "Nothing eligible to prune within protection window.");
+        } else {
+          get().showToast(
+            "info",
+            `Pruned ${res.prunedCount} tool output(s), saved ~${res.savedTokens.toLocaleString()} tokens.`
+          );
+        }
+      } catch (err) {
+        get().showToast("error", parseIpcError(err).message);
+      }
+    },
+
+    compactSession: async (sessionId, summary, retainedFromItemId, instructions) => {
       const opened = await get().ensureSessionOpen(sessionId);
       if (!opened) return;
       try {
         await get().transport.compactSession(sessionId, {
           summary: summary ?? null,
           retainedFromItemId: retainedFromItemId ?? null,
+          instructions: instructions ?? null,
         });
         await get().resyncSession(sessionId);
         get().showToast("info", "Context compacted.");
@@ -964,16 +1000,33 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
       }
     },
 
+    refreshSessionContext: async (sessionId) => {
+      try {
+        const context = await get().transport.getSessionContext(sessionId);
+        set((state) => ({
+          sessionData: {
+            ...state.sessionData,
+            [sessionId]: {
+              ...(state.sessionData[sessionId] ?? emptySessionView()),
+              context,
+            },
+          },
+        }));
+      } catch {
+        // Best-effort background context refresh.
+      }
+    },
+
     refreshInspectorData: async (sessionId) => {
       const { transport } = get();
       const session = get().sessions[sessionId];
-      if (!session?.loaded) return;
-      const [permissions, resources, runsPage] = await Promise.all([
-        transport.getSessionPermissions(sessionId).catch(() => null),
-        transport.sessionResources(sessionId).catch(() => null),
+      const [context, runsPage, permissions, resources] = await Promise.all([
+        transport.getSessionContext(sessionId).catch(() => null),
         transport.listRuns(sessionId, undefined, 50).catch(() => ({ data: [], hasMore: false })),
+        session?.loaded ? transport.getSessionPermissions(sessionId).catch(() => null) : Promise.resolve(null),
+        session?.loaded ? transport.sessionResources(sessionId).catch(() => null) : Promise.resolve(null),
       ]);
-      const recentRuns = runsPage.data.slice(0, 5);
+      const recentRuns = runsPage.data.slice(0, 10);
       const stepResults = await Promise.all(
         recentRuns.map((r) =>
           transport
@@ -987,6 +1040,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
           ...state.sessionData,
           [sessionId]: {
             ...(state.sessionData[sessionId] ?? emptySessionView()),
+            context: context ?? state.sessionData[sessionId]?.context ?? null,
             permissions: permissions ?? state.sessionData[sessionId]?.permissions ?? null,
             resources: resources ?? state.sessionData[sessionId]?.resources ?? null,
             runs: runsPage.data,
@@ -1016,6 +1070,27 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
       }
     },
 
+    setActiveStageView: (view) => {
+      set({ activeStageView: view });
+      const activeId = get().activeSessionId;
+      if (!activeId) return;
+      if (view === "context") {
+        void get().refreshInspectorData(activeId);
+      } else if (view === "tree") {
+        void get().loadSessionTree(activeId);
+        void get().refreshSessionContext(activeId);
+      }
+    },
+
+    jumpToChatItem: (itemId) => {
+      set({ activeStageView: "chat", highlightedItemId: itemId });
+      window.setTimeout(() => {
+        if (get().highlightedItemId === itemId) {
+          set({ highlightedItemId: null });
+        }
+      }, 3000);
+    },
+
     setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
     setApprovalDrawerOpen: (open) => set({ approvalDrawerOpen: open }),
     openSettings: (tab) =>
@@ -1025,40 +1100,6 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
       })),
     setSettingsModalOpen: (open) => set({ settingsModalOpen: open }),
     setSettingsTab: (tab) => set({ settingsTab: tab }),
-
-    toggleRightSurface: async (tab) => {
-      const prefs = get().prefs;
-      const isOpen = prefs?.rightSurfaceOpen ?? false;
-      const currentTab = prefs?.rightSurfaceTab ?? "inspector";
-      let nextOpen: boolean;
-      let nextTab = currentTab;
-      if (tab) {
-        if (isOpen && currentTab === tab) {
-          nextOpen = false;
-        } else {
-          nextOpen = true;
-          nextTab = tab;
-        }
-      } else {
-        nextOpen = !isOpen;
-      }
-      await get().updatePreferences({
-        rightSurfaceOpen: nextOpen,
-        rightSurfaceTab: nextTab,
-      });
-      const activeId = get().activeSessionId;
-      if (nextOpen && activeId) {
-        if (nextTab === "tree") {
-          void get().loadSessionTree(activeId);
-        } else {
-          void get().refreshInspectorData(activeId);
-        }
-      }
-    },
-
-    setRightSurfaceWidth: async (width) => {
-      await get().updatePreferences({ rightSurfaceWidth: Math.max(280, Math.min(680, width)) });
-    },
 
     showToast: (level, message) => {
       const id = ++toastSeq;
@@ -1292,7 +1333,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
                 run.outputText?.slice(0, 120) || `Session ${title} finished (${run.status}).`
               );
             }
-            if (get().activeSessionId === sid && get().prefs?.rightSurfaceOpen) {
+            if (get().activeSessionId === sid) {
               void get().refreshInspectorData(sid);
             }
           }
@@ -1322,6 +1363,22 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
               },
             };
           });
+          void get().refreshSessionContext(sid);
+          break;
+        }
+
+        case "context.pruned": {
+          set((state) => ({
+            sessionData: {
+              ...state.sessionData,
+              [sid]: {
+                ...(state.sessionData[sid] ?? emptySessionView()),
+                lastEventSeq: evSeq,
+                lastRecordSeq: recSeq,
+              },
+            },
+          }));
+          void get().refreshSessionContext(sid);
           break;
         }
 
@@ -1355,6 +1412,9 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
               },
             };
           });
+          if (event.type === "item.completed" && item.type === "compaction") {
+            void get().refreshSessionContext(sid);
+          }
           break;
         }
 

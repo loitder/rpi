@@ -68,6 +68,29 @@ pub enum ToolCallDecision {
         terminate: bool,
     },
 }
+
+/// Converged tool batch context passed to [`AgentHooks::after_tool_batch`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ToolBatchContext {
+    /// Complete assistant message that initiated this tool batch.
+    pub assistant: AssistantMessage,
+    /// Ordered tool invocations, aligned 1:1 with the `results` vector.
+    pub calls: Vec<ToolCall>,
+    /// Application context snapshot captured at the start of the tool batch.
+    pub context: AgentContext,
+}
+impl ToolBatchContext {
+    /// Combines the assistant message, ordered tool calls, and batch-start context snapshot.
+    #[must_use]
+    pub fn new(assistant: AssistantMessage, calls: Vec<ToolCall>, context: AgentContext) -> Self {
+        Self {
+            assistant,
+            calls,
+            context,
+        }
+    }
+}
 /// Explicit scheduling override after a step settles.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -180,6 +203,20 @@ pub trait AgentHooks: Send + Sync + std::fmt::Debug {
         _cancellation: CancellationToken,
     ) -> BoxFuture<'_, Result<AgentToolResult, HookError>> {
         Box::pin(async move { Ok(result) })
+    }
+    /// Transforms or folds the converged tool batch results in original call order before
+    /// [`crate::ToolResultStage::Final`] facts, [`crate::AgentEvent::ToolExecutionEnd`] events,
+    /// and history [`Message::ToolResult`] entries are committed.
+    ///
+    /// The returned vector must have the exact same length as `context.calls` (a mismatch fails
+    /// the step as a [`HookError`]). Skipped when the batch has already failed or been cancelled.
+    fn after_tool_batch(
+        &self,
+        _context: ToolBatchContext,
+        results: Vec<AgentToolResult>,
+        _cancellation: CancellationToken,
+    ) -> BoxFuture<'_, Result<Vec<AgentToolResult>, HookError>> {
+        Box::pin(async move { Ok(results) })
     }
     /// Updates persistent context and request settings before every request.
     fn prepare_request(

@@ -2,14 +2,13 @@
 mod sse;
 use crate::{
     api::ApiRequest,
-    error::{GenerationError, StreamErrorKind as K},
+    error::{DIAGNOSTIC_MAX_BYTES, GenerationError, StreamErrorKind as K, classify_provider_error},
 };
 use futures::stream;
 use futures_core::Stream;
 pub(crate) use sse::SseEvent;
 use std::{collections::VecDeque, pin::Pin};
 type SseStream = Pin<Box<dyn Stream<Item = Result<SseEvent, GenerationError>> + Send>>;
-const DIAGNOSTIC_BYTES: usize = 4096;
 struct HttpSse {
     request: Option<reqwest::RequestBuilder>,
     response: Option<reqwest::Response>,
@@ -91,23 +90,24 @@ impl HttpSse {
             .and_then(|v| v.to_str().ok())
             .map(|s| s.chars().take(256).collect());
         if !response.status().is_success() {
-            let mut error = GenerationError::new(K::Http);
-            error.status = Some(response.status().as_u16());
+            let status = response.status().as_u16();
             let mut response = response;
+            let cap = DIAGNOSTIC_MAX_BYTES.min(self.maximum);
             let mut diagnostic = vec![];
-            while diagnostic.len() < DIAGNOSTIC_BYTES.min(self.maximum) {
+            while diagnostic.len() < cap {
                 match response.chunk().await {
                     Ok(Some(chunk)) => {
-                        let n = chunk
-                            .len()
-                            .min(DIAGNOSTIC_BYTES.min(self.maximum) - diagnostic.len());
+                        let n = chunk.len().min(cap - diagnostic.len());
                         diagnostic.extend_from_slice(&chunk[..n]);
                     }
                     _ => break,
                 }
             }
             let mut diagnostic = String::from_utf8_lossy(&diagnostic).into_owned();
-            diagnostic.truncate(diagnostic.floor_char_boundary(DIAGNOSTIC_BYTES.min(self.maximum)));
+            diagnostic.truncate(diagnostic.floor_char_boundary(cap));
+            let mut error =
+                GenerationError::new(classify_provider_error(Some(status), &diagnostic));
+            error.status = Some(status);
             error.diagnostic = Some(diagnostic);
             return Err(error);
         }
@@ -212,7 +212,7 @@ mod tests {
         let error = state.accept_response(response).await.unwrap_err();
         assert_eq!(error.status, Some(401));
         assert_eq!(state.request_id.as_deref(), Some("fixture-request"));
-        assert!(error.diagnostic.unwrap().len() <= DIAGNOSTIC_BYTES);
+        assert!(error.diagnostic.unwrap().len() <= DIAGNOSTIC_MAX_BYTES);
         let error = state
             .accept_response(self::response(200, "application/json", "{}".into()))
             .await

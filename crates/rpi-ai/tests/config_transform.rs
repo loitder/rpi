@@ -80,14 +80,18 @@ fn handoff_strips_thinking_retains_visible_content_reorders_results_without_muta
     ];
     let saved = history.clone();
     let same = transform_messages(&history, &target()).unwrap();
-    let Message::Assistant(same_assistant) = &same[0] else {
+    assert_eq!(same.report.thinking_retained_count, 2);
+    assert_eq!(same.report.thinking_stripped_count, 0);
+    assert_eq!(same.report.remapped_call_ids, 1);
+    assert_eq!(same.report.dropped_empty_assistants, 0);
+    let Message::Assistant(same_assistant) = &same.messages[0] else {
         panic!()
     };
     let Message::Assistant(original_assistant) = &history[0] else {
         panic!()
     };
     assert_eq!(same_assistant.content[..3], original_assistant.content[..3]);
-    let Message::ToolResult(first_result) = &same[1] else {
+    let Message::ToolResult(first_result) = &same.messages[1] else {
         panic!()
     };
     assert_eq!(first_result.content, "result:bad id");
@@ -95,10 +99,18 @@ fn handoff_strips_thinking_retains_visible_content_reorders_results_without_muta
     let mut target = target();
     target.origin.endpoint = "https://different/v1".into();
     let converted = transform_messages(&history, &target).unwrap();
+    assert_eq!(converted.report.thinking_retained_count, 0);
+    assert_eq!(converted.report.thinking_stripped_count, 2);
+    assert_eq!(converted.report.remapped_call_ids, 1);
+    assert_eq!(converted.report.dropped_empty_assistants, 0);
     assert_eq!(history, saved);
     assert_eq!(converted, transform_messages(&history, &target).unwrap());
-    assert_eq!(converted, transform_messages(&converted, &target).unwrap());
-    let Message::Assistant(a) = &converted[0] else {
+    let second = transform_messages(&converted.messages, &target).unwrap();
+    assert_eq!(second.messages, converted.messages);
+    assert_eq!(second.report.remapped_call_ids, 0);
+    assert_eq!(second.report.thinking_stripped_count, 0);
+    assert_eq!(second.report.dropped_empty_assistants, 0);
+    let Message::Assistant(a) = &converted.messages[0] else {
         panic!()
     };
     assert_eq!(a.content.len(), 3);
@@ -110,7 +122,7 @@ fn handoff_strips_thinking_retains_visible_content_reorders_results_without_muta
     let AssistantContent::ToolCall(call) = &a.content[1] else {
         panic!()
     };
-    let Message::ToolResult(result) = &converted[1] else {
+    let Message::ToolResult(result) = &converted.messages[1] else {
         panic!()
     };
     assert_eq!(call.id, result.tool_call_id);
@@ -127,7 +139,9 @@ fn every_origin_component_and_metadata_tag_controls_replay() {
         AssistantContent::RedactedThinking(ReplayMetadata::AnthropicRedacted("opaque".into())),
     ]);
     assert_eq!(
-        transform_messages(std::slice::from_ref(&message), &target()).unwrap(),
+        transform_messages(std::slice::from_ref(&message), &target())
+            .unwrap()
+            .messages,
         std::slice::from_ref(&message)
     );
     for component in ["provider", "api", "model", "endpoint"] {
@@ -141,17 +155,19 @@ fn every_origin_component_and_metadata_tag_controls_replay() {
             "model" => t.origin.model = "other".into(),
             _ => t.origin.endpoint = "http://other/v1".into(),
         }
-        assert!(
-            transform_messages(std::slice::from_ref(&message), &t)
-                .unwrap()
-                .is_empty()
-        );
+        let out = transform_messages(std::slice::from_ref(&message), &t).unwrap();
+        assert!(out.messages.is_empty());
+        assert_eq!(out.report.thinking_stripped_count, 2);
+        assert_eq!(out.report.dropped_empty_assistants, 1);
     }
     let wrong = assistant(vec![AssistantContent::Thinking(ThinkingContent {
         text: "thought".into(),
         replay: Some(ReplayMetadata::AnthropicRedacted("invalid tag".into())),
     })]);
-    assert!(transform_messages(&[wrong], &target()).unwrap().is_empty());
+    let wrong_out = transform_messages(&[wrong], &target()).unwrap();
+    assert!(wrong_out.messages.is_empty());
+    assert_eq!(wrong_out.report.thinking_stripped_count, 1);
+    assert_eq!(wrong_out.report.dropped_empty_assistants, 1);
 }
 #[test]
 fn id_normalization_reserves_valid_ids_and_resolves_collisions_deterministically() {
@@ -162,7 +178,8 @@ fn id_normalization_reserves_valid_ids_and_resolves_collisions_deterministically
         result("good_id"),
     ];
     let normalized = transform_messages(&history, &target()).unwrap();
-    let Message::Assistant(a) = &normalized[0] else {
+    assert_eq!(normalized.report.remapped_call_ids, 2);
+    let Message::Assistant(a) = &normalized.messages[0] else {
         panic!()
     };
     let AssistantContent::ToolCall(first) = &a.content[0] else {
@@ -176,7 +193,8 @@ fn id_normalization_reserves_valid_ids_and_resolves_collisions_deterministically
         result("bad id"),
     ];
     let normalized = transform_messages(&history, &target()).unwrap();
-    let Message::Assistant(a) = &normalized[0] else {
+    assert_eq!(normalized.report.remapped_call_ids, 1);
+    let Message::Assistant(a) = &normalized.messages[0] else {
         panic!()
     };
     let AssistantContent::ToolCall(first) = &a.content[0] else {
@@ -188,6 +206,84 @@ fn id_normalization_reserves_valid_ids_and_resolves_collisions_deterministically
     assert_ne!(first.id, second.id);
     assert_eq!(second.id, colliding);
     assert!(first.id.len() <= 64);
+}
+
+#[test]
+fn cross_step_duplicate_call_ids_are_remapped_deterministically_and_idempotently() {
+    // First discover the remapped ID that step 1 would generate for "call_0" so we can ALSO
+    // place it in step 2 as a valid first-occurrence ID and prove zero cross-step collision!
+    let probe_history = vec![
+        assistant(vec![call("call_0")]),
+        result("call_0"),
+        assistant(vec![call("call_0")]),
+        result("call_0"),
+    ];
+    let probe = transform_messages(&probe_history, &target()).unwrap();
+    assert_eq!(probe.report.remapped_call_ids, 1);
+    let Message::Assistant(step1_assistant) = &probe.messages[2] else {
+        panic!()
+    };
+    let AssistantContent::ToolCall(step1_probe_call) = &step1_assistant.content[0] else {
+        panic!()
+    };
+    let would_collide = step1_probe_call.id.clone();
+
+    let history = vec![
+        assistant(vec![call("call_0")]),
+        Message::ToolResult(ToolResultMessage {
+            tool_call_id: "call_0".into(),
+            content: "step0_result".into(),
+            is_error: false,
+        }),
+        assistant(vec![call("call_0")]),
+        Message::ToolResult(ToolResultMessage {
+            tool_call_id: "call_0".into(),
+            content: "step1_result".into(),
+            is_error: false,
+        }),
+        assistant(vec![call(&would_collide)]),
+        Message::ToolResult(ToolResultMessage {
+            tool_call_id: would_collide.clone(),
+            content: "step2_result".into(),
+            is_error: false,
+        }),
+    ];
+
+    let first = transform_messages(&history, &target()).unwrap();
+    assert_eq!(first.report.remapped_call_ids, 1);
+
+    let extract = |assistant_idx: usize, result_idx: usize| -> (String, String, String) {
+        let Message::Assistant(a) = &first.messages[assistant_idx] else {
+            panic!()
+        };
+        let AssistantContent::ToolCall(c) = &a.content[0] else {
+            panic!()
+        };
+        let Message::ToolResult(r) = &first.messages[result_idx] else {
+            panic!()
+        };
+        assert_eq!(c.id, r.tool_call_id);
+        (c.id.clone(), r.tool_call_id.clone(), r.content.clone())
+    };
+
+    let (id0, _, content0) = extract(0, 1);
+    let (id1, _, content1) = extract(2, 3);
+    let (id2, _, content2) = extract(4, 5);
+
+    assert_eq!(id0, "call_0");
+    assert_eq!(content0, "step0_result");
+    assert_ne!(id1, "call_0");
+    assert_ne!(id1, would_collide);
+    assert_eq!(content1, "step1_result");
+    assert_eq!(id2, would_collide);
+    assert_eq!(content2, "step2_result");
+
+    // Strict idempotency on second pass
+    let second = transform_messages(&first.messages, &target()).unwrap();
+    assert_eq!(second.messages, first.messages);
+    assert_eq!(second.report.remapped_call_ids, 0);
+    assert_eq!(second.report.thinking_stripped_count, 0);
+    assert_eq!(second.report.dropped_empty_assistants, 0);
 }
 #[test]
 fn tool_history_rejects_duplicates_orphans_missing_results_and_interrupted_groups() {

@@ -21,21 +21,20 @@ pub struct EditParams {
     pub new_text: String,
 }
 
-/// Edits one unambiguous occurrence and returns a bounded unified diff.
+/// Edits one unambiguous occurrence and returns a unified diff.
 #[derive(Debug, Clone)]
 pub struct EditTool {
     cwd: PathBuf,
-    max_output_bytes: usize,
 }
+
 impl EditTool {
-    /// Uses the supplied cwd and diff preview byte budget; paths are not sandboxed.
-    pub fn new(cwd: PathBuf, max_output_bytes: usize) -> Self {
-        Self {
-            cwd,
-            max_output_bytes,
-        }
+    /// Uses the supplied cwd; paths are governed by session permission policy.
+    #[must_use]
+    pub fn new(cwd: PathBuf) -> Self {
+        Self { cwd }
     }
 }
+
 impl Tool for EditTool {
     type Params = EditParams;
     fn name(&self) -> &str {
@@ -86,12 +85,11 @@ impl Tool for EditTool {
             tokio::fs::write(&path, changed)
                 .await
                 .map_err(|e| tool_failure("write edited file", e))?;
-            files::result(
-                diff,
-                json!({"path":path,"replacements":1}),
-                self.max_output_bytes,
-            )
-            .await
+            Ok(AgentToolResult {
+                content: diff,
+                details: Some(json!({ "path": path, "replacements": 1 })),
+                ..Default::default()
+            })
         })
     }
 }

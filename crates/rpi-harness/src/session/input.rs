@@ -1,24 +1,14 @@
-//! Input validation, image externalization via `ArtifactStore`, and internal queue correlation.
+//! Input validation and externalization of inline base64 images into `ArtifactStore`.
 
 use crate::SessionError;
 use base64::Engine as _;
-use rpi_agent::AgentMessage;
-use rpi_ai::{Message, UserContent, UserMessage};
-use rpi_protocol::{ContentPart, Input, InputDelivery};
+use rpi_ai::UserContent;
+use rpi_protocol::{ContentPart, Input};
 use rpi_session::{ArtifactStore, StoredPart};
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct InputEnvelope {
-    input_id: String,
-    delivery: InputDelivery,
-    parts: Vec<StoredPart>,
-    user_content: Vec<UserContent>,
-}
 
 /// Validates a protocol [`Input`], externalizes inline base64 images into `artifacts`, and returns
-/// durable [`StoredPart`]s (never writing inline base64 into `events.jsonl`).
+/// durable [`StoredPart`]s alongside wire [`UserContent`] parts (never writing inline base64 into
+/// `events.jsonl`).
 ///
 /// # Errors
 /// Returns [`SessionError::BlankInput`] if empty/whitespace-only, [`SessionError::InvalidInput`]
@@ -131,6 +121,8 @@ pub(crate) fn stored_parts_to_user_content(
     Ok(out)
 }
 
+/// Projects persisted [`StoredPart`]s back into a protocol [`Input`] (rendering externalized
+/// images as `artifact://art_*` URIs).
 pub(crate) fn stored_parts_to_protocol_input(parts: &[StoredPart]) -> Input {
     let content = parts
         .iter()
@@ -154,67 +146,4 @@ pub(crate) fn stored_parts_to_protocol_input(parts: &[StoredPart]) -> Input {
         })
         .collect();
     Input::new(content)
-}
-
-pub(crate) fn input_message(
-    input_id: String,
-    delivery: InputDelivery,
-    parts: Vec<StoredPart>,
-    user_content: Vec<UserContent>,
-) -> AgentMessage {
-    AgentMessage::Custom {
-        kind: "rpi.input".into(),
-        data: serde_json::to_value(InputEnvelope {
-            input_id,
-            delivery,
-            parts,
-            user_content,
-        })
-        .expect("input envelope serialization cannot fail"),
-    }
-}
-
-pub(crate) struct DecodedInput {
-    pub input_id: String,
-    pub delivery: InputDelivery,
-    pub parts: Vec<StoredPart>,
-    pub user_content: Vec<UserContent>,
-}
-
-pub(crate) fn decode_input_envelope(
-    message: AgentMessage,
-) -> Result<Result<DecodedInput, AgentMessage>, SessionError> {
-    match message {
-        AgentMessage::Custom { kind, data } if kind == "rpi.input" => {
-            let envelope: InputEnvelope = serde_json::from_value(data).map_err(|error| {
-                SessionError::InvalidInput(format!("invalid input envelope: {error}"))
-            })?;
-            Ok(Ok(DecodedInput {
-                input_id: envelope.input_id,
-                delivery: envelope.delivery,
-                parts: envelope.parts,
-                user_content: envelope.user_content,
-            }))
-        }
-        other => Ok(Err(other)),
-    }
-}
-
-/// Removes the internal correlation transport from every external view.
-pub(crate) fn plain_message(message: AgentMessage) -> AgentMessage {
-    match decode_input_envelope(message) {
-        Ok(Ok(decoded)) => Message::User(UserMessage {
-            content: decoded.user_content,
-        })
-        .into(),
-        Ok(Err(other)) => other,
-        Err(error) => AgentMessage::Custom {
-            kind: "rpi.invalid_input".into(),
-            data: serde_json::json!({"error": error.to_string()}),
-        },
-    }
-}
-
-pub(crate) fn plain_messages(messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
-    messages.into_iter().map(plain_message).collect()
 }

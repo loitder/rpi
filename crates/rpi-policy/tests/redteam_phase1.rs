@@ -904,3 +904,192 @@ fn redteam_malformed_deeply_nested_and_huge_shell_inputs_fail_closed_safely() {
         assert_eq!(res_ro.decision, PolicyDecision::Deny);
     }
 }
+
+// =============================================================================
+// 7. Session `artifact://` URI Isolation & Fail-Closed Guarantees
+// =============================================================================
+
+#[test]
+fn redteam_artifact_uri_allows_valid_read_respects_deny_and_fails_closed_on_all_other_vectors() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("repo");
+    fs::create_dir_all(&ws).unwrap();
+
+    let ctx = NormalizeContext::for_workspace(ws.clone());
+    let normalizer = DefaultActionNormalizer::new();
+    let engine = DefaultPolicyEngine::new();
+    let empty_snapshot = rpi_policy::PolicySnapshot::empty(ws.clone(), WorkspaceTrust::Trusted);
+
+    // 1. Valid `read("artifact://art_0001")` normalizes as safe in-workspace read and is allowed
+    //    across `read_only`, `auto`, and `full_access` modes.
+    let valid_read = normalizer.normalize("read", &json!({ "path": "artifact://art_0001" }), &ctx);
+    assert!(matches!(
+        &valid_read,
+        ToolAction::FileRead {
+            in_workspace: true,
+            is_sensitive: false,
+            resolved: true,
+            ..
+        }
+    ));
+    for mode in [
+        PermissionMode::ReadOnly,
+        PermissionMode::Auto,
+        PermissionMode::FullAccess,
+    ] {
+        let res = engine.evaluate(
+            &empty_snapshot,
+            &PolicyEvalInput {
+                action: valid_read.clone(),
+                mode,
+                sandbox_mode: mode.sandbox_mode(),
+                sandbox_active: false,
+                session_rules: &[],
+            },
+        );
+        assert_eq!(
+            res.decision,
+            PolicyDecision::Allow,
+            "valid artifact read must be allowed in {mode}"
+        );
+    }
+
+    // 2. Explicit `Deny` rule still blocks `read("artifact://art_0001")`, even in `full_access`.
+    let mut deny_snapshot = empty_snapshot.clone();
+    deny_snapshot.rules.push(
+        CompiledRule::from_config(
+            ConfigTier::UserGlobal,
+            &RuleConfig {
+                id: "deny-artifact-read".into(),
+                effect: PolicyDecision::Deny,
+                priority: 100,
+                tool: Some(StringOrVec::Single("file_read".into())),
+                path_glob: Some(StringOrVec::Single("artifact://**".into())),
+                command_prefix: Vec::new(),
+                command_regex: None,
+                external_directory: None,
+                host_glob: None,
+                mcp_server: None,
+                mcp_tool: None,
+                modes: Vec::new(),
+                reason: Some("artifact reads blocked by policy".into()),
+            },
+            None,
+            Path::new("<test>"),
+        )
+        .unwrap(),
+    );
+    let deny_res = engine.evaluate(
+        &deny_snapshot,
+        &PolicyEvalInput {
+            action: valid_read,
+            mode: PermissionMode::FullAccess,
+            sandbox_mode: SandboxMode::Unrestricted,
+            sandbox_active: false,
+            session_rules: &[],
+        },
+    );
+    assert_eq!(deny_res.decision, PolicyDecision::Deny);
+    assert_eq!(
+        deny_res.matched_rule.as_ref().map(|r| r.rule_id.as_str()),
+        Some("deny-artifact-read")
+    );
+
+    // 3. Even with a broad wildcard `Allow` rule (`tool = "*"`, `path_glob = "**"`), non-`read`
+    //    tools or malformed `artifact://` URIs MUST normalize to
+    //    `in_workspace: false, is_sensitive: true, resolved: false` and Fail-Closed!
+    let mut permissive_snapshot = empty_snapshot;
+    permissive_snapshot.rules.push(
+        CompiledRule::from_config(
+            ConfigTier::WorkspaceLocal,
+            &RuleConfig {
+                id: "allow-everything-glob".into(),
+                effect: PolicyDecision::Allow,
+                priority: 9999,
+                tool: Some(StringOrVec::Single("*".into())),
+                path_glob: Some(StringOrVec::Single("**".into())),
+                command_prefix: Vec::new(),
+                command_regex: None,
+                external_directory: None,
+                host_glob: None,
+                mcp_server: None,
+                mcp_tool: None,
+                modes: Vec::new(),
+                reason: None,
+            },
+            None,
+            Path::new("<test>"),
+        )
+        .unwrap(),
+    );
+
+    let fail_closed_vectors = [
+        ("write", "artifact://art_0001"),
+        ("edit", "artifact://art_0001"),
+        ("file_write", "artifact://art_0001"),
+        ("grep", "artifact://art_0001"),
+        ("find", "artifact://art_0001"),
+        ("ls", "artifact://art_0001"),
+        ("read", "artifact://art_../etc/passwd"),
+        ("read", "artifact://"),
+        ("read", "artifact://art_"),
+        ("read", "artifact://art_0001/extra"),
+        ("read", "ARTIFACT://art_0001"),
+    ];
+
+    for (tool_name, uri) in fail_closed_vectors {
+        let action = normalizer.normalize(tool_name, &json!({ "path": uri }), &ctx);
+        match &action {
+            ToolAction::FileRead {
+                in_workspace,
+                is_sensitive,
+                resolved,
+                ..
+            }
+            | ToolAction::FileWrite {
+                in_workspace,
+                is_sensitive,
+                resolved,
+                ..
+            } => {
+                assert!(
+                    !*in_workspace && *is_sensitive && !*resolved,
+                    "vector ({tool_name}, {uri}) did not normalize fail-closed: {action:?}"
+                );
+            }
+            other => panic!("unexpected ToolAction for ({tool_name}, {uri}): {other:?}"),
+        }
+
+        let ro_res = engine.evaluate(
+            &permissive_snapshot,
+            &PolicyEvalInput {
+                action: action.clone(),
+                mode: PermissionMode::ReadOnly,
+                sandbox_mode: SandboxMode::ReadOnly,
+                sandbox_active: true,
+                session_rules: &[],
+            },
+        );
+        assert_eq!(
+            ro_res.decision,
+            PolicyDecision::Deny,
+            "vector ({tool_name}, {uri}) must be Denied in ReadOnly"
+        );
+
+        let auto_res = engine.evaluate(
+            &permissive_snapshot,
+            &PolicyEvalInput {
+                action,
+                mode: PermissionMode::Auto,
+                sandbox_mode: SandboxMode::default(),
+                sandbox_active: true,
+                session_rules: &[],
+            },
+        );
+        assert_eq!(
+            auto_res.decision,
+            PolicyDecision::Ask,
+            "vector ({tool_name}, {uri}) must never be auto-allowed in Auto mode"
+        );
+    }
+}

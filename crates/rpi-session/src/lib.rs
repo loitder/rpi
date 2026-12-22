@@ -31,14 +31,16 @@ pub use node::{
     WorkingSet,
 };
 pub use record::{
-    ArchiveUpdate, BudgetSource, ContextPrunedEvent, ContextTokenBreakdown, EnvironmentSnapshot,
+    ArchiveUpdate, ContextPrunedEvent, ContextTokenBreakdown, EnvironmentSnapshot,
     FrozenEnvironment, InputQueuedEvent, InstructionEntry, LogEvent, LogPayload, LogRecord,
-    ModelWindowSnapshot, PermissionDecidedEvent, PruneReason, PruneTarget, RecordedToolCall,
-    RunAcceptedEvent, RuntimeEnvSnapshot, SCHEMA_VERSION, SessionHeader, SessionMetadataPatch,
-    StepCompletedEvent, StepContextSummary, TaggedHeader, TitleUpdate, ToolSettledEvent,
+    ModelWindowSnapshot, PermissionDecidedEvent, PruneTarget, RecordedToolCall, RunAcceptedEvent,
+    RuntimeEnvSnapshot, SCHEMA_VERSION, SessionHeader, SessionMetadataPatch, StepCompletedEvent,
+    StepContextSummary, TaggedHeader, TitleUpdate, ToolSettledEvent,
 };
+pub use rpi_protocol::{BudgetSource, PruneReason};
 pub use state::{
-    ItemQuery, LiveSessionOverlay, QueuedInput, RunQuery, SessionState, ToolCallState,
+    ItemQuery, LastStepTelemetry, LiveSessionOverlay, QueuedInput, RunQuery, SessionState,
+    ToolCallState,
 };
 pub use storage::SessionMeta;
 pub use store::{

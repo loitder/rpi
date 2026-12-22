@@ -143,7 +143,18 @@ async fn parallel_completion_order_differs_from_history_order_and_progress_expir
             .collect::<Vec<_>>(),
         ["1", "2"]
     );
-    let order: Vec<_> = recorder
+    let update_order: Vec<_> = recorder
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(e, _)| match e {
+            AgentEvent::ToolExecutionUpdate { call, .. } => Some(call.id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(update_order, ["2", "1"]);
+    let end_order: Vec<_> = recorder
         .0
         .lock()
         .unwrap()
@@ -156,7 +167,7 @@ async fn parallel_completion_order_differs_from_history_order_and_progress_expir
             _ => None,
         })
         .collect();
-    assert_eq!(order, ["2", "1"]);
+    assert_eq!(end_order, ["1", "2"]);
     let outlet = saved.lock().unwrap().take().unwrap();
     assert!(outlet.send(json!("late")).await.is_err());
 }
@@ -625,7 +636,8 @@ mod typed_registration {
             text("done"),
         ]);
         let mut agent = Agent::new(AgentOptions {
-            system_prompt: context.system_prompt().map(str::to_owned),
+            system: context.system().to_vec(),
+            cache: context.cache_hints().clone(),
             messages: context.messages().to_vec(),
             tools: context.tools().to_vec(),
             ..options

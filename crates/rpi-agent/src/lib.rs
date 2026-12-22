@@ -7,11 +7,11 @@
 //!
 //! ```no_run
 //! use rpi_agent::{Agent, AgentOptions, CancellationToken};
-//! use rpi_ai::{Client, Model};
+//! use rpi_ai::{Client, Model, SystemBlock};
 //!
 //! # async fn example(client: Client, model: Model) -> Result<(), Box<dyn std::error::Error>> {
 //! let options = AgentOptions {
-//!     system_prompt: Some("You are a coding assistant".into()),
+//!     system: vec![SystemBlock::new("You are a coding assistant")],
 //!     ..AgentOptions::new(client, model)
 //! };
 //! let mut agent = Agent::new(options)?;
@@ -44,7 +44,7 @@ pub use execution::{ExecutionFact, ExecutionSink, ToolResultStage};
 pub use futures::future::BoxFuture;
 pub use hooks::{
     AgentHooks, ModelRetryContext, ModelRetryDecision, NextStepUpdate, NoHooks, RequestContext,
-    RequestUpdate, StepContext, StepDecision, ToolCallContext, ToolCallDecision,
+    RequestUpdate, StepContext, StepDecision, ToolBatchContext, ToolCallContext, ToolCallDecision,
 };
 pub use input::AgentInput;
 pub use r#loop::AgentLoopRequest;

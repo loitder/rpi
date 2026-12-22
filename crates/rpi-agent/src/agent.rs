@@ -2,7 +2,7 @@ use crate::{
     AgentContext, AgentError, AgentHandle, AgentHooks, AgentInput, AgentLoopRequest, AgentMessage,
     AgentOptions, RegisteredTool, ToolRegistrationError, ToolScheduling,
 };
-use rpi_ai::{Client, Model, RequestOptions};
+use rpi_ai::{CacheHints, Client, Model, RequestOptions, SystemBlock};
 use std::{collections::BTreeSet, sync::Arc};
 
 /// Read-only in-memory state, updated before every observable event.
@@ -71,7 +71,8 @@ impl Agent {
         Ok(Self {
             state: AgentState::new(
                 AgentContext {
-                    system_prompt: options.system_prompt,
+                    system: options.system,
+                    cache: options.cache,
                     messages: options.messages,
                     tools: options.tools,
                 },
@@ -139,9 +140,13 @@ impl Agent {
     pub fn set_options(&mut self, options: RequestOptions) {
         self.state.options = options;
     }
-    /// Replaces the system instruction for the next run.
-    pub fn set_system_prompt(&mut self, prompt: Option<String>) {
-        self.state.context.system_prompt = prompt;
+    /// Replaces static system instruction segments for the next run.
+    pub fn set_system(&mut self, system: Vec<SystemBlock>) {
+        self.state.context.system = system;
+    }
+    /// Replaces prompt-caching and server-side context-editing hints for the next run.
+    pub fn set_cache_hints(&mut self, cache: CacheHints) {
+        self.state.context.cache = cache;
     }
     /// Replaces executable tools for the next run after registration validation.
     ///

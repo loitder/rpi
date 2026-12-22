@@ -1,9 +1,6 @@
 //! Offline embedding: define a typed tool, compose builtins and replace a name.
 use rpi_agent::{AgentToolResult, BoxFuture, Tool, ToolContext, ToolError};
-use rpi_harness::{
-    Extension, WorkspaceOptions,
-    tools::{BuiltinTool, CapturedOutput},
-};
+use rpi_harness::{Extension, WorkspaceOptions, tools::BuiltinTool};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
@@ -34,10 +31,10 @@ impl Tool for GreetingTool {
         _: ToolContext,
     ) -> BoxFuture<'_, Result<AgentToolResult, ToolError>> {
         Box::pin(async move {
-            let output = CapturedOutput::text(&format!("Hello, {}!", params.name), 4096).await?;
+            let text = format!("Hello, {}!", params.name);
             Ok(AgentToolResult {
-                content: output.display(),
-                details: Some(json!({"bytes":output.bytes(), "artifact":output.artifact()})),
+                details: Some(json!({ "bytes": text.len() })),
+                content: text,
                 ..Default::default()
             })
         })

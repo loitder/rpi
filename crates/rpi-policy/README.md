@@ -8,7 +8,7 @@
 | :--- | :--- |
 | `model` | 统一领域模型：3 档 `PermissionMode`（`read_only` / `auto` / `full_access`）、`SandboxMode`、`PolicyDecision`、`RiskLevel`、`ConfigTier`、`WorkspaceTrust`、`ServerTrust`、`McpAnnotations`、`ToolAction`、`EvaluationResult`、`DecisionTrace` |
 | `config` | 纯内存策略 Schema（`PolicyFile`、`PermissionsSection`、`SandboxConfig`、`RuleConfig`）与多层 `PolicySnapshot::from_layers` 预编译（不读写磁盘或解析 TOML；文件发现、持久化与 Trust 存储统一在 `rpi-config`） |
-| `normalizer` | 祖先优先防软链路径规范化与敏感路径清单；有界递归下降 POSIX/Bash AST 解析（复合命令、重定向合成写、包装器剥离、危险 Flag、`Ambiguous` 降级） |
+| `normalizer` | 祖先优先防软链路径规范化、敏感路径清单与会话内只读 `artifact://art_*` URI 校验（`is_valid_artifact_uri`，非 `read` 或非法格式 Fail-Closed）；有界递归下降 POSIX/Bash AST 解析（复合命令、重定向合成写、包装器剥离、危险 Flag、`Ambiguous` 降级） |
 | `engine` | 无状态确定性求值器（`Deny` 硬红线 → `(tier_rank, priority, Ask > Allow)` 竞争 → Mode × Action 回退矩阵 → 沙箱低打扰联动）与 `RuleSuggester`（含高危命令禁止宽泛持久化黑名单） |
 | `sandbox` | `SandboxProfile` 编译器与敏感环境变量脱敏、macOS Seatbelt（`sandbox-exec`）后端、Linux `bwrap` 探测与组装、`SandboxViolation` 分类 |
 | `session_store` & `risk` | 会话内动态授权规则库与 UI 风险徽章推导 |

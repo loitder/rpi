@@ -19,11 +19,14 @@ use crate::{
     },
     error::{ServerError, StartupError},
 };
-use rpi_config::{ConfigValueSource, ResolvedSessionDefaults, ResolvedWorkspaceConfig};
+use rpi_config::{
+    ConfigValueSource, ResolvedContextConfig, ResolvedSessionDefaults, ResolvedWorkspaceConfig,
+};
 use rpi_harness::{
-    ApprovalChannel, ApprovalOptions, ArtifactBlob, ItemQuery, OpenSessionOverrides,
-    ResourceCatalog, RunQuery, Runtime, SessionHandle, SessionOptions, SessionPersistence,
-    WorkspaceOptions, apply_model_options_patch, reasoning_level_from_effort, tools::BuiltinTool,
+    ApprovalChannel, ApprovalOptions, ArtifactBlob, ContextOptions, ItemQuery,
+    OpenSessionOverrides, ResourceCatalog, RunQuery, Runtime, SessionHandle, SessionOptions,
+    SessionPersistence, WorkspaceOptions, apply_model_options_patch, reasoning_level_from_effort,
+    tools::BuiltinTool,
 };
 use rpi_policy::CliPolicyArgs;
 use rpi_protocol::{
@@ -33,9 +36,10 @@ use rpi_protocol::{
     DeleteSessionResponse, EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest,
     ExpandSkillResponse, ExportFormat, ExportedSession, ForkSessionRequest, GcOptions, GcReport,
     HealthResponse, InputDelivery, Item, ListPage, ModelInfo, OpenSessionRequest,
-    OpenSessionResponse, PageQuery, PermissionsConfigDto, PublicConfig, ReadyResponse,
-    RepairReport, RepairTarget, ResolveSessionPrefixResponse, ResourceEntry, RevokeGrantResponse,
-    Run, RunId, ServerInfo, Session, SessionCloseReason, SessionId, SessionKind,
+    OpenSessionResponse, PageQuery, PermissionsConfigDto, PruneSessionRequest,
+    PruneSessionResponse, PublicConfig, ReadyResponse, RepairReport, RepairTarget,
+    ResolveSessionPrefixResponse, ResourceEntry, RevokeGrantResponse, Run, RunId, ServerInfo,
+    Session, SessionCloseReason, SessionContextView, SessionId, SessionKind,
     SessionPermissionsView, SessionResources, SessionScopeFilter, SessionStatus, SessionStorage,
     SessionTreeView, SortOrder, StartRunRequest, StepSummary, UpdateSessionPermissionsRequest,
     UpdateSessionRequest, WorkspaceTrustActionDto,
@@ -656,15 +660,6 @@ impl ServerCore {
             None => self.config.default_approval_timeout,
         };
 
-        let context_budget = req
-            .context_budget
-            .or_else(|| ws_defaults.and_then(|d| d.context_budget))
-            .or(self.config.default_context_budget);
-        let auto_compact = req
-            .auto_compact
-            .or_else(|| ws_defaults.and_then(|d| d.auto_compact))
-            .unwrap_or(self.config.default_auto_compact);
-
         let default_storage = if self.config.sessions.lazy_materialize {
             SessionStorage::Draft
         } else {
@@ -696,8 +691,6 @@ impl ServerCore {
             req.permissions.as_ref(),
             max_steps,
             builtin_tools,
-            context_budget,
-            auto_compact,
         )?;
 
         lifecycle::evict_lru_if_needed(self).await;
@@ -1031,11 +1024,10 @@ impl ServerCore {
 
         let profile = if let Some(requested_model) = req.model_id.as_deref() {
             self.models.resolve(Some(requested_model))?
+        } else if let Some(profile) = self.models.resolve_model_ref(&persisted.model) {
+            profile
         } else {
-            match self.models.resolve(Some(&persisted.model.id)) {
-                Ok(profile) => profile,
-                Err(_) => self.resolve_session_model(None, ws_defaults)?,
-            }
+            self.resolve_session_model(None, ws_defaults)?
         };
 
         let builtin_tools =
@@ -1067,13 +1059,6 @@ impl ServerCore {
             None => self.config.default_approval_timeout,
         };
 
-        let context_budget = ws_defaults
-            .and_then(|d| d.context_budget)
-            .or(self.config.default_context_budget);
-        let auto_compact = ws_defaults
-            .and_then(|d| d.auto_compact)
-            .unwrap_or(self.config.default_auto_compact);
-
         let mut base_request_options = profile.default_options.clone();
         if let Some(effort) = ws_defaults.and_then(|d| d.reasoning) {
             base_request_options.reasoning = Some(reasoning_level_from_effort(effort));
@@ -1089,8 +1074,6 @@ impl ServerCore {
             req.permissions.as_ref(),
             max_steps,
             builtin_tools,
-            context_budget,
-            auto_compact,
         )?;
 
         lifecycle::evict_lru_if_needed(self).await;
@@ -1379,8 +1362,76 @@ impl ServerCore {
     }
 
     // -------------------------------------------------------------------------
-    // Items, Compaction & Tree
+    // Items, Context, Pruning, Compaction & Tree
     // -------------------------------------------------------------------------
+
+    /// Queries the authoritative compiled [`SessionContextView`] (`GET /v1/sessions/{id}/context`).
+    ///
+    /// For loaded sessions, reads directly from the live in-memory session owner without blocking
+    /// active execution or manual compaction. For unloaded persisted sessions, inspects
+    /// `events.jsonl` and `artifacts/` lock-free without starting a session owner or acquiring
+    /// the JSONL write lock.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`], [`ServerError::SessionCorrupt`], or
+    /// [`ServerError::ArtifactNotFound`].
+    pub async fn get_session_context(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<SessionContextView, ServerError> {
+        if let Ok(handle) = self.loaded_handle(session_id).await {
+            return handle.context_view().await.map_err(ServerError::from);
+        }
+        let store = self.store.clone();
+        let sid = session_id.clone();
+        let models = self.models.clone();
+        let workspace_config = self.config.workspace_config.clone();
+        let default_context = self.config.default_context.clone();
+        tokio::task::spawn_blocking(move || -> Result<SessionContextView, ServerError> {
+            let state = store.read_state(&sid).map_err(ServerError::from)?;
+            let artifacts = store.artifacts(&sid);
+            let effective_context_opts = match &workspace_config {
+                Some(ws_cfg) => {
+                    let cwd = Path::new(state.cwd());
+                    let (trust, _) = ws_cfg.resolve_trust(cwd);
+                    ws_cfg
+                        .resolve(cwd, trust, &CliPolicyArgs::default())
+                        .map(|resolved| context_options_from_config(&resolved.context))
+                        .unwrap_or_else(|_| default_context.clone())
+                }
+                None => default_context,
+            };
+            let fallback_model = models
+                .resolve_model_ref(state.model())
+                .map(|p| p.model.clone());
+            rpi_harness::inspect_offline(
+                &state,
+                &artifacts,
+                &effective_context_opts,
+                fallback_model.as_ref(),
+            )
+            .map_err(ServerError::from)
+        })
+        .await
+        .map_err(|err| ServerError::Internal(format!("context inspection task failed: {err}")))?
+    }
+
+    /// Explicitly prunes historical tool outputs outside the thermal protection window while idle
+    /// (`POST /v1/sessions/{id}/prune`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionBusy`], [`ServerError::SessionNotFound`], or
+    /// [`ServerError::InvalidParameter`] when the session is unloaded.
+    pub async fn prune_session(
+        &self,
+        session_id: &SessionId,
+        req: PruneSessionRequest,
+    ) -> Result<PruneSessionResponse, ServerError> {
+        self.ensure_accepting()?;
+        let handle = self.require_loaded_handle(session_id).await?;
+        self.events.touch_activity(session_id);
+        handle.prune(req).await.map_err(ServerError::from)
+    }
 
     /// Lists paginated active-path items (lock-free read-only for unloaded sessions).
     ///
@@ -1977,7 +2028,6 @@ impl ServerCore {
         self.models.resolve(None)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn build_workspace_options(
         &self,
         cwd: PathBuf,
@@ -1985,8 +2035,6 @@ impl ServerCore {
         requested_permissions: Option<&PermissionsConfigDto>,
         max_steps: usize,
         builtin_tools: Vec<BuiltinTool>,
-        context_budget: Option<usize>,
-        auto_compact: bool,
     ) -> Result<WorkspaceOptions, ServerError> {
         let (
             workspace_trust,
@@ -1998,6 +2046,7 @@ impl ServerCore {
             model_retries,
             bash_timeout,
             skill_directories,
+            context_options,
         ) = if let (Some(ws_cfg), Some(state)) = (&self.config.workspace_config, resolved_ws) {
             let persister: Arc<dyn rpi_harness::RulePersister> =
                 Arc::new(WorkspaceRulePersister(ws_cfg.clone()));
@@ -2025,6 +2074,7 @@ impl ServerCore {
                     skill_dirs.push(dir.clone());
                 }
             }
+            let context_opts = context_options_from_config(&state.resolved.context);
             (
                 state.trust,
                 state.trust_known,
@@ -2035,6 +2085,7 @@ impl ServerCore {
                 model_retries,
                 bash_timeout,
                 skill_dirs,
+                context_opts,
             )
         } else {
             let trust = rpi_policy::WorkspaceTrust::Untrusted;
@@ -2048,6 +2099,7 @@ impl ServerCore {
                 self.config.default_model_retries,
                 self.config.default_bash_timeout,
                 self.config.skill_directories.clone(),
+                self.config.default_context.clone(),
             )
         };
 
@@ -2071,8 +2123,7 @@ impl ServerCore {
         workspace.model_retries = model_retries;
         workspace.bash_timeout = bash_timeout;
         workspace.builtin_tools = builtin_tools;
-        workspace.context_budget = context_budget;
-        workspace.auto_compact = auto_compact;
+        workspace.context = context_options;
         workspace.global_instruction_files = self.config.global_instruction_files.clone();
         workspace.global_skill_directories = self.config.global_skill_directories.clone();
         workspace.skill_directories = skill_directories;
@@ -2114,6 +2165,28 @@ struct ResolvedWorkspaceState {
     trust: rpi_policy::WorkspaceTrust,
     trust_known: bool,
     resolved: ResolvedWorkspaceConfig,
+}
+
+/// Converts a validated [`ResolvedContextConfig`] from `rpi-config` into pure-injection
+/// `rpi-harness` [`ContextOptions`].
+#[must_use]
+pub(crate) fn context_options_from_config(cfg: &ResolvedContextConfig) -> ContextOptions {
+    ContextOptions {
+        prompt_caching: cfg.prompt_caching,
+        provider_context_editing: cfg.provider_context_editing,
+        tool_output_max_bytes: cfg.tool_output_max_bytes,
+        tool_output_max_lines: cfg.tool_output_max_lines,
+        step_tool_output_max_bytes: cfg.step_tool_output_max_bytes,
+        auto_prune: cfg.auto_prune,
+        prune_trigger_ratio: cfg.prune_trigger_ratio,
+        prune_protect_recent_tokens: cfg.prune_protect_recent_tokens,
+        prune_min_reclaim_tokens: cfg.prune_min_reclaim_tokens,
+        cache_ttl_seconds: cfg.cache_ttl_seconds,
+        auto_compact: cfg.auto_compact,
+        compact_trigger_ratio: cfg.compact_trigger_ratio,
+        compact_keep_recent_tokens: cfg.compact_keep_recent_tokens,
+        safety_reserve_tokens: cfg.safety_reserve_tokens,
+    }
 }
 
 fn parse_builtin_tools(

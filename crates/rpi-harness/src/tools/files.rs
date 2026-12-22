@@ -1,7 +1,5 @@
-use super::CapturedOutput;
 use crate::error::tool_failure;
-use rpi_agent::{AgentToolResult, ToolError};
-use serde_json::{Value, json};
+use rpi_agent::ToolError;
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;
 
@@ -30,18 +28,4 @@ pub(super) async fn read(path: &Path) -> Result<String, ToolError> {
         ));
     }
     String::from_utf8(bytes).map_err(|e| tool_failure("file is not UTF-8", e))
-}
-
-pub(super) async fn result(
-    text: String,
-    mut details: Value,
-    limit: usize,
-) -> Result<AgentToolResult, ToolError> {
-    let output = CapturedOutput::text(&text, limit).await?;
-    details["output_bytes"] = json!(output.bytes());
-    details["artifact"] = json!(output.artifact());
-    Ok(AgentToolResult {
-        details: Some(details),
-        ..AgentToolResult::text(output.display())
-    })
 }

@@ -5,6 +5,7 @@
 //! `$RPI_HOME/workspaces.toml`, and repository-shared `<cwd>/.rpi/config.toml`. All runtime crates
 //! (`rpi-policy`, `rpi-harness`, `rpi-server`) consume configuration exclusively by injection.
 
+mod context;
 mod env;
 pub mod error;
 mod host;
@@ -12,6 +13,15 @@ mod paths;
 mod store;
 mod workspace;
 
+pub use context::{
+    ContextConfig, ContextSectionConfig, DEFAULT_AUTO_COMPACT, DEFAULT_AUTO_PRUNE,
+    DEFAULT_CACHE_TTL_SECONDS, DEFAULT_COMPACT_TRIGGER_RATIO, DEFAULT_PROMPT_CACHING,
+    DEFAULT_PROVIDER_CONTEXT_EDITING, DEFAULT_PRUNE_TRIGGER_RATIO,
+    DEFAULT_STEP_TOOL_OUTPUT_MAX_BYTES, DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+    DEFAULT_TOOL_OUTPUT_MAX_LINES, MAX_CONTEXT_TRIGGER_RATIO, MAX_TOOL_OUTPUT_MAX_BYTES,
+    MAX_TOOL_OUTPUT_MAX_LINES, MIN_CONTEXT_TRIGGER_RATIO, MIN_TOOL_OUTPUT_MAX_BYTES,
+    MIN_TOOL_OUTPUT_MAX_LINES, ResolvedContextConfig,
+};
 pub use env::{expand_env_vars, expand_env_vars_with};
 pub use error::ConfigError;
 pub use host::{

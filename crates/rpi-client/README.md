@@ -95,7 +95,7 @@ async fn run_embedded() -> Result<(), Box<dyn std::error::Error>> {
 
 ## 核心类型与错误处理
 
-- **`Client` / `RpiClient`**：覆盖系统探测、模型列表、会话生命周期（创建 / 打开 / 关闭 / 分叉 / `PATCH` 切模型）、资源与 Skill 展开（`expand_skill`）、分页历史、对话树（`session_tree` / `checkout_session`）、压缩（`compact_session`）、Run 控制（启动 / 等待 / 步摘要 / `steer` / `follow_up` / 取消）、审批应答以及单会话/全局 `ClientEventStream`。
+- **`Client` / `RpiClient`**：覆盖系统探测、模型列表、会话生命周期（创建 / 打开 / 关闭 / 分叉 / 导出 / 前缀解析 / `PATCH` 切模型 / `gc` / `repair`）、外置载荷（`get_artifact` / `get_artifact_lines`）、资源与 Skill 展开（`expand_skill`）、分页历史、对话树（`session_tree` / `checkout_session`）、同源上下文与长会话治理（`get_session_context` / `prune_session` / `compact_session`）、Run 控制（启动 / 等待 / 步摘要 / `steer` / `follow_up` / 取消）、审批应答以及单会话/全局 `ClientEventStream`。
 - **本机 Daemon 引擎（`rpi_client::daemon`）**：纯注入（不读环境变量、不依赖 `rpi-config`），提供 `DaemonSpec`、`DaemonStatus`、`StopDaemonOutcome`、`DaemonPidFile`、`connect_or_spawn`（无锁 `/readyz` 快路径 + `/v1/info` 协议主版本校验 + `daemon.lock` 排他防并发双起 + detached `rpi serve` 拉起与早退日志诊断）、`daemon_status`、`stop_daemon`（支持活跃 Run 保护与 `CloseMode::Force`）与 `read_log_tail`，由 `rpi-cli` 与 `rpi-desktop` 共享。
 - **查询结构体与语义枚举**：`PageQuery`、`ListSessionsQuery`、`ListItemsQuery`、`ListRunsQuery`、`ListApprovalsQuery`、`CloseMode::{Graceful, Force}`、`TreeItems::{Omit, Include}`、`Endpoint::{Http, Unix}`。
 - **`ClientError` 与 `DaemonError`（集中定义于 `src/error.rs`）**：

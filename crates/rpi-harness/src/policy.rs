@@ -1,98 +1,43 @@
-//! Explicit ordering of built-in execution policy and application extensions.
+//! Slim hook orchestration connecting `rpi-agent` steps and tool batches to four-layer context
+//! governance, extension hooks, and `SessionOwner` authorization barriers.
+
 use crate::{
-    WorkspaceOptions,
-    compaction::AutoCompact,
+    SessionError, WorkspaceOptions,
+    context::govern::execute_compaction_plan,
+    execution::{OverflowAction, PrepareStepOutcome, RunPort},
     run_policy::RunPolicy,
-    session::{plain_message, plain_messages},
 };
 use rpi_agent::{
-    AgentContext, AgentHooks, AgentMessage, AgentToolResult, BoxFuture, CancellationToken,
-    HookError, ModelRetryContext, ModelRetryDecision, NextStepUpdate, RequestContext,
-    RequestUpdate, StepContext, StepDecision, StepOutcome, ToolCallContext, ToolCallDecision,
+    AgentHooks, AgentMessage, AgentToolResult, BoxFuture, CancellationToken, HookError,
+    ModelRetryContext, ModelRetryDecision, NextStepUpdate, RequestContext, RequestUpdate,
+    StepContext, StepDecision, ToolBatchContext, ToolCallContext, ToolCallDecision,
 };
-use rpi_ai::{Client, Message};
+use rpi_ai::{Message, StreamErrorKind};
 use std::sync::Arc;
 
 #[derive(Debug)]
 pub(crate) struct SessionPolicy {
     run: Arc<RunPolicy>,
     extensions: Arc<dyn AgentHooks>,
-    compaction: Option<AutoCompact>,
-    port: crate::execution::RunPort,
-    context_budget: Option<usize>,
+    port: RunPort,
 }
 
 impl SessionPolicy {
-    pub fn new(
-        client: Client,
-        port: crate::execution::RunPort,
-        settings: &WorkspaceOptions,
-        run: Arc<RunPolicy>,
-    ) -> Self {
+    pub fn new(port: RunPort, settings: &WorkspaceOptions, run: Arc<RunPolicy>) -> Self {
         Self {
             run,
             extensions: crate::extensions::hooks(settings),
-            compaction: settings.auto_compact.then(|| {
-                AutoCompact::new(
-                    client,
-                    port.clone(),
-                    settings
-                        .context_budget
-                        .expect("validated compaction budget"),
-                )
-            }),
             port,
-            context_budget: settings.context_budget,
         }
     }
 
     async fn gate(&self) -> Result<(), HookError> {
-        self.port
-            .check()
-            .await
-            .map_err(|error| HookError::new(error.to_string()).with_source(error))
-    }
-
-    async fn guard_update(
-        &self,
-        update: RequestUpdate,
-        base: RequestContext,
-    ) -> Result<RequestUpdate, HookError> {
-        let mut context = base;
-        if let Some(value) = &update.context {
-            context.context = value.clone();
-        }
-        if let Some(value) = &update.model {
-            context.model = value.clone();
-        }
-        if let Some(value) = &update.options {
-            context.options = value.clone();
-        }
-        self.port
-            .configure(context)
-            .await
-            .map_err(|error| HookError::new(error.to_string()).with_source(error))?;
-        Ok(update)
+        self.port.check().await.map_err(hook_err)
     }
 }
 
-fn plain_context(context: AgentContext) -> AgentContext {
-    let messages = plain_messages(context.messages().to_vec());
-    context.with_messages(messages)
-}
-
-fn plain_step(mut context: StepContext) -> StepContext {
-    context.context = plain_context(context.context);
-    context.new_messages = plain_messages(context.new_messages);
-    if let StepOutcome::Failed(error) = context.outcome {
-        context.outcome = StepOutcome::Failed(error.map_messages(plain_message));
-    }
-    context
-}
-
-fn plain_tool(mut context: ToolCallContext) -> ToolCallContext {
-    context.context = plain_context(context.context);
-    context
+fn hook_err(error: SessionError) -> HookError {
+    HookError::new(error.to_string()).with_source(error)
 }
 
 impl AgentHooks for SessionPolicy {
@@ -103,9 +48,43 @@ impl AgentHooks for SessionPolicy {
     ) -> BoxFuture<'_, Result<ModelRetryDecision, HookError>> {
         Box::pin(async move {
             self.gate().await?;
+
+            // Layer 4: ContextOverflow bounded 2-level in-step recovery & hard circuit breaker.
+            if context.error.kind() == StreamErrorKind::ContextOverflow {
+                let action = self
+                    .port
+                    .begin_overflow_recovery()
+                    .await
+                    .map_err(hook_err)?;
+                let decision = match action {
+                    OverflowAction::RetryAfterLevel1Prune => ModelRetryDecision::Retry,
+                    OverflowAction::RunLevel2Compact {
+                        plan,
+                        client,
+                        model,
+                        tokens_before,
+                        usable_input,
+                    } => {
+                        let summary_res =
+                            execute_compaction_plan(&client, &model, &plan, cancellation.clone())
+                                .await
+                                .map_err(|e| e.to_string());
+                        self.port
+                            .finish_overflow_level2(*plan, summary_res, tokens_before, usable_input)
+                            .await
+                            .map_err(hook_err)?
+                    }
+                };
+                self.gate().await?;
+                return Ok(decision);
+            }
+
+            // Standard transient network/HTTP retry (independent of overflow recovery count).
+            let overflow_retries = self.port.step_overflow_retries().await.map_err(hook_err)?;
+            let transient_retries = context.retries.saturating_sub(overflow_retries);
             let base = self
                 .run
-                .retry_model(context.clone(), cancellation.clone())
+                .retry_transient_model(&context, transient_retries, cancellation.clone())
                 .await;
             let decision = if base == ModelRetryDecision::Stop {
                 base
@@ -122,40 +101,58 @@ impl AgentHooks for SessionPolicy {
 
     fn prepare_request(
         &self,
-        mut context: RequestContext,
+        _initial: RequestContext,
         cancellation: CancellationToken,
     ) -> BoxFuture<'_, Result<RequestUpdate, HookError>> {
         Box::pin(async move {
             self.gate().await?;
-            let normalized = plain_context(context.context.clone());
-            let changed = normalized.messages() != context.context.messages();
-            context.context = normalized.clone();
-            let effective_before = context.context.clone();
-            let base = context.clone();
-            let mut update = self
+
+            // Run Layer 2 Prune + Layer 3 Auto-Compact + 4-block context assembly and freeze
+            // `(head_before, step_summary)` on `ActiveRun` prior to inference.
+            let authoritative = loop {
+                match self.port.prepare_step().await.map_err(hook_err)? {
+                    PrepareStepOutcome::Ready(request_ctx) => break request_ctx,
+                    PrepareStepOutcome::NeedCompaction {
+                        plan,
+                        client,
+                        model,
+                        compact_at_tokens,
+                    } => {
+                        let summary =
+                            execute_compaction_plan(&client, &model, &plan, cancellation.clone())
+                                .await
+                                .map_err(hook_err)?;
+                        self.port
+                            .commit_compaction(*plan, summary, Some(compact_at_tokens))
+                            .await
+                            .map_err(hook_err)?;
+                    }
+                }
+            };
+
+            let ext_update = self
                 .extensions
-                .prepare_request(context, cancellation.clone())
+                .prepare_request(authoritative.clone(), cancellation)
                 .await?;
             self.gate().await?;
-            if changed && update.context.is_none() {
-                update.context = Some(normalized);
-            }
-            update = self.guard_update(update, base.clone()).await?;
-            if let Some(compaction) = &self.compaction {
-                let effective = update.context.as_ref().unwrap_or(&effective_before);
-                if let Some(compacted) = compaction
-                    .prepare(
-                        effective,
-                        update.model.as_ref().unwrap_or(&base.model),
-                        cancellation,
-                    )
-                    .await?
-                {
-                    update.context = Some(compacted);
-                }
-            }
-            self.gate().await?;
-            Ok(update)
+
+            let has_ext_changes = ext_update.context.is_some()
+                || ext_update.model.is_some()
+                || ext_update.options.is_some();
+            let effective_update = if has_ext_changes {
+                self.port
+                    .persist_hook_update(authoritative.clone(), ext_update, true)
+                    .await
+                    .map_err(hook_err)?
+            } else {
+                ext_update
+            };
+
+            Ok(RequestUpdate {
+                context: Some(effective_update.context.unwrap_or(authoritative.context)),
+                model: effective_update.model,
+                options: effective_update.options,
+            })
         })
     }
 
@@ -168,7 +165,7 @@ impl AgentHooks for SessionPolicy {
             self.gate().await?;
             let decision = self
                 .extensions
-                .before_tool_call(plain_tool(context.clone()), cancellation)
+                .before_tool_call(context.clone(), cancellation)
                 .await?;
             self.gate().await?;
             if !matches!(decision, ToolCallDecision::Allow) {
@@ -184,7 +181,7 @@ impl AgentHooks for SessionPolicy {
             self.port
                 .authorize(context.call, registration)
                 .await
-                .map_err(|error| HookError::new(error.to_string()).with_source(error))
+                .map_err(hook_err)
         })
     }
 
@@ -194,8 +191,36 @@ impl AgentHooks for SessionPolicy {
         result: AgentToolResult,
         cancellation: CancellationToken,
     ) -> BoxFuture<'_, Result<AgentToolResult, HookError>> {
-        self.extensions
-            .after_tool_call(plain_tool(context), result, cancellation)
+        Box::pin(async move {
+            let call = context.call.clone();
+            let updated = self
+                .extensions
+                .after_tool_call(context, result, cancellation)
+                .await?;
+            self.port
+                .stage_a_recheck(call, updated)
+                .await
+                .map_err(hook_err)
+        })
+    }
+
+    fn after_tool_batch(
+        &self,
+        context: ToolBatchContext,
+        results: Vec<AgentToolResult>,
+        cancellation: CancellationToken,
+    ) -> BoxFuture<'_, Result<Vec<AgentToolResult>, HookError>> {
+        Box::pin(async move {
+            let calls = context.calls.clone();
+            let updated = self
+                .extensions
+                .after_tool_batch(context, results, cancellation)
+                .await?;
+            self.port
+                .stage_b_fold(calls, updated)
+                .await
+                .map_err(hook_err)
+        })
     }
 
     fn transform_context(
@@ -203,12 +228,7 @@ impl AgentHooks for SessionPolicy {
         messages: Vec<AgentMessage>,
         cancellation: CancellationToken,
     ) -> BoxFuture<'_, Result<Vec<AgentMessage>, HookError>> {
-        Box::pin(async move {
-            self.extensions
-                .transform_context(plain_messages(messages), cancellation)
-                .await
-                .map(plain_messages)
-        })
+        self.extensions.transform_context(messages, cancellation)
     }
 
     fn convert_to_llm(
@@ -216,26 +236,7 @@ impl AgentHooks for SessionPolicy {
         messages: Vec<AgentMessage>,
         cancellation: CancellationToken,
     ) -> BoxFuture<'_, Result<Vec<Message>, HookError>> {
-        Box::pin(async move {
-            let mut converted = self
-                .extensions
-                .convert_to_llm(plain_messages(messages), cancellation)
-                .await?;
-            unique_history_ids(&mut converted)?;
-            if let Some(limit) = self.context_budget {
-                let bytes = serde_json::to_vec(&converted)
-                    .map_err(|source| {
-                        HookError::new("cannot measure model context").with_source(source)
-                    })?
-                    .len();
-                if bytes > limit {
-                    return Err(HookError::new(format!(
-                        "model message context exceeds byte budget ({bytes} > {limit}); compact history before continuing"
-                    )));
-                }
-            }
-            Ok(converted)
-        })
+        self.extensions.convert_to_llm(messages, cancellation)
     }
 
     fn finish_step(
@@ -243,8 +244,7 @@ impl AgentHooks for SessionPolicy {
         context: StepContext,
         cancellation: CancellationToken,
     ) -> BoxFuture<'_, Result<StepDecision, HookError>> {
-        self.extensions
-            .finish_step(plain_step(context), cancellation)
+        self.extensions.finish_step(context, cancellation)
     }
 
     fn prepare_next_step(
@@ -256,79 +256,40 @@ impl AgentHooks for SessionPolicy {
             self.gate().await?;
             // Enforce max_steps strictly by 1-based step index; in-step retries never reach here.
             self.run.check_next_step(context.step_index)?;
-            let context = plain_step(context);
-            let snapshot = self
+            let base = self
                 .port
-                .context()
+                .snapshot_request_context()
                 .await
-                .map_err(|error| HookError::new(error.to_string()).with_source(error))?;
-            let base = snapshot.request;
+                .map_err(hook_err)?;
             let mut update = self
                 .extensions
                 .prepare_next_step(context, cancellation)
                 .await?;
             self.gate().await?;
-            update.request = self.guard_update(update.request, base).await?;
+
+            let synthetic_users = update
+                .messages
+                .iter()
+                .filter(|m| matches!(m, AgentMessage::Model(Message::User(_))))
+                .count();
+            if synthetic_users > 0 {
+                self.port
+                    .record_synthetic_users(synthetic_users)
+                    .await
+                    .map_err(hook_err)?;
+            }
+
+            let has_req_changes = update.request.context.is_some()
+                || update.request.model.is_some()
+                || update.request.options.is_some();
+            if has_req_changes {
+                update.request = self
+                    .port
+                    .persist_hook_update(base, update.request, false)
+                    .await
+                    .map_err(hook_err)?;
+            }
             Ok(update)
         })
     }
-}
-
-// Model-provided IDs are scoped to an assistant entry in the journal. Providers
-// require globally unique history IDs, so rename collisions only in the view.
-fn unique_history_ids(messages: &mut [Message]) -> Result<(), HookError> {
-    use std::collections::{BTreeMap, BTreeSet};
-    let mut reserved: BTreeSet<String> = messages
-        .iter()
-        .filter_map(|message| match message {
-            Message::Assistant(assistant) => Some(assistant),
-            _ => None,
-        })
-        .flat_map(|assistant| {
-            assistant
-                .content
-                .iter()
-                .filter_map(|content| match content {
-                    rpi_ai::AssistantContent::ToolCall(call) => Some(call.id.clone()),
-                    _ => None,
-                })
-        })
-        .collect();
-    let mut seen = BTreeSet::new();
-    let mut batch = BTreeMap::new();
-    for (index, message) in messages.iter_mut().enumerate() {
-        match message {
-            Message::Assistant(assistant) => {
-                batch.clear();
-                for (block, content) in assistant.content.iter_mut().enumerate() {
-                    if let rpi_ai::AssistantContent::ToolCall(call) = content {
-                        let original = call.id.clone();
-                        if original.is_empty() || batch.contains_key(&original) {
-                            return Err(HookError::new(
-                                "empty or duplicate tool identity within assistant entry",
-                            ));
-                        }
-                        if !seen.insert(original.clone()) {
-                            let base = format!("rpi_{index}_{block}");
-                            let mut replacement = base.clone();
-                            let mut suffix = 0u64;
-                            while !reserved.insert(replacement.clone()) {
-                                suffix += 1;
-                                replacement = format!("{base}_{suffix}");
-                            }
-                            call.id = replacement;
-                        }
-                        batch.insert(original, call.id.clone());
-                    }
-                }
-            }
-            Message::ToolResult(result) => {
-                if let Some(replacement) = batch.get(&result.tool_call_id) {
-                    result.tool_call_id.clone_from(replacement);
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }

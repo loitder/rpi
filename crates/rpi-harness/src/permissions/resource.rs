@@ -22,6 +22,30 @@ impl Resource {
                 call.name.as_str(),
                 "read" | "grep" | "find" | "ls" | "edit" | "write"
             );
+        if let Some(raw_path) = call.arguments.get("path").and_then(|v| v.as_str())
+            && raw_path.starts_with("artifact://")
+        {
+            if builtin && call.name == "read" && rpi_policy::is_valid_artifact_uri(raw_path) {
+                return Self {
+                    target: None,
+                    scope: ApprovalScope::Path {
+                        path: raw_path.to_owned(),
+                    },
+                    inside: true,
+                    readable: true,
+                    resolved: true,
+                };
+            }
+            return Self {
+                target: None,
+                scope: ApprovalScope::Arguments {
+                    arguments: call.arguments.clone(),
+                },
+                inside: false,
+                readable: false,
+                resolved: false,
+            };
+        }
         if file {
             let path = call
                 .arguments

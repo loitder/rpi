@@ -7,7 +7,7 @@
 - **全端唯一控制面（Daemon-First）**：启动时复用 `rpi_client::daemon::connect_or_spawn` 自动接入或原子拉起本机 `unix://$RPI_HOME/run/rpi.sock`，与 `rpi` CLI 共享同一 `rpi-server`，跨端实时同步、零写锁冲突。
 - **极致瘦客户端红线**：`src-tauri/Cargo.toml` 独立于根 Cargo Workspace，仅依赖 `rpi-client`（无 `embedded` feature）、`rpi-protocol`、`rpi-config` 与 `rpi-policy`，**严禁链接** `rpi-server`、`rpi-harness`、`rpi-agent`、`rpi-ai`。
 - **协议单一真相源**：前端 `ui/src/protocol/schema.d.ts` 由 `rpi serve openapi` → `openapi-typescript` 自动生成；业务层通过极薄的 `RpiTransport` 接口隔离 Tauri IPC。
-- **浏览无锁、操作延迟加载**：点击未加载历史会话仅调用只读查询（`GET session/items/tree`），发起写操作或发送消息时再延迟 `open`；遇 `423 session_locked` 自动降级只读横幅。
+- **浏览无锁、上下文同源**：点击未加载历史会话仅调用只读查询（`GET session/items/tree/context`），上下文看板与对话树直接消费后端权威 `SessionContextView`（零前端正则估算 Token），发起写操作或发送消息时再延迟 `open`；遇 `423 session_locked` 自动降级只读横幅。
 - **Exception-First 静音安全**：正常沙箱态（`auto`）安静克制；`Shift+Tab` 仅在 `auto ↔ read_only` 间切换；远程 Bearer Token 存入 OS Keychain，纯 UI 偏好存于 `$RPI_HOME/desktop.json`。
 
 ## 本地开发

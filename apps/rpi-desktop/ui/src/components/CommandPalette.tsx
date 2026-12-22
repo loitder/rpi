@@ -1,8 +1,11 @@
 import {
   FolderPlus,
+  Gauge,
+  GitBranch,
   MessageSquare,
   Palette,
   Plus,
+  Scissors,
   Search,
   Server,
   Settings,
@@ -20,6 +23,8 @@ export function CommandPalette() {
   const createSession = useDesktopStore((s) => s.createSession);
   const addWorkspace = useDesktopStore((s) => s.addWorkspace);
   const openSettings = useDesktopStore((s) => s.openSettings);
+  const setActiveStageView = useDesktopStore((s) => s.setActiveStageView);
+  const pruneSession = useDesktopStore((s) => s.pruneSession);
 
   const [query, setQuery] = useState("");
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -43,17 +48,59 @@ export function CommandPalette() {
       run: () => void;
     }> = [];
 
-    if (activeCwd) {
-      actions.push({
-        id: "action:new-session",
-        label: "New session in current workspace",
-        sublabel: activeCwd,
-        kind: "action",
-        run: () => {
-          setOpen(false);
-          void createSession(activeCwd);
+    if (activeCwd && activeSessionId) {
+      actions.push(
+        {
+          id: "action:new-session",
+          label: "New session in current workspace",
+          sublabel: activeCwd,
+          kind: "action",
+          run: () => {
+            setOpen(false);
+            void createSession(activeCwd);
+          },
         },
-      });
+        {
+          id: "action:view-context",
+          label: "Context Observability & Budget Dashboard",
+          sublabel: "Inspect 12-way token breakdown, prompt cache prefix, prune & compact",
+          kind: "action",
+          run: () => {
+            setOpen(false);
+            setActiveStageView("context");
+          },
+        },
+        {
+          id: "action:view-tree",
+          label: "Conversation Tree (DAG) Workbench",
+          sublabel: "Browse immutable branches, checkout nodes, or fork session",
+          kind: "action",
+          run: () => {
+            setOpen(false);
+            setActiveStageView("tree");
+          },
+        },
+        {
+          id: "action:view-chat",
+          label: "Chat Timeline",
+          sublabel: "Return to conversation timeline and composer",
+          kind: "action",
+          run: () => {
+            setOpen(false);
+            setActiveStageView("chat");
+          },
+        },
+        {
+          id: "action:prune-session",
+          label: "Prune Aged Tool Outputs",
+          sublabel: "Cache-aware tool output pruning for current session",
+          kind: "action",
+          run: () => {
+            setOpen(false);
+            void pruneSession(activeSessionId);
+          },
+        }
+      );
     }
 
     actions.push(
@@ -143,6 +190,8 @@ export function CommandPalette() {
     addWorkspace,
     selectSession,
     openSettings,
+    setActiveStageView,
+    pruneSession,
   ]);
 
   if (!open) return null;
@@ -209,6 +258,12 @@ export function CommandPalette() {
               >
                 {item.id === "action:new-session" ? (
                   <Plus className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                ) : item.id === "action:view-context" ? (
+                  <Gauge className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                ) : item.id === "action:view-tree" ? (
+                  <GitBranch className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                ) : item.id === "action:prune-session" ? (
+                  <Scissors className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
                 ) : item.id === "action:add-workspace" ? (
                   <FolderPlus className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
                 ) : item.id === "action:appearance" ? (

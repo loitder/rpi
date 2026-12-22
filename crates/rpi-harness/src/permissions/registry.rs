@@ -1,19 +1,21 @@
+#[cfg(test)]
 use crate::WorkspaceOptions;
 use rpi_agent::RegisteredTool;
 use rpi_policy::McpAnnotations;
 use rpi_protocol::ToolOrigin;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Registry {
     origins: Vec<(RegisteredTool, ToolOrigin)>,
     mcp_annotations: Vec<(RegisteredTool, McpAnnotations)>,
 }
 
 impl Registry {
+    #[cfg(test)]
     pub fn new(settings: &WorkspaceOptions, tools: &[RegisteredTool]) -> Self {
         let mut result = Self::default();
         for (tool, _) in tools.iter().zip(&settings.builtin_tools) {
-            result.origins.push((tool.clone(), ToolOrigin::Builtin));
+            result.register(tool.clone(), ToolOrigin::Builtin, None);
         }
         for extension in &settings.extensions {
             for tool in &extension.tools {
@@ -25,18 +27,38 @@ impl Registry {
                     .unwrap_or_else(|| ToolOrigin::Extension {
                         name: extension.name.clone(),
                     });
-                result.origins.push((tool.clone(), origin));
-
-                if let Some((_, annotations)) = extension
+                let annotations = extension
                     .mcp_annotations
                     .iter()
                     .find(|(handle, _)| handle.same_registration(tool))
-                {
-                    result.mcp_annotations.push((tool.clone(), *annotations));
-                }
+                    .map(|(_, annotations)| *annotations);
+                result.register(tool.clone(), origin, annotations);
             }
         }
         result
+    }
+
+    pub fn register(
+        &mut self,
+        tool: RegisteredTool,
+        origin: ToolOrigin,
+        annotations: Option<McpAnnotations>,
+    ) {
+        if !self
+            .origins
+            .iter()
+            .any(|(registered, _)| registered.same_registration(&tool))
+        {
+            self.origins.push((tool.clone(), origin));
+        }
+        if let Some(annotations) = annotations
+            && !self
+                .mcp_annotations
+                .iter()
+                .any(|(registered, _)| registered.same_registration(&tool))
+        {
+            self.mcp_annotations.push((tool, annotations));
+        }
     }
 
     pub fn origin(&self, tool: &RegisteredTool) -> ToolOrigin {

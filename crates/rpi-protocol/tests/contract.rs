@@ -3,23 +3,26 @@
 use rpi_protocol::{
     ApiErrorBody, ApiErrorEnvelope, ApprovalDecision, ApprovalId, ApprovalKind, ApprovalOutcome,
     ApprovalReply, ApprovalRequest, ApprovalScope, ApprovalStatus, ApprovalStatusFilter,
-    ArchivedFilter, ArtifactId, ArtifactLinesPage, CheckoutRequest, CheckoutResponse,
+    ArchivedFilter, ArtifactId, ArtifactLinesPage, BudgetSource, CheckoutRequest, CheckoutResponse,
     ClearInputsResponse, CloseSessionRequest, CloseSessionResponse, CompactSessionRequest,
-    CompactSessionResponse, ContentPart, ContextTrigger, CreateSessionRequest, EnqueueInputRequest,
-    EnqueueInputResponse, ErrorCode, ErrorType, EventEnvelope, ExpandSkillRequest,
-    ExpandSkillResponse, ExportFormat, ExportedSession, ForkSessionRequest, GcOptions, GcReport,
-    HealthResponse, IncompleteDetails, IncompleteReason, Input, InputDelivery, Item, ItemDelta,
-    ItemId, ItemStatus, ListMeta, ListPage, MessagePhase, ModelCapabilitiesDto, ModelInfo,
-    ModelOptionsPatch, OpenSessionRequest, OpenSessionResponse, PageQuery, ParseIdError,
-    ParseSequenceError, ParseTimestampError, PermissionEffectDto, PermissionModeDto,
-    PermissionsConfigDto, PolicyRuleDto, PublicConfig, ReadyResponse, ReasoningEffort,
-    RecoverySummary, RepairReport, RepairTarget, RequiredAction, ResolveSessionPrefixResponse,
-    ResourceEntry, ResyncReason, RiskLevelDto, Run, RunId, RunStatus, Sequence, ServerEvent,
-    ServerEventPayload, ServerInfo, Session, SessionCloseReason, SessionId, SessionKind,
+    CompactSessionResponse, ContentPart, ContextBreakdownView, ContextBudgetView,
+    ContextNodeStatus, ContextNodeView, ContextToolGroupView, ContextToolsView, ContextTrigger,
+    CreateSessionRequest, EnqueueInputRequest, EnqueueInputResponse, ErrorCode, ErrorType,
+    EventEnvelope, ExpandSkillRequest, ExpandSkillResponse, ExportFormat, ExportedSession,
+    ForkSessionRequest, GcOptions, GcReport, HealthResponse, IncompleteDetails, IncompleteReason,
+    Input, InputDelivery, Item, ItemDelta, ItemId, ItemStatus, ListMeta, ListPage, MessagePhase,
+    ModelCapabilitiesDto, ModelInfo, ModelOptionsPatch, OpenSessionRequest, OpenSessionResponse,
+    PageQuery, ParseIdError, ParseSequenceError, ParseTimestampError, PermissionEffectDto,
+    PermissionModeDto, PermissionsConfigDto, PolicyRuleDto, PruneReason, PruneSessionRequest,
+    PruneSessionResponse, PublicConfig, ReadyResponse, ReasoningEffort, RecoverySummary,
+    RepairReport, RepairTarget, RequiredAction, ResolveSessionPrefixResponse, ResourceEntry,
+    ResyncReason, RiskLevelDto, Run, RunId, RunStatus, Sequence, ServerEvent, ServerEventPayload,
+    ServerInfo, Session, SessionCloseReason, SessionContextView, SessionId, SessionKind,
     SessionModelRef, SessionOrigin, SessionResources, SessionScopeFilter, SessionStatus,
-    SessionStorage, SessionTreeNode, SessionTreeView, SortOrder, StartRunRequest, StepFinishReason,
-    StepStatus, StepSummary, Timestamp, TitleSource, ToolDeclaration, ToolOrigin, TreeNodeKind,
-    UpdateSessionRequest, Usage, WorkspaceIdentity,
+    SessionStorage, SessionTreeNode, SessionTreeView, SortOrder, StartRunRequest,
+    StepCacheStatsView, StepFinishReason, StepStatus, StepSummary, SystemBlockKind,
+    SystemBlockView, ThinkingStatus, Timestamp, TitleSource, ToolDeclaration, ToolOrigin,
+    ToolOriginKind, TreeNodeKind, UpdateSessionRequest, Usage, WorkspaceIdentity,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -730,7 +733,7 @@ fn all_six_item_variants_and_four_deltas_match_wire_contract() {
 }
 
 #[test]
-fn all_sixteen_server_events_flatten_envelope_and_match_sse_names() {
+fn all_seventeen_server_events_flatten_envelope_and_match_sse_names() {
     let sample_item = Item::AssistantMessage {
         id: item_id(),
         session_id: ses_id(),
@@ -856,9 +859,18 @@ fn all_sixteen_server_events_flatten_envelope_and_match_sse_names() {
                 approval: Box::new(sample_approval()),
             },
         ),
+        (
+            "context.pruned",
+            ServerEventPayload::ContextPruned {
+                anchor_item_id: item_id(),
+                trigger: ContextTrigger::Auto,
+                pruned_count: 3,
+                saved_tokens: 21_718,
+            },
+        ),
     ];
 
-    assert_eq!(payloads.len(), 16);
+    assert_eq!(payloads.len(), 17);
 
     for (idx, (expected_name, payload)) in payloads.into_iter().enumerate() {
         let event: EventEnvelope = ServerEvent::new(
@@ -882,6 +894,13 @@ fn all_sixteen_server_events_flatten_envelope_and_match_sse_names() {
             val.get("payload").is_none(),
             "ServerEvent must flatten payload at top level: {val}"
         );
+
+        if expected_name == "context.pruned" {
+            assert_eq!(val["anchorItemId"], "itm_01");
+            assert_eq!(val["trigger"], "auto");
+            assert_eq!(val["prunedCount"], 3);
+            assert_eq!(val["savedTokens"], 21_718);
+        }
 
         let back: ServerEvent = serde_json::from_value(val).unwrap();
         assert_eq!(back, event);
@@ -1074,6 +1093,13 @@ fn error_codes_cover_all_design_codes_and_envelope_round_trips() {
             false,
         ),
         (
+            ErrorCode::ContextOverflow,
+            "context_overflow",
+            ErrorType::InvalidRequestError,
+            422,
+            false,
+        ),
+        (
             ErrorCode::NonTextArtifact,
             "non_text_artifact",
             ErrorType::InvalidRequestError,
@@ -1124,7 +1150,7 @@ fn error_codes_cover_all_design_codes_and_envelope_round_trips() {
         ),
     ];
 
-    assert_eq!(cases.len(), 33);
+    assert_eq!(cases.len(), 34);
     for (code, wire, err_type, status, retryable) in cases {
         assert_eq!(code.as_str(), wire);
         assert_eq!(wire.parse::<ErrorCode>().unwrap(), code);
@@ -1204,8 +1230,6 @@ fn api_dtos_tree_and_resources_round_trip_in_camel_case() {
         approval_timeout_ms: Some(30_000),
         builtin_tools: Some(vec!["read".into(), "edit".into()]),
         max_steps: Some(16),
-        context_budget: Some(100_000),
-        auto_compact: Some(true),
         metadata: Some(BTreeMap::from([("env".into(), "test".into())])),
     };
     let create_json = serde_json::to_value(&create).unwrap();
@@ -1213,8 +1237,8 @@ fn api_dtos_tree_and_resources_round_trip_in_camel_case() {
     assert_eq!(create_json["approvalTimeoutMs"], 30_000);
     assert_eq!(create_json["builtinTools"], json!(["read", "edit"]));
     assert_eq!(create_json["maxSteps"], 16);
-    assert_eq!(create_json["contextBudget"], 100_000);
-    assert_eq!(create_json["autoCompact"], true);
+    assert!(create_json.get("contextBudget").is_none());
+    assert!(create_json.get("autoCompact").is_none());
     assert_eq!(create_json["options"]["maxTokens"], 4096);
     assert_eq!(create_json["options"]["reasoning"], "high");
     assert_eq!(
@@ -1505,6 +1529,324 @@ fn api_dtos_tree_and_resources_round_trip_in_camel_case() {
     );
 }
 
+#[test]
+fn session_context_view_known_and_unknown_windows_breakdown_and_prune_dtos_match_wire_contract() {
+    // Verify ToolOrigin::origin_kind() and deterministic ToolOriginKind ordering
+    let builtin = ToolOrigin::Builtin.origin_kind();
+    let extension = ToolOrigin::Extension {
+        name: "lint".into(),
+    }
+    .origin_kind();
+    let mcp = ToolOrigin::Mcp {
+        server: "github".into(),
+        tool: "get_issue".into(),
+        connection: "c1".into(),
+    }
+    .origin_kind();
+    let dynamic = ToolOrigin::Dynamic.origin_kind();
+    assert_eq!(builtin, ToolOriginKind::Builtin);
+    assert_eq!(extension, ToolOriginKind::Extension);
+    assert_eq!(mcp, ToolOriginKind::Mcp);
+    assert_eq!(dynamic, ToolOriginKind::Dynamic);
+    assert!(builtin < extension && extension < mcp && mcp < dynamic);
+
+    // Known 200k window matching 01-context-design.md Example 5 wire JSON
+    let breakdown = ContextBreakdownView {
+        system_base: 420,
+        instructions: 1430,
+        skills_catalog: 380,
+        tools_builtin: 2100,
+        tools_extension: 0,
+        tools_mcp: 1850,
+        compaction_summary: 0,
+        runtime_context: 190,
+        user_messages: 640,
+        assistant_text: 4100,
+        assistant_thinking: 2800,
+        tool_results: 34300,
+    };
+    assert_eq!(breakdown.system_total(), 2230);
+    assert_eq!(breakdown.tools_total(), 3950);
+    assert_eq!(breakdown.history_total(), 42030);
+    assert_eq!(breakdown.total(), 48210);
+
+    let known_view = SessionContextView {
+        session_id: ses_id(),
+        loaded: true,
+        model_id: "anthropic/claude-sonnet-4-5".into(),
+        head_item_id: Some(ItemId::from_suffix("0025").unwrap()),
+        record_seq: Sequence(34),
+        prefix_hash: "sha256:4c8e91ab".into(),
+        budget: ContextBudgetView {
+            context_window: Some(200_000),
+            max_output_tokens: Some(8_192),
+            safety_reserve_tokens: Some(20_000),
+            usable_input_tokens: Some(171_808),
+            current_input_tokens: 48_210,
+            source: BudgetSource::ProviderAnchored,
+            utilization: Some(0.281),
+            prune_at_tokens: Some(111_675),
+            compact_at_tokens: Some(146_036),
+            last_step_cache: Some(StepCacheStatsView {
+                cache_read_tokens: 41_200,
+                cache_write_tokens: 1_840,
+                hit_rate: 0.89,
+            }),
+        },
+        breakdown,
+        system: vec![
+            SystemBlockView {
+                kind: SystemBlockKind::Base,
+                path: None,
+                count: None,
+                tokens: 420,
+                bytes: 1620,
+                text: Some("You are rpi...".into()),
+                cache_breakpoint: false,
+            },
+            SystemBlockView {
+                kind: SystemBlockKind::AgentsMd,
+                path: Some("/Users/dev/rpi/AGENTS.md".into()),
+                count: None,
+                tokens: 1430,
+                bytes: 5120,
+                text: Some("# rpi Agent Guide...".into()),
+                cache_breakpoint: false,
+            },
+            SystemBlockView {
+                kind: SystemBlockKind::SkillsCatalog,
+                path: None,
+                count: Some(2),
+                tokens: 380,
+                bytes: 1490,
+                text: None,
+                cache_breakpoint: true,
+            },
+        ],
+        tools: ContextToolsView {
+            total_count: 13,
+            total_tokens: 3950,
+            cache_breakpoint: true,
+            groups: vec![
+                ContextToolGroupView {
+                    origin: ToolOriginKind::Builtin,
+                    server: None,
+                    extension: None,
+                    count: 7,
+                    tokens: 2100,
+                    names: vec![
+                        "bash".into(),
+                        "edit".into(),
+                        "find".into(),
+                        "grep".into(),
+                        "ls".into(),
+                        "read".into(),
+                        "write".into(),
+                    ],
+                },
+                ContextToolGroupView {
+                    origin: ToolOriginKind::Mcp,
+                    server: Some("github".into()),
+                    extension: None,
+                    count: 6,
+                    tokens: 1850,
+                    names: vec!["mcp__github__get_issue".into()],
+                },
+            ],
+        },
+        nodes: vec![
+            ContextNodeView {
+                item_id: ItemId::from_suffix("0001").unwrap(),
+                node_kind: TreeNodeKind::User,
+                status: ContextNodeStatus::Full,
+                tokens: 42,
+                delivery: Some(InputDelivery::Prompt),
+                preview: Some("Inspect session owner deadlock".into()),
+                thinking_status: None,
+                tool_calls: Vec::new(),
+                tool_name: None,
+                origin: None,
+                prune_reason: None,
+                original_tokens: None,
+                original_bytes: None,
+                original_lines: None,
+                artifact_id: None,
+            },
+            ContextNodeView {
+                item_id: ItemId::from_suffix("0002").unwrap(),
+                node_kind: TreeNodeKind::Assistant,
+                status: ContextNodeStatus::Full,
+                tokens: 680,
+                delivery: None,
+                preview: None,
+                thinking_status: Some(ThinkingStatus::Retained),
+                tool_calls: vec!["read".into()],
+                tool_name: None,
+                origin: None,
+                prune_reason: None,
+                original_tokens: None,
+                original_bytes: None,
+                original_lines: None,
+                artifact_id: None,
+            },
+            ContextNodeView {
+                item_id: ItemId::from_suffix("0003").unwrap(),
+                node_kind: TreeNodeKind::ToolResult,
+                status: ContextNodeStatus::Pruned,
+                tokens: 36,
+                delivery: None,
+                preview: None,
+                thinking_status: None,
+                tool_calls: Vec::new(),
+                tool_name: Some("read".into()),
+                origin: Some(ToolOriginKind::Builtin),
+                prune_reason: Some(PruneReason::Superseded),
+                original_tokens: Some(4236),
+                original_bytes: None,
+                original_lines: None,
+                artifact_id: None,
+            },
+            ContextNodeView {
+                item_id: ItemId::from_suffix("0018").unwrap(),
+                node_kind: TreeNodeKind::ToolResult,
+                status: ContextNodeStatus::Truncated,
+                tokens: 3200,
+                delivery: None,
+                preview: None,
+                thinking_status: None,
+                tool_calls: Vec::new(),
+                tool_name: Some("bash".into()),
+                origin: Some(ToolOriginKind::Builtin),
+                prune_reason: None,
+                original_tokens: None,
+                original_bytes: Some(121_240),
+                original_lines: Some(1648),
+                artifact_id: Some(ArtifactId::from_suffix("0007").unwrap()),
+            },
+        ],
+    };
+
+    let known_json = serde_json::to_value(&known_view).unwrap();
+    assert_eq!(known_json["sessionId"], "ses_01");
+    assert_eq!(known_json["headItemId"], "itm_0025");
+    assert_eq!(known_json["recordSeq"], "34");
+    assert_eq!(known_json["budget"]["source"], "provider_anchored");
+    assert_eq!(known_json["budget"]["contextWindow"], 200_000);
+    assert_eq!(known_json["budget"]["usableInputTokens"], 171_808);
+    assert_eq!(known_json["budget"]["lastStepCache"]["hitRate"], 0.89);
+    assert_eq!(known_json["system"][0]["kind"], "base");
+    assert!(known_json["system"][0].get("cacheBreakpoint").is_none());
+    assert_eq!(known_json["system"][1]["kind"], "agents_md");
+    assert_eq!(known_json["system"][2]["kind"], "skills_catalog");
+    assert_eq!(known_json["system"][2]["cacheBreakpoint"], true);
+    assert_eq!(known_json["tools"]["groups"][0]["origin"], "builtin");
+    assert_eq!(known_json["tools"]["groups"][1]["origin"], "mcp");
+    assert_eq!(known_json["tools"]["groups"][1]["server"], "github");
+    assert_eq!(known_json["nodes"][1]["thinkingStatus"], "retained");
+    assert_eq!(known_json["nodes"][2]["status"], "pruned");
+    assert_eq!(known_json["nodes"][2]["pruneReason"], "superseded");
+    assert_eq!(known_json["nodes"][3]["status"], "truncated");
+    assert_eq!(known_json["nodes"][3]["artifactId"], "art_0007");
+    assert_eq!(
+        serde_json::from_value::<SessionContextView>(known_json).unwrap(),
+        known_view
+    );
+
+    // Unknown window model omits optional window/watermark fields and empty headItemId
+    let unknown_view = SessionContextView {
+        session_id: ses_id(),
+        loaded: false,
+        model_id: "local/custom-model".into(),
+        head_item_id: None,
+        record_seq: Sequence(2),
+        prefix_hash: "sha256:deadbeef".into(),
+        budget: ContextBudgetView {
+            context_window: None,
+            max_output_tokens: None,
+            safety_reserve_tokens: None,
+            usable_input_tokens: None,
+            current_input_tokens: 6180,
+            source: BudgetSource::Estimated,
+            utilization: None,
+            prune_at_tokens: None,
+            compact_at_tokens: None,
+            last_step_cache: None,
+        },
+        breakdown: ContextBreakdownView::default(),
+        system: Vec::new(),
+        tools: ContextToolsView {
+            total_count: 0,
+            total_tokens: 0,
+            cache_breakpoint: false,
+            groups: Vec::new(),
+        },
+        nodes: Vec::new(),
+    };
+    let unknown_json = serde_json::to_value(&unknown_view).unwrap();
+    assert!(unknown_json.get("headItemId").is_none());
+    assert!(unknown_json["budget"].get("contextWindow").is_none());
+    assert!(unknown_json["budget"].get("safetyReserveTokens").is_none());
+    assert!(unknown_json["budget"].get("usableInputTokens").is_none());
+    assert!(unknown_json["budget"].get("utilization").is_none());
+    assert!(unknown_json["budget"].get("pruneAtTokens").is_none());
+    assert!(unknown_json["budget"].get("compactAtTokens").is_none());
+    assert!(unknown_json["budget"].get("lastStepCache").is_none());
+    assert_eq!(unknown_json["budget"]["currentInputTokens"], 6180);
+    assert_eq!(unknown_json["budget"]["source"], "estimated");
+    assert!(unknown_json["tools"].get("cacheBreakpoint").is_none());
+    assert_eq!(
+        serde_json::from_value::<SessionContextView>(unknown_json).unwrap(),
+        unknown_view
+    );
+
+    // PruneSessionRequest & PruneSessionResponse
+    let default_prune_req: PruneSessionRequest = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(default_prune_req, PruneSessionRequest::default());
+    assert_eq!(serde_json::to_value(&default_prune_req).unwrap(), json!({}));
+
+    let explicit_prune_req = PruneSessionRequest {
+        protect_recent_tokens: Some(24_000),
+    };
+    let prune_req_json = serde_json::to_value(&explicit_prune_req).unwrap();
+    assert_eq!(prune_req_json, json!({ "protectRecentTokens": 24_000 }));
+    assert_eq!(
+        serde_json::from_value::<PruneSessionRequest>(prune_req_json).unwrap(),
+        explicit_prune_req
+    );
+
+    let prune_resp = PruneSessionResponse {
+        pruned_count: 3,
+        saved_tokens: 21_718,
+        record_seq: Sequence(28),
+    };
+    let prune_resp_json = serde_json::to_value(&prune_resp).unwrap();
+    assert_eq!(
+        prune_resp_json,
+        json!({
+            "prunedCount": 3,
+            "savedTokens": 21_718,
+            "recordSeq": "28"
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<PruneSessionResponse>(prune_resp_json).unwrap(),
+        prune_resp
+    );
+
+    // ModelOptionsPatch supports u64 maxTokens (> u32::MAX)
+    let large_patch = ModelOptionsPatch {
+        temperature: None,
+        max_tokens: Some(5_000_000_000),
+        reasoning: None,
+    };
+    let large_patch_json = serde_json::to_value(&large_patch).unwrap();
+    assert_eq!(large_patch_json["maxTokens"], 5_000_000_000_u64);
+    assert_eq!(
+        serde_json::from_value::<ModelOptionsPatch>(large_patch_json).unwrap(),
+        large_patch
+    );
+}
+
 #[cfg(feature = "openapi")]
 #[test]
 fn openapi_feature_generates_valid_openapi_3_1_document_for_all_types() {
@@ -1617,6 +1959,22 @@ fn openapi_feature_generates_valid_openapi_3_1_document_for_all_types() {
         GcReport,
         RepairTarget,
         RepairReport,
+        BudgetSource,
+        PruneReason,
+        ToolOriginKind,
+        SessionContextView,
+        ContextBudgetView,
+        StepCacheStatsView,
+        ContextBreakdownView,
+        SystemBlockKind,
+        SystemBlockView,
+        ContextToolsView,
+        ContextToolGroupView,
+        ContextNodeStatus,
+        ThinkingStatus,
+        ContextNodeView,
+        PruneSessionRequest,
+        PruneSessionResponse,
     )))]
     struct ProtocolApiDoc;
 
@@ -1662,6 +2020,11 @@ fn openapi_feature_generates_valid_openapi_3_1_document_for_all_types() {
         "ExpandSkillRequest",
         "ExpandSkillResponse",
         "StartRunRequest",
+        "SessionContextView",
+        "ContextBudgetView",
+        "ContextBreakdownView",
+        "PruneSessionRequest",
+        "PruneSessionResponse",
     ] {
         assert!(
             schemas.contains_key(required_schema),
@@ -1748,6 +2111,10 @@ fn openapi_feature_generates_valid_openapi_3_1_document_for_all_types() {
         "\"currentRecordSeq\"",
         "\"modelId\"",
         "\"stepIndex\"",
+        "\"context.pruned\"",
+        "\"anchorItemId\"",
+        "\"prunedCount\"",
+        "\"savedTokens\"",
     ] {
         assert!(
             payload_str.contains(expected_key),

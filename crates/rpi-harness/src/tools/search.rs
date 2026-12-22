@@ -20,6 +20,7 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 // rg emits a complete matching source line in one JSON record. Bound a malformed
 // or enormous record independently of the model preview instead of exhausting RAM.
 const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SEARCH_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DIAGNOSTIC_BYTES: usize = 8192;
 
 pub(super) fn limit(value: Option<f64>, default: usize) -> u64 {
@@ -66,10 +67,10 @@ pub(super) struct Rows {
     truncated: bool,
 }
 impl Rows {
-    pub fn new(max_bytes: usize) -> Self {
+    pub fn new() -> Self {
         Self {
             text: String::new(),
-            max_bytes,
+            max_bytes: MAX_SEARCH_OUTPUT_BYTES,
             total_bytes: 0,
             total_lines: 0,
             output_lines: 0,

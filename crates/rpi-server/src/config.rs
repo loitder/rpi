@@ -3,7 +3,8 @@
 use crate::error::{ParseListenAddrError, ServerError, StartupError};
 use rpi_config::WorkspaceConfig;
 use rpi_harness::{
-    ApprovalMode, Extension, PermissionOptions, rule_config_from_dto, tools::BuiltinTool,
+    ApprovalMode, ContextOptions, Extension, PermissionOptions, rule_config_from_dto,
+    tools::BuiltinTool,
 };
 use rpi_policy::PolicyDecision;
 use rpi_protocol::{PermissionModeDto, PermissionsConfigDto};
@@ -357,10 +358,8 @@ pub struct ServerConfig {
     pub default_bash_timeout: Duration,
     /// Default approval deadline when omitted by clients.
     pub default_approval_timeout: Option<Duration>,
-    /// Default context byte budget.
-    pub default_context_budget: Option<usize>,
-    /// Default auto-compaction flag (requires `default_context_budget`).
-    pub default_auto_compact: bool,
+    /// Default context window governance options when `workspace_config` is absent.
+    pub default_context: ContextOptions,
     /// Optional injected workspace configuration context (`rpi-config`) for per-session
     /// `.rpi/config.toml` resolution, Workspace Trust persistence, and approval rule persistence.
     ///
@@ -405,8 +404,7 @@ impl ServerConfig {
             default_model_retries: 0,
             default_bash_timeout: Duration::from_secs(120),
             default_approval_timeout: None,
-            default_context_budget: None,
-            default_auto_compact: false,
+            default_context: ContextOptions::default(),
             workspace_config: None,
             home_dir: None,
             config_files: Vec::new(),
@@ -443,11 +441,9 @@ impl ServerConfig {
                 "event_replay_capacity and event_channel_capacity must be positive".into(),
             ));
         }
-        if self.default_auto_compact && self.default_context_budget.is_none() {
-            return Err(StartupError::InvalidConfig(
-                "default_auto_compact requires default_context_budget".into(),
-            ));
-        }
+        self.default_context
+            .validate()
+            .map_err(|err| StartupError::InvalidConfig(err.to_string()))?;
         if self.idle_unload.sweep_interval.is_zero() {
             return Err(StartupError::InvalidConfig(
                 "idle_unload.sweep_interval must be positive".into(),

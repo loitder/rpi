@@ -27,9 +27,10 @@ use rpi_protocol::{
     CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, DeleteSessionResponse,
     EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest, ExpandSkillResponse,
     ForkSessionRequest, Item, ListPage, ModelInfo, OpenSessionRequest, OpenSessionResponse,
-    PublicConfig, RevokeGrantResponse, Run, RunId, ServerEvent, ServerInfo, Session, SessionId,
-    SessionPermissionsView, SessionResources, SessionScopeFilter, SessionTreeView, SortOrder,
-    StartRunRequest, StepSummary, UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    PruneSessionRequest, PruneSessionResponse, PublicConfig, RevokeGrantResponse, Run, RunId,
+    ServerEvent, ServerInfo, Session, SessionContextView, SessionId, SessionPermissionsView,
+    SessionResources, SessionScopeFilter, SessionTreeView, SortOrder, StartRunRequest, StepSummary,
+    UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State, ipc::Channel};
@@ -697,6 +698,27 @@ pub async fn list_items(
         query = query.with_order(order);
     }
     Ok(client.list_items(&id, query).await?)
+}
+
+#[tauri::command]
+pub async fn get_session_context(
+    state: State<'_, DesktopState>,
+    session_id: String,
+) -> Result<SessionContextView, DesktopError> {
+    let client = state.client().await?;
+    let id = parse_session_id(&session_id)?;
+    Ok(client.get_session_context(&id).await?)
+}
+
+#[tauri::command]
+pub async fn prune_session(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    req: Option<PruneSessionRequest>,
+) -> Result<PruneSessionResponse, DesktopError> {
+    let client = state.client().await?;
+    let id = parse_session_id(&session_id)?;
+    Ok(client.prune_session(&id, req.unwrap_or_default()).await?)
 }
 
 #[tauri::command]

@@ -104,6 +104,8 @@ pub fn run() {
             commands::revoke_session_grant,
             commands::clear_session_grants,
             commands::list_items,
+            commands::get_session_context,
+            commands::prune_session,
             commands::compact_session,
             commands::session_tree,
             commands::checkout_session,

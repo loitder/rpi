@@ -7,6 +7,7 @@ use rpi_protocol::{
     SessionOrigin, StepSummary, Timestamp, TitleSource, ToolDeclaration, ToolOrigin,
     WorkspaceIdentity,
 };
+pub use rpi_protocol::{BudgetSource, PruneReason};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -323,10 +324,12 @@ pub struct InstructionEntry {
 pub struct ModelWindowSnapshot {
     /// Model profile identifier.
     pub id: String,
-    /// Total context window size in tokens.
-    pub context_window: u64,
-    /// Maximum output tokens per step.
-    pub max_output_tokens: u64,
+    /// Total context window size in tokens, when declared by the model profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    /// Maximum output tokens per step, when declared by the model profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
 }
 
 /// Runtime host and sandbox summary recorded in [`EnvironmentSnapshot`].
@@ -373,18 +376,6 @@ pub struct PruneTarget {
     pub artifact_id: Option<ArtifactId>,
     /// Estimated tokens reclaimed by pruning this output.
     pub saved_tokens: u64,
-}
-
-/// Reason a tool output was folded during context pruning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PruneReason {
-    /// An older file read was superseded by a subsequent edit or write to the same path.
-    Superseded,
-    /// An older large output aged outside the recent protection window.
-    Aged,
-    /// Explicitly pruned by a manual `/prune` command.
-    Manual,
 }
 
 /// Payload for [`LogEvent::RunAccepted`].
@@ -445,16 +436,6 @@ pub struct StepContextSummary {
     pub pruned_count: usize,
     /// Number of prior thinking blocks stripped for cross-model or budget reasons.
     pub thinking_stripped_count: usize,
-}
-
-/// Source of pre-step token budget calculation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BudgetSource {
-    /// Anchored to the previous step's provider-reported usage plus incremental estimate.
-    ProviderAnchored,
-    /// Purely local token estimate (first step or after branch/model switch).
-    Estimated,
 }
 
 /// Token distribution across prompt components.

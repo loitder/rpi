@@ -5,11 +5,11 @@
 ## 核心接口
 
 - **`Client` / `ClientBuilder`**：注册 `ProviderOptions` 与 `Model`，提供 `stream(...) -> AssistantStream` 与 `complete(...) -> AssistantMessage`（复用同一流式链路，按调用方轮询惰性推进）。
-- **`Context` & `Message`**：统一用户/助手/工具结果消息与 `Tool` 定义；发送前通过 `transform` 生成目标协议视图而不修改原始历史（同源 `AnthropicMessages` 保留带签名思考块，跨源或目标 `OpenAiChat` 过滤历史思考块并保持工具链合法）。
+- **`Context`、`SystemBlock` & `CacheHints`**：分段承载系统提示词（`Vec<SystemBlock>`）、规范化 JSON Schema 键序的 `Tool` 定义、用户/助手/工具结果消息与显式缓存提示（`CacheHints`：Anthropic 3 处 `ephemeral` 断点与可选服务端 Context Editing 透传、OpenAI `prompt_cache_key`）；发送前通过单一幂等 `transform_messages` 生成 `TransformedMessages { messages, report }` 而不修改原始历史（同源 `AnthropicMessages` 保留带签名思考块，跨源或目标 `OpenAiChat` 过滤历史思考块并保持工具链合法）。
 - **`AssistantStream` & `StreamEvent`**：统一输出 `Start` / `BlockStart` / `BlockDelta` / `BlockEnd` / `Usage` / `Done` 事件，并同步聚合最终 `AssistantMessage` 或失败时的 `PartialAssistantMessage`。
 - **`RequestOptions` & `RequestControl`**：可序列化请求参数（含 `ReasoningLevel`、`ToolChoice`、`ResourceLimits`）与独立生命周期控制（`CancellationToken`、总超时 `timeout`）。
-- **`Usage`**：统一 `input_tokens` / `output_tokens` / `cache_read_tokens` / `cache_write_tokens` / `reasoning_tokens`，提供 `total_tokens()` 与 `accumulate()` 供上层按 `Step → Run → Session` 汇总。
-- **错误与硬边界**：区分发包前校验错误 `RequestError`、流/传输错误 `StreamError`（含 `StreamErrorKind` 与未提交草稿）与 `ConfigError`；`ResourceLimits` 对单条 SSE 事件（默认 1 MiB）、单次响应总字节（16 MiB）、内容块数（1024）与单工具参数（1 MiB）执行硬上限保护。
+- **`Usage`**：统一 `input_tokens` / `output_tokens` / `cache_read_tokens` / `cache_write_tokens` / `reasoning_tokens`（严格归一化含缓存与非缓存输入总和），提供 `total_tokens()` 与 `accumulate()` 供上层按 `Step → Run → Session` 汇总。
+- **错误与硬边界**：区分发包前校验错误 `RequestError`、流/传输错误 `StreamError`（含 `StreamErrorKind::ContextOverflow` 跨厂商上下文溢出识别与未提交草稿）与 `ConfigError`；`ResourceLimits` 对单条 SSE 事件（默认 1 MiB）、单次响应总字节（16 MiB）、内容块数（1024）与单工具参数（1 MiB）执行硬上限保护。
 
 ## 协议适配
 

@@ -1,6 +1,7 @@
 use super::{ApiAdapter, ApiRequest, EventStream, Parser, drive, protocol};
 use crate::{
-    error::{GenerationError, StreamErrorKind as K},
+    context::canonicalize_json_value,
+    error::{DIAGNOSTIC_MAX_BYTES, GenerationError, bounded_diagnostic, classify_provider_error},
     message::*,
     model::ApiKind,
     provider::{
@@ -32,8 +33,20 @@ fn encode(request: &ApiRequest) -> Value {
         _ => &default,
     };
     let mut messages = vec![];
-    if let Some(system) = &request.context.system_prompt {
-        messages.push(json!({"role": match compat.system_role { SystemRole::System => "system", SystemRole::Developer => "developer" }, "content":system}));
+    let system_text: String = request
+        .context
+        .system
+        .iter()
+        .filter(|b| !b.text.is_empty())
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if !system_text.is_empty() {
+        let role = match compat.system_role {
+            SystemRole::System => "system",
+            SystemRole::Developer => "developer",
+        };
+        messages.push(json!({"role": role, "content": system_text}));
     }
     for message in &request.context.messages {
         match message {
@@ -77,7 +90,30 @@ fn encode(request: &ApiRequest) -> Value {
         body["reasoning_effort"] = json!(reasoning);
     }
     if !request.context.tools.is_empty() {
-        body["tools"] = json!(request.context.tools.iter().map(|t| json!({"type":"function","function":{"name":t.name,"description":t.description,"parameters":t.parameters}})).collect::<Vec<_>>());
+        body["tools"] = json!(
+            request
+                .context
+                .tools
+                .iter()
+                .map(|t| json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": canonicalize_json_value(&t.parameters),
+                    }
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+    if let Some(key) = request
+        .context
+        .cache
+        .prompt_cache_key
+        .as_deref()
+        .filter(|k| !k.is_empty())
+    {
+        body["prompt_cache_key"] = json!(key);
     }
     if let Some(choice) = &request.options.tool_choice {
         body["tool_choice"] = match choice {
@@ -140,7 +176,9 @@ impl Parser for ChatParser {
         }
         let value = super::json(&event.data)?;
         if value.get("error").is_some() {
-            return Err(GenerationError::new(K::Provider));
+            let mut err = GenerationError::new(classify_provider_error(None, &event.data));
+            err.diagnostic = Some(bounded_diagnostic(&event.data, DIAGNOSTIC_MAX_BYTES));
+            return Err(err);
         }
         if let Some(usage) = value.get("usage").filter(|v| !v.is_null()) {
             let count = |value: &Value, known: &mut Option<u64>| -> Result<(), GenerationError> {
@@ -330,14 +368,14 @@ mod tests {
                 .await
                 .unwrap_err()
                 .kind(),
-            K::Truncated
+            crate::error::StreamErrorKind::Truncated
         );
         assert_eq!(
             super::super::parse_fixture(ChatParser::default(), &request, "data: [DONE]\n\n")
                 .await
                 .unwrap_err()
                 .kind(),
-            K::Protocol
+            crate::error::StreamErrorKind::Protocol
         );
     }
     #[tokio::test]
@@ -378,9 +416,14 @@ mod tests {
         );
     }
     #[test]
-    fn encode_typed_compatibility_images_and_tools() {
+    fn encode_typed_compatibility_images_tools_system_blocks_and_prompt_cache_key() {
         let mut request = super::super::test_request(ApiKind::OpenAiChat);
-        request.context.system_prompt = Some("instruction".into());
+        request.context.system = vec![
+            crate::SystemBlock::new("base instruction"),
+            crate::SystemBlock::new(""),
+            crate::SystemBlock::new("project guide").with_cache_breakpoint(true),
+        ];
+        request.context.cache.prompt_cache_key = Some("rpi:ses_01".into());
         request.context.messages.push(Message::User(UserMessage {
             content: vec![UserContent::Image {
                 mime_type: "image/png".into(),
@@ -390,7 +433,10 @@ mod tests {
         request.context.tools.push(crate::Tool {
             name: "echo".into(),
             description: "echo input".into(),
-            parameters: json!({"type":"object"}),
+            parameters: serde_json::from_str(
+                r#"{"required":["text"],"properties":{"text":{"type":"string"}},"type":"object"}"#,
+            )
+            .unwrap(),
         });
         request.options = crate::RequestOptions {
             temperature: Some(0.7),
@@ -405,16 +451,32 @@ mod tests {
         });
         let body = encode(&request);
         assert_eq!(body["messages"][0]["role"], "developer");
+        assert_eq!(
+            body["messages"][0]["content"],
+            "base instruction\n\nproject guide"
+        );
+        assert_eq!(body["prompt_cache_key"], "rpi:ses_01");
         assert_eq!(body["max_completion_tokens"], 32);
         assert!(body.get("stream_options").is_none());
         assert!(body.get("max_tokens").is_none());
         assert_eq!(body["reasoning_effort"], "low");
         assert_eq!(body["tools"][0]["function"]["name"], "echo");
+        let param_keys: Vec<&str> = body["tools"][0]["function"]["parameters"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(param_keys, vec!["properties", "required", "type"]);
         assert_eq!(body["tool_choice"]["function"]["name"], "echo");
         assert_eq!(
             body["messages"][1]["content"][0]["image_url"]["url"],
             "data:image/png;base64,YQ=="
         );
+
+        // Blank prompt_cache_key is omitted
+        request.context.cache.prompt_cache_key = Some(String::new());
+        assert!(encode(&request).get("prompt_cache_key").is_none());
     }
     #[tokio::test]
     async fn reasoning_content_and_reasoning_produce_thinking_blocks_before_text_or_tools() {

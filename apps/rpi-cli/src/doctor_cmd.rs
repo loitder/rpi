@@ -140,6 +140,18 @@ fn write_doctor_report(
     writeln!(out, "Permission Mode:  {}", policy.permission_mode)?;
     writeln!(out, "Sandbox Mode:     {}", policy.sandbox_mode)?;
     writeln!(out, "Sandbox Host:     {:?}", policy.sandbox_availability)?;
+    writeln!(
+        out,
+        "Context:          caching={}, tool_max={}B/{}L, step_tool_max={}B, auto_prune={} ({:.0}%), auto_compact={} ({:.0}%)",
+        config.context.prompt_caching,
+        config.context.tool_output_max_bytes,
+        config.context.tool_output_max_lines,
+        config.context.step_tool_output_max_bytes,
+        config.context.auto_prune,
+        config.context.prune_trigger_ratio * 100.0,
+        config.context.auto_compact,
+        config.context.compact_trigger_ratio * 100.0,
+    )?;
 
     if !config.providers.is_empty() {
         writeln!(out)?;

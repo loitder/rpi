@@ -25,15 +25,12 @@ pub struct LsParams {
 #[derive(Debug, Clone)]
 pub struct LsTool {
     cwd: PathBuf,
-    max_output_bytes: usize,
 }
 impl LsTool {
-    /// Uses the supplied cwd and a byte budget for complete entry rows.
-    pub fn new(cwd: PathBuf, max_output_bytes: usize) -> Self {
-        Self {
-            cwd,
-            max_output_bytes,
-        }
+    /// Uses the supplied cwd.
+    #[must_use]
+    pub fn new(cwd: PathBuf) -> Self {
+        Self { cwd }
     }
 }
 impl Tool for LsTool {
@@ -75,7 +72,7 @@ impl Tool for LsTool {
             entries.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
             let mut count = 0_u64;
             let mut more = false;
-            let mut rows = Rows::new(self.max_output_bytes);
+            let mut rows = Rows::new();
             for (_, mut name, path) in entries {
                 if cx.cancellation.is_cancelled() {
                     return Err(ToolError::new("directory listing cancelled"));

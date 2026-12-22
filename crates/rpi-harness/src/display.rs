@@ -1,9 +1,9 @@
 //! Streaming event adapter translating `rpi-agent` events into `rpi-protocol` `ServerEventPayload`s
 //! and coordinating durable step boundaries with the session owner.
 use crate::{
+    context::{canonical_model_id, protocol_usage},
     error::sanitize_stream_error,
     execution::{RunPort, StepEndReport},
-    projection::protocol_usage,
 };
 use rpi_agent::{AgentEvent, AgentState, BoxFuture, EventSink, StepOutcome, SubscriberError};
 use rpi_ai::{AssistantContent, BlockKind, ContentDelta, StopReason, StreamEvent};
@@ -107,7 +107,7 @@ impl EventSink for DisplayAdapter {
                         guard.reset_attempt();
                     }
                     self.port
-                        .step_started(*step_index, state.model().key.id.clone())
+                        .step_started(*step_index, canonical_model_id(state.model()))
                         .await
                         .map_err(|err| SubscriberError::new(err.to_string()).with_source(err))?;
                 }

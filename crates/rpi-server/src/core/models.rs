@@ -2,7 +2,7 @@
 
 use crate::error::ServerError;
 use rpi_ai::{ApiKind, Client, Model, RequestOptions};
-use rpi_protocol::{ModelCapabilitiesDto, ModelInfo};
+use rpi_protocol::{ModelCapabilitiesDto, ModelInfo, SessionModelRef};
 use std::collections::BTreeMap;
 
 /// Server-hosted model profile binding a [`Model`] and authenticated [`Client`] without exposing secrets.
@@ -81,8 +81,8 @@ impl ModelProfile {
             provider: self.model.key.provider.clone(),
             api: api.to_owned(),
             is_default,
-            context_window: self.model.context_window.map(u64::from),
-            max_output_tokens: self.model.max_output_tokens.map(u64::from),
+            context_window: self.model.context_window,
+            max_output_tokens: self.model.max_output_tokens,
             capabilities: ModelCapabilitiesDto {
                 image_input: self.model.capabilities.image_input,
                 reasoning: self.model.capabilities.reasoning,
@@ -143,6 +143,22 @@ impl ModelRegistry {
         self.profiles
             .get(target)
             .ok_or_else(|| ServerError::ModelNotFound(target.to_owned()))
+    }
+
+    /// Resolves a persisted [`SessionModelRef`] against registered profiles, matching either the
+    /// raw model ID or `<provider>/<id>`.
+    #[must_use]
+    pub fn resolve_model_ref(&self, model_ref: &SessionModelRef) -> Option<&ModelProfile> {
+        if let Some(profile) = self.profiles.get(&model_ref.id) {
+            return Some(profile);
+        }
+        if let Some(provider) = model_ref.provider.as_deref() {
+            let qualified = format!("{provider}/{}", model_ref.id);
+            if let Some(profile) = self.profiles.get(&qualified) {
+                return Some(profile);
+            }
+        }
+        None
     }
 
     /// Returns all registered model profiles in deterministic order (default first, then by ID).

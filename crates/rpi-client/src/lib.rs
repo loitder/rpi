@@ -43,10 +43,11 @@ use rpi_protocol::{
     CompactSessionResponse, CreateSessionRequest, DeleteSessionResponse, EnqueueInputRequest,
     EnqueueInputResponse, ExpandSkillRequest, ExpandSkillResponse, ExportedSession,
     ForkSessionRequest, GcOptions, GcReport, HealthResponse, Item, ListPage, ModelInfo,
-    OpenSessionRequest, OpenSessionResponse, PublicConfig, ReadyResponse, RepairReport,
-    RepairTarget, ResolveSessionPrefixResponse, RevokeGrantResponse, Run, RunId, ServerEvent,
-    ServerInfo, Session, SessionId, SessionPermissionsView, SessionResources, SessionTreeView,
-    StartRunRequest, StepSummary, UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    OpenSessionRequest, OpenSessionResponse, PruneSessionRequest, PruneSessionResponse,
+    PublicConfig, ReadyResponse, RepairReport, RepairTarget, ResolveSessionPrefixResponse,
+    RevokeGrantResponse, Run, RunId, ServerEvent, ServerInfo, Session, SessionContextView,
+    SessionId, SessionPermissionsView, SessionResources, SessionTreeView, StartRunRequest,
+    StepSummary, UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 use std::{fmt, future::Future, pin::Pin, sync::Arc};
 
@@ -224,7 +225,7 @@ pub trait RpiClient: Send + Sync {
     ) -> BoxFuture<'a, Result<RevokeGrantResponse, ClientError>>;
 
     // -------------------------------------------------------------------------
-    // Items, Compaction & Tree
+    // Items, Context, Pruning, Compaction & Tree
     // -------------------------------------------------------------------------
 
     /// Lists paginated active-path items (`GET /v1/sessions/{sessionId}/items`).
@@ -233,6 +234,19 @@ pub trait RpiClient: Send + Sync {
         session_id: &'a SessionId,
         query: ListItemsQuery,
     ) -> BoxFuture<'a, Result<ListPage<Item>, ClientError>>;
+
+    /// Queries the authoritative compiled context view (`GET /v1/sessions/{sessionId}/context`).
+    fn get_session_context<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<SessionContextView, ClientError>>;
+
+    /// Explicitly prunes historical tool outputs outside the protection window while idle (`POST /v1/sessions/{sessionId}/prune`).
+    fn prune_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        req: PruneSessionRequest,
+    ) -> BoxFuture<'a, Result<PruneSessionResponse, ClientError>>;
 
     /// Compacts active context while idle (`POST /v1/sessions/{sessionId}/compact`).
     fn compact_session<'a>(
@@ -697,7 +711,7 @@ impl Client {
     }
 
     // -------------------------------------------------------------------------
-    // Items, Compaction & Tree
+    // Items, Context, Pruning, Compaction & Tree
     // -------------------------------------------------------------------------
 
     /// Lists paginated active-path items (`GET /v1/sessions/{sessionId}/items`).
@@ -710,6 +724,32 @@ impl Client {
         query: ListItemsQuery,
     ) -> Result<ListPage<Item>, ClientError> {
         self.inner.list_items(session_id, query).await
+    }
+
+    /// Queries the authoritative compiled context view (`GET /v1/sessions/{sessionId}/context`).
+    ///
+    /// Works identically for loaded in-memory sessions and lock-free unloaded persisted sessions.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on missing/corrupt session, missing artifact, or transport failure.
+    pub async fn get_session_context(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<SessionContextView, ClientError> {
+        self.inner.get_session_context(session_id).await
+    }
+
+    /// Explicitly prunes historical tool outputs outside the thermal protection window while idle
+    /// (`POST /v1/sessions/{sessionId}/prune`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on `session_busy`, missing/unloaded session, or transport failure.
+    pub async fn prune_session(
+        &self,
+        session_id: &SessionId,
+        req: PruneSessionRequest,
+    ) -> Result<PruneSessionResponse, ClientError> {
+        self.inner.prune_session(session_id, req).await
     }
 
     /// Compacts active context while idle (`POST /v1/sessions/{sessionId}/compact`).
@@ -1109,6 +1149,21 @@ impl RpiClient for Client {
         query: ListItemsQuery,
     ) -> BoxFuture<'a, Result<ListPage<Item>, ClientError>> {
         self.inner.list_items(session_id, query)
+    }
+
+    fn get_session_context<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<SessionContextView, ClientError>> {
+        self.inner.get_session_context(session_id)
+    }
+
+    fn prune_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        req: PruneSessionRequest,
+    ) -> BoxFuture<'a, Result<PruneSessionResponse, ClientError>> {
+        self.inner.prune_session(session_id, req)
     }
 
     fn compact_session<'a>(

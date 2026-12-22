@@ -57,10 +57,10 @@ pub struct ProviderSettingsItem {
     pub models: Vec<String>,
     /// Optional max output tokens per step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_tokens: Option<u32>,
+    pub max_tokens: Option<u64>,
     /// Optional context window size in tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_window: Option<u32>,
+    pub context_window: Option<u64>,
     /// Whether models on this provider accept image inputs.
     pub image_input: bool,
     /// Whether an API key is already stored in `config.toml`.
@@ -95,9 +95,9 @@ pub struct ProviderSettingsPatch {
     pub base_url: String,
     pub models: Vec<String>,
     #[serde(default)]
-    pub max_tokens: Option<u32>,
+    pub max_tokens: Option<u64>,
     #[serde(default)]
-    pub context_window: Option<u32>,
+    pub context_window: Option<u64>,
     #[serde(default)]
     pub image_input: bool,
     /// Optional new API key or `${ENV_VAR}` placeholder. `None` keeps existing key untouched;
@@ -480,12 +480,18 @@ pub fn save_host_settings(
         tbl.insert("models".into(), toml::Value::Array(models));
 
         if let Some(max_tokens) = entry.max_tokens {
-            tbl.insert("max_tokens".into(), toml::Value::Integer(max_tokens as i64));
+            let val = i64::try_from(max_tokens).map_err(|_| {
+                DesktopError::InvalidInput("max_tokens exceeds TOML integer range".into())
+            })?;
+            tbl.insert("max_tokens".into(), toml::Value::Integer(val));
         } else {
             tbl.remove("max_tokens");
         }
         if let Some(ctx) = entry.context_window {
-            tbl.insert("context_window".into(), toml::Value::Integer(ctx as i64));
+            let val = i64::try_from(ctx).map_err(|_| {
+                DesktopError::InvalidInput("context_window exceeds TOML integer range".into())
+            })?;
+            tbl.insert("context_window".into(), toml::Value::Integer(val));
         } else {
             tbl.remove("context_window");
         }

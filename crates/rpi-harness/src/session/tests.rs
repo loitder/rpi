@@ -51,8 +51,16 @@ fn text_parts(text: &str) -> Vec<StoredPart> {
     vec![StoredPart::Text { text: text.into() }]
 }
 
-fn text_user_content(text: &str) -> Vec<UserContent> {
-    vec![UserContent::Text(text.into())]
+fn active_non_compacted_ids(session: &Session) -> Vec<ItemId> {
+    session
+        .compile_session_context()
+        .unwrap()
+        .view
+        .nodes
+        .into_iter()
+        .filter(|n| n.status != rpi_protocol::ContextNodeStatus::Compacted)
+        .map(|n| n.item_id)
+        .collect()
 }
 
 fn recorded_call(call: &ToolCall) -> RecordedToolCall {
@@ -196,8 +204,13 @@ async fn tool_display_metadata_replays_by_declaring_entry_and_filters_branches()
         );
         assert!(
             matches!(
-                session.projection().unwrap().messages.last(),
-                Some(AgentMessage::Model(Message::Assistant(_)))
+                session
+                    .compile_session_context()
+                    .unwrap()
+                    .model_context
+                    .messages
+                    .last(),
+                Some(Message::Assistant(_))
             ),
             "tool results are visible before the conversation entry commits"
         );
@@ -245,7 +258,7 @@ async fn tool_display_metadata_replays_by_declaring_entry_and_filters_branches()
         .await
         .unwrap();
     assert!(recovered.snapshot().items.is_empty());
-    assert!(recovered.projection().unwrap().sources.is_empty());
+    assert!(active_non_compacted_ids(&recovered).is_empty());
 }
 
 #[tokio::test]
@@ -321,13 +334,24 @@ async fn schema_v4_fixture_recovers_and_accepts_new_records_without_rewriting_hi
         })
         .await
         .unwrap();
+    let user_id = journal.next_item_id();
     journal
-        .append_plain(input_message(
-            seq.to_string(),
-            InputDelivery::Prompt,
-            text_parts("new task"),
-            text_user_content("new task"),
-        ))
+        .commit(LogEvent::HistoryNode {
+            node: HistoryNode {
+                id: user_id,
+                parent_id: journal.state().tree().head().cloned(),
+                run_id: Some(run_id.clone()),
+                step_index: None,
+                created_at: Timestamp::now_utc(),
+                kind: NodeKind::User(UserNode {
+                    delivery: InputDelivery::Prompt,
+                    parts: text_parts("new task"),
+                    input_id: Some(seq.to_string()),
+                    skill: None,
+                    env_delta: None,
+                }),
+            },
+        })
         .await
         .unwrap();
     let run = settled_run(
@@ -450,6 +474,13 @@ async fn every_commit_window_recovers_without_replaying_and_preserves_input() {
     for (index, end) in windows.iter().enumerate() {
         let dir = store_root.join(format!("ses_prefix{index}"));
         std::fs::create_dir_all(&dir).unwrap();
+        if orig_dir.join("artifacts").is_dir() {
+            std::fs::create_dir_all(dir.join("artifacts")).unwrap();
+            for entry in std::fs::read_dir(orig_dir.join("artifacts")).unwrap() {
+                let entry = entry.unwrap();
+                std::fs::copy(entry.path(), dir.join("artifacts").join(entry.file_name())).unwrap();
+            }
+        }
         let events_file = dir.join("events.jsonl");
         std::fs::write(&events_file, &data[..*end]).unwrap();
         let recovered = load_existing(&dir, &cwd).await.unwrap();
@@ -463,7 +494,7 @@ async fn every_commit_window_recovers_without_replaying_and_preserves_input() {
             "window {index}"
         );
         assert_eq!(recovered.state().active_run_id(), None);
-        if index > 0 {
+        if index > 1 {
             let last_run = recovered.state().latest_run(false).unwrap();
             assert_eq!(
                 last_run.status,
@@ -474,18 +505,19 @@ async fn every_commit_window_recovers_without_replaying_and_preserves_input() {
                 }
             );
         }
-        if (4..9).contains(&index) {
+        if (5..10).contains(&index) {
             let result = recovered
-                .projection()
+                .compile_session_context()
                 .unwrap()
+                .model_context
                 .messages
                 .iter()
                 .find_map(|message| match message {
-                    AgentMessage::Model(Message::ToolResult(result)) => Some(result.clone()),
+                    Message::ToolResult(result) => Some(result.clone()),
                     _ => None,
                 })
                 .unwrap();
-            if index == 8 {
+            if index == 9 {
                 assert_eq!(result.content, "final");
             } else {
                 assert!(result.is_error && result.content.contains("not replayed"));
@@ -523,7 +555,7 @@ async fn tail_repair_locks_corruption_and_fault_stop_writes() {
         .write_all(b"{\"incomplete\"")
         .unwrap();
     let mut journal = load_existing(&session_dir, &cwd).await.unwrap();
-    assert_eq!(journal.state().record_seq(), Sequence::new(1));
+    assert_eq!(journal.state().record_seq(), Sequence::new(2));
     assert!(journal.recovered.as_ref().unwrap().truncated_tail_bytes > 0);
     assert!(
         std::fs::read_dir(session_dir.join("backups"))
@@ -536,7 +568,7 @@ async fn tail_repair_locks_corruption_and_fault_stop_writes() {
                     .contains("tail-")
             })
     );
-    journal.fail_at = Some(2);
+    journal.fail_at = Some(3);
     assert!(
         journal
             .commit(LogEvent::RunAccepted(RunAcceptedEvent {
@@ -554,7 +586,7 @@ async fn tail_repair_locks_corruption_and_fault_stop_writes() {
             .await,
         Err(SessionError::Faulted(_))
     ));
-    assert_eq!(journal.state().record_seq(), Sequence::new(1));
+    assert_eq!(journal.state().record_seq(), Sequence::new(2));
     drop(journal);
     OpenOptions::new()
         .append(true)
@@ -565,7 +597,7 @@ async fn tail_repair_locks_corruption_and_fault_stop_writes() {
     assert!(matches!(
         load_existing(&session_dir, &cwd).await,
         Err(SessionError::Store(StoreError::Corrupt {
-            record_seq: 2,
+            record_seq: 3,
             ..
         }))
     ));
@@ -579,7 +611,7 @@ async fn uncertain_write_is_read_as_a_fact_on_reopen() {
     let sid = SessionId::try_new("ses_uncertain").unwrap();
     let session_dir = store_root.join(sid.as_str());
     let mut journal = create_new(&store_root, sid, &cwd).await.unwrap();
-    journal.fail_after_write_at = Some(2);
+    journal.fail_after_write_at = Some(3);
     assert!(
         journal
             .commit(LogEvent::RunAccepted(RunAcceptedEvent {
@@ -608,7 +640,7 @@ async fn uncertain_write_is_read_as_a_fact_on_reopen() {
 }
 
 #[tokio::test]
-async fn input_envelopes_validate_identity_text_run_and_single_materialization() {
+async fn accepted_inputs_validate_identity_text_run_and_single_materialization() {
     let root = tempfile::tempdir().unwrap();
     let mut journal = memory_session(root.path()).await.unwrap();
     let run1 = run_id_for_number(1);
@@ -628,57 +660,40 @@ async fn input_envelopes_validate_identity_text_run_and_single_materialization()
         })
         .await
         .unwrap();
-    assert!(
-        journal
-            .append_plain(input_message(
-                "999".into(),
-                InputDelivery::Prompt,
-                text_parts("same"),
-                text_user_content("same"),
-            ))
-            .await
-            .is_err()
-    );
-    assert!(
-        journal
-            .append_plain(input_message(
-                accepted.to_string(),
-                InputDelivery::Prompt,
-                text_parts("different"),
-                text_user_content("different"),
-            ))
-            .await
-            .is_err()
-    );
+    let commit_user_with_id = |j: &mut Session, run: &RunId, input_id: &str, text: &str| {
+        let node = HistoryNode {
+            id: j.next_item_id(),
+            parent_id: j.state().tree().head().cloned(),
+            run_id: Some(run.clone()),
+            step_index: None,
+            created_at: Timestamp::now_utc(),
+            kind: NodeKind::User(UserNode {
+                delivery: InputDelivery::Prompt,
+                parts: text_parts(text),
+                input_id: Some(input_id.into()),
+                skill: None,
+                env_delta: None,
+            }),
+        };
+        LogEvent::HistoryNode { node }
+    };
+    let bad1 = commit_user_with_id(&mut journal, &run1, "999", "same");
+    assert!(journal.commit(bad1).await.is_err());
+    let bad2 = commit_user_with_id(&mut journal, &run1, &accepted.to_string(), "different");
+    assert!(journal.commit(bad2).await.is_err());
     journal.append_plain(user("same")).await.unwrap();
     assert!(matches!(
         &journal.state().active_nodes()[0].kind,
         NodeKind::User(u) if u.input_id.is_none()
     ));
-    journal
-        .append_plain(input_message(
-            accepted.to_string(),
-            InputDelivery::Prompt,
-            text_parts("same"),
-            text_user_content("same"),
-        ))
-        .await
-        .unwrap();
+    let good = commit_user_with_id(&mut journal, &run1, &accepted.to_string(), "same");
+    journal.commit(good).await.unwrap();
     assert!(matches!(
         &journal.state().active_nodes()[1].kind,
         NodeKind::User(u) if u.input_id.as_deref() == Some(accepted.to_string().as_str())
     ));
-    assert!(
-        journal
-            .append_plain(input_message(
-                accepted.to_string(),
-                InputDelivery::Prompt,
-                text_parts("same"),
-                text_user_content("same"),
-            ))
-            .await
-            .is_err()
-    );
+    let dup = commit_user_with_id(&mut journal, &run1, &accepted.to_string(), "same");
+    assert!(journal.commit(dup).await.is_err());
     journal
         .commit(LogEvent::InputQueued(InputQueuedEvent {
             run_id: run1.clone(),
@@ -710,19 +725,28 @@ async fn input_envelopes_validate_identity_text_run_and_single_materialization()
         .unwrap();
     journal
         .commit(LogEvent::RunStarted {
-            run_id: run2,
+            run_id: run2.clone(),
             started_at: Timestamp::now_utc(),
         })
         .await
         .unwrap();
+    let cross_run = HistoryNode {
+        id: journal.next_item_id(),
+        parent_id: journal.state().tree().head().cloned(),
+        run_id: Some(run2),
+        step_index: None,
+        created_at: Timestamp::now_utc(),
+        kind: NodeKind::User(UserNode {
+            delivery: InputDelivery::FollowUp,
+            parts: text_parts("same"),
+            input_id: Some("inp_q1".into()),
+            skill: None,
+            env_delta: None,
+        }),
+    };
     assert!(
         journal
-            .append_plain(input_message(
-                "inp_q1".into(),
-                InputDelivery::FollowUp,
-                text_parts("same"),
-                text_user_content("same"),
-            ))
+            .commit(LogEvent::HistoryNode { node: cross_run })
             .await
             .is_err(),
         "accepted inputs cannot cross runs"
@@ -850,8 +874,8 @@ async fn branch_boundaries_summary_provenance_and_recovery() {
         .await
         .unwrap();
     assert_eq!(
-        journal.projection().unwrap().sources,
-        [e5.clone(), e3.clone(), e4.clone()]
+        active_non_compacted_ids(&journal),
+        [e3.clone(), e4.clone(), e5.clone()]
     );
     assert_eq!(journal.state().tree().all_nodes().len(), 5);
     journal
@@ -901,7 +925,7 @@ async fn branch_boundaries_summary_provenance_and_recovery() {
     assert_eq!(recovered.state().tree().all_nodes().len(), 8);
     let e8 = recovered.state().tree().all_nodes()[7].id.clone();
     assert_eq!(
-        recovered.projection().unwrap().sources,
+        active_non_compacted_ids(&recovered),
         [e1, e2, e6, e7.clone(), e8]
     );
     assert!(
@@ -918,7 +942,7 @@ async fn branch_boundaries_summary_provenance_and_recovery() {
         })
         .await
         .unwrap();
-    assert_eq!(recovered.projection().unwrap().sources, [e5, e3, e4]);
+    assert_eq!(active_non_compacted_ids(&recovered), [e3, e4, e5]);
 }
 
 async fn create_new(
@@ -1068,11 +1092,11 @@ fn setup_with_scripts(scripts: Vec<Vec<ScriptStep>>) -> (Client, Model, Scripted
 
 #[tokio::test]
 async fn commit_failures_block_execution_and_all_recovered_runs_are_safe() {
-    // 1: Header, 2: RunAccepted, 3: RunStarted, 4: UserNode, 5: StepStarted(1),
-    // 6: AssistantNode, 7: PermissionDecided, 8: ToolStarted, 9: ToolSettled(raw),
-    // 10: ToolSettled(final), 11: ToolResultNode, 12: StepCompleted(1),
-    // 13: StepStarted(2), 14: AssistantNode, 15: StepCompleted(2), 16: RunSettled
-    for sequence in 2..=16 {
+    // 1: Header, 2: EnvironmentSnapshot, 3: RunAccepted, 4: RunStarted, 5: UserNode,
+    // 6: StepStarted(1), 7: AssistantNode, 8: PermissionDecided, 9: ToolStarted,
+    // 10: ToolSettled(raw), 11: ToolSettled(final), 12: ToolResultNode, 13: StepCompleted(1),
+    // 14: StepStarted(2), 15: AssistantNode, 16: StepCompleted(2), 17: RunSettled
+    for sequence in 3..=17 {
         let root = tempfile::tempdir().unwrap();
         let settings = unrestricted_workspace(root.path());
         let store_root = root.path().join("sessions");
@@ -1095,7 +1119,7 @@ async fn commit_failures_block_execution_and_all_recovered_runs_are_safe() {
         handle.fail_at(sequence).await.unwrap();
         match handle.submit(Input::from("write")).await {
             Ok(run) => assert!(handle.wait(&run.id).await.is_err(), "record {sequence}"),
-            Err(_) => assert_eq!(sequence, 2),
+            Err(_) => assert_eq!(sequence, 3),
         }
         let snapshot = handle.snapshot();
         assert_eq!(
@@ -1106,7 +1130,7 @@ async fn commit_failures_block_execution_and_all_recovered_runs_are_safe() {
         assert_eq!(snapshot.session.record_seq, Sequence::new(sequence - 1));
         assert_eq!(
             root.path().join("side-effect").exists(),
-            sequence >= 9,
+            sequence >= 10,
             "record {sequence}: tools must follow ToolStarted"
         );
         assert!(
@@ -1133,7 +1157,7 @@ async fn commit_failures_block_execution_and_all_recovered_runs_are_safe() {
             .await
             .unwrap();
         assert_eq!(adapter.calls(), calls);
-        if sequence > 2 {
+        if sequence > 3 {
             let last_run = recovered.snapshot().latest_run.unwrap();
             assert_eq!(last_run.status, RunStatus::Incomplete);
             assert_eq!(
@@ -1168,7 +1192,14 @@ async fn resume_branch_and_compaction_preserve_source_history() {
     let run = session.submit(Input::from("go")).await.unwrap();
     session.wait(&run.id).await.unwrap();
     let tree = session.tree(false).await.unwrap();
-    let sources = session.projection().await.unwrap().sources;
+    let sources: Vec<ItemId> = session
+        .context_view()
+        .await
+        .unwrap()
+        .nodes
+        .into_iter()
+        .map(|n| n.item_id)
+        .collect();
     assert!(
         session
             .compact(None, Some("partial batch".into()), Some(sources[2].clone()))
@@ -1184,8 +1215,13 @@ async fn resume_branch_and_compaction_preserve_source_history() {
         .await
         .unwrap();
     assert!(matches!(compaction_item, Item::Compaction { .. }));
-    let compacted = session.projection().await.unwrap();
-    assert_eq!(compacted.messages.len(), 2);
+    let compacted = session.context_view().await.unwrap();
+    let non_compacted = compacted
+        .nodes
+        .iter()
+        .filter(|n| n.status != rpi_protocol::ContextNodeStatus::Compacted)
+        .count();
+    assert_eq!(non_compacted, 2);
     assert_eq!(
         session.tree(false).await.unwrap().nodes.len(),
         tree.nodes.len() + 1
@@ -1202,10 +1238,12 @@ async fn resume_branch_and_compaction_preserve_source_history() {
         .await
         .unwrap();
     assert_eq!(resumed.session_id().as_str(), "ses_conversation");
-    assert_eq!(resumed.projection().await.unwrap(), compacted);
+    let mut resumed_ctx = resumed.context_view().await.unwrap();
+    resumed_ctx.loaded = compacted.loaded;
+    assert_eq!(resumed_ctx, compacted);
     resumed.checkout(tree.head_item_id.clone()).await.unwrap();
     assert_eq!(
-        resumed.projection().await.unwrap().messages.len(),
+        resumed.context_view().await.unwrap().nodes.len(),
         sources.len()
     );
     assert_eq!(resumed.snapshot().items.len(), 3);
@@ -1245,7 +1283,7 @@ async fn crash_child() {
 
 #[tokio::test]
 async fn process_exit_at_every_execution_barrier_recovers_without_side_effect_replay() {
-    for sequence in 2..=16 {
+    for sequence in 3..=17 {
         let root = tempfile::tempdir().unwrap();
         let store_root = root.path().join("sessions");
         let session_dir = store_root.join("ses_crash");
@@ -1282,13 +1320,13 @@ async fn process_exit_at_every_execution_barrier_recovers_without_side_effect_re
         let last_run = session.snapshot().latest_run.unwrap();
         assert_eq!(
             last_run.status,
-            if sequence == 16 {
+            if sequence == 17 {
                 RunStatus::Completed
             } else {
                 RunStatus::Incomplete
             }
         );
-        assert_eq!(root.path().join("side-effect").exists(), sequence >= 9);
+        assert_eq!(root.path().join("side-effect").exists(), sequence >= 10);
         assert_eq!(session.snapshot().session.status, SessionStatus::Idle);
         runtime.shutdown().await.unwrap();
     }
@@ -1484,7 +1522,6 @@ async fn summary_revision_tracks_history_but_not_queued_steering() {
         .submit(Input::from("next"), None, None)
         .await
         .unwrap();
-    let accepted_input = session.state().accepted_input(&run.id).unwrap().clone();
     session
         .commit(LogEvent::RunStarted {
             run_id: run.id.clone(),
@@ -1492,55 +1529,49 @@ async fn summary_revision_tracks_history_but_not_queued_steering() {
         })
         .await
         .unwrap();
-    session
-        .append_plain(input_message(
-            accepted_input.input_id,
-            InputDelivery::Prompt,
-            accepted_input.parts,
-            text_user_content("next"),
-        ))
-        .await
-        .unwrap();
+    session.append_plain(user("next")).await.unwrap();
+
     let revision = session.revision;
-    let sources = session.projection().unwrap().sources;
-    let candidate = CompactionCandidate {
-        summarized_through: sources[1].clone(),
-        retained_from: sources[2].clone(),
-        summary: "first task completed".into(),
-        focus_instructions: None,
-    };
+    let compiled = session.compile_session_context().unwrap();
+    let plan = plan_compaction(
+        session.state(),
+        &compiled,
+        &session.frozen_env,
+        None,
+        ContextTrigger::Auto,
+        None,
+        None,
+        true,
+        None,
+        revision,
+    )
+    .unwrap()
+    .unwrap();
+
     session
         .enqueue(&run.id, Input::from("steering"), InputDelivery::Steer)
         .await
         .unwrap();
-    let queued_input_id = session
-        .state()
-        .unconsumed_inputs()
-        .last()
-        .unwrap()
-        .input_id
-        .clone();
     assert_eq!(
         session.revision, revision,
         "acceptance does not change model context"
     );
     session
-        .accept_summary(&run.id, revision, candidate.clone(), usize::MAX)
+        .commit_in_run_compaction(&run.id, plan.clone(), "first task completed".into(), None)
         .await
         .unwrap();
-    let revision = session.revision;
-    session
-        .append_plain(input_message(
-            queued_input_id,
-            InputDelivery::Steer,
-            text_parts("steering"),
-            text_user_content("steering"),
-        ))
-        .await
-        .unwrap();
+    let next_revision = session.revision;
+    let compiled_after = session.compile_session_context().unwrap();
+    let stale_plan = CompactionPlan {
+        revision_at_plan: next_revision,
+        head_at_plan: session.state().tree().head().cloned().unwrap(),
+        ..plan
+    };
+    let _ = compiled_after;
+    session.append_plain(user("steering")).await.unwrap();
     assert!(
         session
-            .accept_summary(&run.id, revision, candidate, usize::MAX)
+            .commit_in_run_compaction(&run.id, stale_plan, "first task completed".into(), None)
             .await
             .unwrap_err()
             .to_string()

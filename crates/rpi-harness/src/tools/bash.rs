@@ -1,4 +1,3 @@
-use super::{CapturedOutput, OutputCapture};
 use crate::error::tool_failure;
 use rpi_agent::{
     AgentToolResult, BoxFuture, CancellationToken, Tool, ToolContext, ToolError, ToolExecutionMode,
@@ -20,6 +19,9 @@ use tokio::{
     process::Command,
 };
 
+/// Hard in-memory safety cap per output stream (16 MiB) preventing runaway subprocesses from OOMing the host.
+const STREAM_HARD_CAP_BYTES: usize = 16 * 1024 * 1024;
+
 /// Arguments for a shell command bounded by the tool's configured deadline.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -33,49 +35,101 @@ pub struct BashParams {
     pub timeout_seconds: Option<NonZeroU64>,
 }
 
+/// Pure in-memory bounded stream collector (zero `/tmp` temporary files).
+#[derive(Default)]
+struct BoundedStream {
+    buf: Vec<u8>,
+    total_bytes: usize,
+    capped: bool,
+}
+
+struct StreamResult {
+    text: String,
+    bytes: usize,
+    capped: bool,
+}
+
+impl BoundedStream {
+    fn push(&mut self, chunk: &[u8]) -> Result<(), ToolError> {
+        self.total_bytes = self
+            .total_bytes
+            .checked_add(chunk.len())
+            .ok_or_else(|| ToolError::new("output byte count overflow"))?;
+        let remaining = STREAM_HARD_CAP_BYTES.saturating_sub(self.buf.len());
+        if chunk.len() > remaining {
+            self.buf.extend_from_slice(&chunk[..remaining]);
+            self.capped = true;
+        } else {
+            self.buf.extend_from_slice(chunk);
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> StreamResult {
+        let mut raw = self.buf.as_slice();
+        if self.capped
+            && let Err(err) = std::str::from_utf8(raw)
+            && err.error_len().is_none()
+        {
+            raw = &raw[..err.valid_up_to()];
+        }
+        let mut text = String::from_utf8_lossy(raw).into_owned();
+        if self.capped {
+            text.push_str(&format!(
+                "\n[stream capped at 16 MiB ({} total bytes)]",
+                self.total_bytes
+            ));
+        }
+        StreamResult {
+            text,
+            bytes: self.total_bytes,
+            capped: self.capped,
+        }
+    }
+}
+
 /// Executes local bash commands, awaiting process-group and pipe cleanup.
 #[derive(Debug, Clone)]
 pub struct BashTool {
     cwd: PathBuf,
-    max_output_bytes: usize,
     timeout: Duration,
     sandbox: Option<(SandboxProfile, Arc<dyn SandboxRuntime>)>,
 }
+
 impl BashTool {
-    /// Sets cwd, combined stdout/stderr preview bytes and maximum command time.
-    /// cwd does not sandbox commands; each output stream receives half the budget.
-    pub fn new(cwd: PathBuf, max_output_bytes: usize, timeout: Duration) -> Self {
+    /// Sets cwd and maximum command execution time.
+    #[must_use]
+    pub fn new(cwd: PathBuf, timeout: Duration) -> Self {
         Self {
             cwd,
-            max_output_bytes,
             timeout,
             sandbox: None,
         }
     }
 
     /// Creates a [`BashTool`] executing commands through an OS [`SandboxRuntime`] under `profile`.
+    #[must_use]
     pub fn with_sandbox(
         cwd: PathBuf,
-        max_output_bytes: usize,
         timeout: Duration,
         profile: SandboxProfile,
         runtime: Arc<dyn SandboxRuntime>,
     ) -> Self {
         Self {
             cwd,
-            max_output_bytes,
             timeout,
             sandbox: Some((profile, runtime)),
         }
     }
 }
+
 impl Tool for BashTool {
     type Params = BashParams;
     fn name(&self) -> &str {
         "bash"
     }
     fn description(&self) -> &str {
-        "Run bash in session cwd with inherited environment. Returns stdout, stderr, exit code, timeout/cancellation, and full output artifacts when truncated. timeout_seconds can shorten the session limit."
+        "Run bash in session cwd with inherited environment. Returns stdout, stderr, exit code, and timeout/cancellation status. timeout_seconds can shorten the session limit."
     }
     fn execution_mode(&self) -> Option<ToolExecutionMode> {
         Some(ToolExecutionMode::Sequential)
@@ -149,18 +203,8 @@ impl Tool for BashTool {
                             kill_pid(pid).await?;
                             status
                         },
-                        capture(
-                            stdout,
-                            self.max_output_bytes / 2,
-                            "stdout",
-                            cx.on_update.clone()
-                        ),
-                        capture(
-                            stderr,
-                            self.max_output_bytes / 2,
-                            "stderr",
-                            cx.on_update.clone()
-                        ),
+                        capture(stdout, "stdout", cx.on_update.clone()),
+                        capture(stderr, "stderr", cx.on_update.clone()),
                     )
                 };
                 tokio::pin!(execution);
@@ -193,17 +237,17 @@ impl Tool for BashTool {
                 content: format!(
                     "bash {state}; exit code: {:?}\nstdout:\n{}\nstderr:\n{}",
                     status.code(),
-                    stdout.display(),
-                    stderr.display()
+                    stdout.text,
+                    stderr.text
                 ),
                 details: Some(json!({
                     "exit_code": status.code(),
                     "cancelled": cancelled,
                     "timed_out": timed_out,
-                    "stdout_bytes": stdout.bytes(),
-                    "stderr_bytes": stderr.bytes(),
-                    "stdout_artifact": stdout.artifact(),
-                    "stderr_artifact": stderr.artifact(),
+                    "stdout_bytes": stdout.bytes,
+                    "stderr_bytes": stderr.bytes,
+                    "stdout_capped": stdout.capped,
+                    "stderr_capped": stderr.capped,
                 })),
                 is_error: cancelled || timed_out || !status.success(),
                 terminate: false,
@@ -224,7 +268,7 @@ impl BashTool {
     ) -> Result<AgentToolResult, ToolError> {
         let spec = ShellExecSpec::new(command, &self.cwd)
             .with_timeout(timeout)
-            .with_max_output_bytes(self.max_output_bytes);
+            .with_stream_cap_bytes(STREAM_HARD_CAP_BYTES);
 
         let exec_outcome = tokio::select! {
             res = runtime.execute(&spec, profile) => Some(res),
@@ -240,8 +284,8 @@ impl BashTool {
                     "timed_out": false,
                     "stdout_bytes": 0,
                     "stderr_bytes": 0,
-                    "stdout_artifact": null,
-                    "stderr_artifact": null,
+                    "stdout_capped": false,
+                    "stderr_capped": false,
                     "sandbox_violation": null,
                 })),
                 is_error: true,
@@ -250,11 +294,10 @@ impl BashTool {
         };
 
         let output = exec_res.map_err(|err| ToolError::new(format!("sandboxed bash: {err}")))?;
-        let per_stream_limit = self.max_output_bytes / 2;
 
-        let mut stdout_cap = OutputCapture::new(per_stream_limit);
+        let mut stdout_cap = BoundedStream::default();
         if !output.stdout.is_empty() {
-            stdout_cap.push(&output.stdout).await?;
+            stdout_cap.push(&output.stdout)?;
             if let Some(sink) = on_update {
                 let _ = sink
                     .send(json!({
@@ -264,11 +307,11 @@ impl BashTool {
                     .await;
             }
         }
-        let stdout = stdout_cap.finish().await?;
+        let stdout = stdout_cap.finish();
 
-        let mut stderr_cap = OutputCapture::new(per_stream_limit);
+        let mut stderr_cap = BoundedStream::default();
         if !output.stderr.is_empty() {
-            stderr_cap.push(&output.stderr).await?;
+            stderr_cap.push(&output.stderr)?;
             if let Some(sink) = on_update {
                 let _ = sink
                     .send(json!({
@@ -278,7 +321,7 @@ impl BashTool {
                     .await;
             }
         }
-        let stderr = stderr_cap.finish().await?;
+        let stderr = stderr_cap.finish();
 
         let state = if output.cancelled {
             "cancelled"
@@ -296,18 +339,16 @@ impl BashTool {
         Ok(AgentToolResult {
             content: format!(
                 "bash {state}; exit code: {:?}\nstdout:\n{}\nstderr:\n{}",
-                exit_code_opt,
-                stdout.display(),
-                stderr.display()
+                exit_code_opt, stdout.text, stderr.text
             ),
             details: Some(json!({
                 "exit_code": exit_code_opt,
                 "cancelled": output.cancelled,
                 "timed_out": output.timed_out,
-                "stdout_bytes": stdout.bytes(),
-                "stderr_bytes": stderr.bytes(),
-                "stdout_artifact": stdout.artifact(),
-                "stderr_artifact": stderr.artifact(),
+                "stdout_bytes": stdout.bytes,
+                "stderr_bytes": stderr.bytes,
+                "stdout_capped": stdout.capped,
+                "stderr_capped": stderr.capped,
                 "sandbox_violation": output.violation,
             })),
             is_error: output.cancelled || output.timed_out || output.exit_code != 0,
@@ -318,11 +359,10 @@ impl BashTool {
 
 async fn capture(
     mut reader: impl AsyncRead + Unpin,
-    limit: usize,
     stream: &str,
     updates: ToolUpdateSink,
-) -> Result<CapturedOutput, ToolError> {
-    let mut output = OutputCapture::new(limit);
+) -> Result<StreamResult, ToolError> {
+    let mut output = BoundedStream::default();
     let mut buffer = [0; 8192];
     loop {
         let count = reader
@@ -332,13 +372,13 @@ async fn capture(
         if count == 0 {
             break;
         }
-        output.push(&buffer[..count]).await?;
+        output.push(&buffer[..count])?;
         // Display delivery is best-effort and never controls process cleanup.
         let _ = updates
             .send(json!({"stream":stream,"text":String::from_utf8_lossy(&buffer[..count])}))
             .await;
     }
-    output.finish().await
+    Ok(output.finish())
 }
 
 async fn kill_pid(pid: u32) -> Result<(), ToolError> {
@@ -411,7 +451,6 @@ mod tests {
         let runtime: Arc<dyn SandboxRuntime> = Arc::new(ViolationStubRuntime);
         let tool = BashTool::with_sandbox(
             dir.path().to_path_buf(),
-            16 * 1024,
             Duration::from_secs(10),
             profile.clone(),
             Arc::clone(&runtime),

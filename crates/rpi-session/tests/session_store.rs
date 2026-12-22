@@ -9,15 +9,15 @@ use rpi_protocol::{
     Usage,
 };
 use rpi_session::{
-    ArchiveUpdate, ArtifactStore, AssistantBlock, AssistantNode, CompactionNode,
-    ContextPrunedEvent, CreateSessionOptions, EnvironmentSnapshot, ExportOptions, ForkOptions,
-    FrozenEnvironment, HistoryNode, ItemQuery, LiveSessionOverlay, LogEvent, ModelOrigin,
-    ModelWindowSnapshot, NodeKind, OfflineMetadataPatch, PermissionDecidedEvent, PruneReason,
-    PruneTarget, RecordedToolCall, RunAcceptedEvent, RuntimeEnvSnapshot, SCHEMA_VERSION,
-    SessionListQuery, SessionLog, SessionMetadataPatch, SessionStore, StepCompletedEvent,
-    StoreError, StoredPart, TitleUpdate, ToolResultNode, UserNode, WorkingSet,
-    detect_workspace_identity, fresh_approval_id, fresh_session_id, item_id_for_number,
-    run_id_for_number,
+    ArchiveUpdate, ArtifactStore, AssistantBlock, AssistantNode, BudgetSource, CompactionNode,
+    ContextPrunedEvent, ContextTokenBreakdown, CreateSessionOptions, DiscoveredInstruction,
+    EnvironmentSnapshot, ExportOptions, ForkOptions, FrozenEnvironment, HistoryNode, ItemQuery,
+    LastStepTelemetry, LiveSessionOverlay, LogEvent, ModelOrigin, ModelWindowSnapshot, NodeKind,
+    OfflineMetadataPatch, PermissionDecidedEvent, PruneReason, PruneTarget, RecordedToolCall,
+    RunAcceptedEvent, RuntimeEnvSnapshot, SCHEMA_VERSION, SessionListQuery, SessionLog,
+    SessionMetadataPatch, SessionStore, StepCompletedEvent, StepContextSummary, StoreError,
+    StoredPart, TitleUpdate, ToolResultNode, UserNode, WorkingSet, detect_workspace_identity,
+    fresh_approval_id, fresh_session_id, item_id_for_number, run_id_for_number,
 };
 use serde_json::json;
 use std::{
@@ -188,8 +188,8 @@ fn draft_lazy_materialization_leaves_zero_residue_until_substantive_event() {
         .commit(LogEvent::EnvironmentSnapshot(EnvironmentSnapshot {
             model: ModelWindowSnapshot {
                 id: "anthropic/claude-sonnet-4-5".into(),
-                context_window: 200_000,
-                max_output_tokens: 8192,
+                context_window: Some(200_000),
+                max_output_tokens: Some(8192),
             },
             runtime: RuntimeEnvSnapshot {
                 os: "macOS".into(),
@@ -218,8 +218,8 @@ fn draft_lazy_materialization_leaves_zero_residue_until_substantive_event() {
         .commit(LogEvent::EnvironmentSnapshot(EnvironmentSnapshot {
             model: ModelWindowSnapshot {
                 id: "anthropic/claude-sonnet-4-5".into(),
-                context_window: 200_000,
-                max_output_tokens: 8192,
+                context_window: Some(200_000),
+                max_output_tokens: Some(8192),
             },
             runtime: RuntimeEnvSnapshot {
                 os: "macOS".into(),
@@ -967,5 +967,424 @@ fn unsupported_schema_v3_rejected_and_git_project_aggregation_prefix_gc_export_r
         LiveSessionOverlay::persisted(rpi_protocol::SessionStatus::Idle),
         std::mem::size_of::<PermissionDecidedEvent>(),
         std::mem::size_of::<RecordedToolCall>(),
+    );
+}
+
+#[test]
+fn window_baseline_env_tracks_compactions_model_switches_multi_branch_checkout_and_dual_env_fork() {
+    let tmp = TempDir::new().unwrap();
+    let store_root = tmp.path().join("sessions");
+    let workspace = tmp.path().join("proj");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let mut log =
+        SessionLog::create_persisted(&store_root, default_create_opts(&workspace)).unwrap();
+    let source_id = log.state().session_id().clone();
+
+    let make_env = |log: &SessionLog,
+                    prompt: &str,
+                    model_id: &str,
+                    window: Option<u64>,
+                    branch: &str|
+     -> EnvironmentSnapshot {
+        let frozen = FrozenEnvironment {
+            base_system_prompt: prompt.into(),
+            instructions: Vec::new(),
+            skills: Vec::new(),
+            tools: Vec::new(),
+        };
+        let art = log.artifacts().write_json(&frozen).unwrap();
+        EnvironmentSnapshot {
+            model: ModelWindowSnapshot {
+                id: model_id.into(),
+                context_window: window,
+                max_output_tokens: window.map(|_| 8192),
+            },
+            runtime: RuntimeEnvSnapshot {
+                os: "macOS".into(),
+                shell: "/bin/zsh".into(),
+                permission_mode: "auto".into(),
+                sandbox: "workspace-write".into(),
+                git_branch: Some(branch.into()),
+            },
+            snapshot_artifact_id: art.id,
+            instruction_count: 0,
+            skill_count: 0,
+            tool_count: 0,
+        }
+    };
+
+    // 1. Initial environment snapshot env_1
+    let env_1 = make_env(
+        &log,
+        "env-1",
+        "anthropic/claude-sonnet-4-5",
+        Some(200_000),
+        "main",
+    );
+    log.commit(LogEvent::EnvironmentSnapshot(env_1.clone()))
+        .unwrap();
+    assert_eq!(log.state().window_baseline_env(), Some(&env_1));
+    assert_eq!(log.state().latest_environment_snapshot(), Some(&env_1));
+
+    let (_r1, u1, a1) = commit_simple_exchange(&mut log, "First prompt", "First answer");
+    assert_eq!(log.state().window_baseline_env(), Some(&env_1));
+
+    // 2. Switch model before any compaction (env_2 with unknown window None):
+    //    window_baseline_env MUST stay env_1 while latest_environment_snapshot becomes env_2!
+    let env_2 = make_env(&log, "env-2", "local/unknown-window", None, "feat/ctx");
+    log.commit(LogEvent::EnvironmentSnapshot(env_2.clone()))
+        .unwrap();
+    assert_eq!(log.state().window_baseline_env(), Some(&env_1));
+    assert_eq!(log.state().latest_environment_snapshot(), Some(&env_2));
+
+    // Commit a second run with a ToolResult carrying DiscoveredInstruction.artifact_id
+    let now = Timestamp::now_utc();
+    let r2 = log.state().next_run_id();
+    let accept_r2 = log
+        .commit(LogEvent::RunAccepted(RunAcceptedEvent {
+            run_id: r2.clone(),
+            parts: vec![StoredPart::Text {
+                text: "Read nested module".into(),
+            }],
+            max_steps: 4,
+            created_at: now.clone(),
+        }))
+        .unwrap();
+    // Verify unconsumed_input lookup before materialization
+    let accept_input_id = accept_r2.record_seq.to_string();
+    assert_eq!(
+        log.state()
+            .unconsumed_input(&accept_input_id)
+            .unwrap()
+            .run_id,
+        r2
+    );
+    log.commit(LogEvent::RunStarted {
+        run_id: r2.clone(),
+        started_at: now.clone(),
+    })
+    .unwrap();
+    let u2 = item_id_for_number(log.state().next_item_num());
+    log.commit(LogEvent::HistoryNode {
+        node: HistoryNode {
+            id: u2.clone(),
+            parent_id: Some(a1.clone()),
+            run_id: Some(r2.clone()),
+            step_index: Some(1),
+            created_at: now.clone(),
+            kind: NodeKind::User(UserNode {
+                delivery: InputDelivery::Prompt,
+                input_id: Some(accept_input_id.clone()),
+                parts: vec![StoredPart::Text {
+                    text: "Read nested module".into(),
+                }],
+                skill: None,
+                env_delta: None,
+            }),
+        },
+    })
+    .unwrap();
+    // Once materialized into a UserNode, unconsumed_input returns None!
+    assert!(log.state().unconsumed_input(&accept_input_id).is_none());
+
+    log.commit(LogEvent::StepStarted {
+        run_id: r2.clone(),
+        step_index: 1,
+        model_id: "local/unknown-window".into(),
+        started_at: now.clone(),
+    })
+    .unwrap();
+    let a2 = item_id_for_number(log.state().next_item_num());
+    log.commit(LogEvent::HistoryNode {
+        node: HistoryNode {
+            id: a2.clone(),
+            parent_id: Some(u2.clone()),
+            run_id: Some(r2.clone()),
+            step_index: Some(1),
+            created_at: now.clone(),
+            kind: NodeKind::Assistant(AssistantNode {
+                origin: ModelOrigin {
+                    provider: "local".into(),
+                    api: "openai-chat".into(),
+                    model: "unknown-window".into(),
+                    endpoint: None,
+                },
+                content: vec![AssistantBlock::ToolCall {
+                    id: "call_nested".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "crates/sub/lib.rs"}),
+                }],
+                tool_origins: BTreeMap::from([("call_nested".into(), ToolOrigin::Builtin)]),
+                item_ids: vec![a2.clone()],
+            }),
+        },
+    })
+    .unwrap();
+
+    let nested_agents_art = log
+        .artifacts()
+        .write_text("# Subdirectory AGENTS.md\nAlways run local checks.")
+        .unwrap();
+    let tr2 = item_id_for_number(log.state().next_item_num());
+    log.commit(LogEvent::HistoryNode {
+        node: HistoryNode {
+            id: tr2.clone(),
+            parent_id: Some(a2.clone()),
+            run_id: Some(r2.clone()),
+            step_index: Some(1),
+            created_at: now.clone(),
+            kind: NodeKind::ToolResult(ToolResultNode {
+                call_id: "call_nested".into(),
+                tool_name: "read".into(),
+                origin: ToolOrigin::Builtin,
+                content: "pub fn helper() {}".into(),
+                is_error: false,
+                truncated: false,
+                artifact_id: None,
+                original_bytes: Some(18),
+                original_lines: Some(1),
+                target_path: Some("crates/sub/lib.rs".into()),
+                details: None,
+                approval_id: None,
+                approval_outcome: None,
+                discovered_instructions: vec![DiscoveredInstruction {
+                    path: "crates/sub/AGENTS.md".into(),
+                    sha256: "abc123".into(),
+                    artifact_id: nested_agents_art.id.clone(),
+                }],
+            }),
+        },
+    })
+    .unwrap();
+    let step_ctx = StepContextSummary {
+        prefix_hash: "sha256:11223344".into(),
+        budget_source: BudgetSource::Estimated,
+        input_tokens: 450,
+        breakdown: ContextTokenBreakdown {
+            system: 150,
+            tools: 200,
+            history: 100,
+        },
+        pruned_count: 0,
+        thinking_stripped_count: 0,
+    };
+    let step_usage = Usage {
+        input_tokens: Some(460),
+        output_tokens: Some(30),
+        cache_read_tokens: Some(300),
+        cache_write_tokens: None,
+        reasoning_tokens: None,
+        total_tokens: Some(490),
+    };
+    let step_receipt = log
+        .commit(LogEvent::StepCompleted(StepCompletedEvent {
+            summary: StepSummary {
+                step_index: 1,
+                run_id: r2.clone(),
+                session_id: source_id.clone(),
+                status: StepStatus::Completed,
+                model_id: "local/unknown-window".into(),
+                usage: step_usage,
+                finish_reason: Some(StepFinishReason::ToolCalls),
+                item_ids: vec![a2.clone()],
+                retry_count: 0,
+                started_at: now.clone(),
+                completed_at: None, // verifies fallback to commit timestamp
+            },
+            head_before: None, // verifies None head_before is preserved verbatim
+            context: Some(step_ctx.clone()),
+        }))
+        .unwrap();
+    assert_eq!(
+        log.state().last_step_telemetry(),
+        Some(&LastStepTelemetry {
+            head_before: None,
+            model_id: "local/unknown-window".into(),
+            usage: step_usage,
+            completed_at: step_receipt.timestamp.clone(),
+            context: Some(step_ctx),
+            record_seq: step_receipt.record_seq,
+        })
+    );
+    assert!(
+        !log.state()
+            .has_context_invalidation_after(step_receipt.record_seq)
+    );
+
+    log.commit(LogEvent::RunSettled {
+        run: Run {
+            id: r2,
+            session_id: source_id.clone(),
+            status: RunStatus::Completed,
+            max_steps: 4,
+            step_count: 1,
+            current_step_index: None,
+            required_action: None,
+            output_text: None,
+            incomplete_details: None,
+            error: None,
+            usage: step_usage,
+            created_at: now.clone(),
+            started_at: Some(now.clone()),
+            completed_at: Some(now.clone()),
+        },
+    })
+    .unwrap();
+    assert!(
+        !log.state()
+            .has_context_invalidation_after(step_receipt.record_seq)
+    );
+
+    let store = SessionStore::new(&store_root);
+
+    // Fork BEFORE compaction: baseline is env_1, latest is env_2, and DiscoveredInstruction artifact is preserved!
+    let pre_compact_fork = store
+        .fork(
+            &source_id,
+            ForkOptions {
+                from_item_id: None,
+                title: Some("Pre-compact fork".into()),
+                metadata: None,
+            },
+        )
+        .unwrap();
+    let pre_fork_state = store.read_state(&pre_compact_fork.id).unwrap();
+    assert_eq!(pre_fork_state.window_baseline_env(), Some(&env_1));
+    assert_eq!(pre_fork_state.latest_environment_snapshot(), Some(&env_2));
+
+    // 3. Commit CompactionNode comp_1 while env_2 is active -> invalidates step anchor & advances baseline to env_2!
+    let comp_1 = item_id_for_number(log.state().next_item_num());
+    log.commit(LogEvent::HistoryNode {
+        node: HistoryNode {
+            id: comp_1.clone(),
+            parent_id: Some(tr2.clone()),
+            run_id: None,
+            step_index: None,
+            created_at: now.clone(),
+            kind: NodeKind::Compaction(CompactionNode {
+                trigger: ContextTrigger::Auto,
+                is_split_run: false,
+                summarized_through: a1.clone(),
+                retained_from: u2.clone(),
+                summary: "Summary under env_2".into(),
+                working_set: WorkingSet {
+                    nested_instructions: vec!["crates/sub/AGENTS.md".into()],
+                    ..WorkingSet::default()
+                },
+                focus_instructions: None,
+                tokens_before: Some(5000),
+                tokens_after: Some(1200),
+            }),
+        },
+    })
+    .unwrap();
+    assert!(
+        log.state()
+            .has_context_invalidation_after(step_receipt.record_seq)
+    );
+    assert_eq!(log.state().window_baseline_env(), Some(&env_2));
+
+    // 4. Switch model AGAIN after compaction (env_3):
+    //    window_baseline_env MUST remain env_2 (frozen at comp_1), while latest becomes env_3!
+    let env_3 = make_env(&log, "env-3", "openai/gpt-5", Some(400_000), "feat/ctx-v2");
+    log.commit(LogEvent::EnvironmentSnapshot(env_3.clone()))
+        .unwrap();
+    assert_eq!(log.state().window_baseline_env(), Some(&env_2));
+    assert_eq!(log.state().latest_environment_snapshot(), Some(&env_3));
+
+    // Fork AFTER compaction & post-compaction model switch: child must preserve baseline=env_2 AND latest=env_3!
+    let post_compact_fork = store
+        .fork(
+            &source_id,
+            ForkOptions {
+                from_item_id: None,
+                title: Some("Post-compact fork".into()),
+                metadata: None,
+            },
+        )
+        .unwrap();
+
+    // 5. Multi-branch checkout: rewind to a1 (before comp_1) -> baseline reverts to env_1!
+    let seq_before_checkout = log.state().record_seq();
+    log.commit(LogEvent::BranchSelected {
+        head_node_id: Some(a1.clone()),
+    })
+    .unwrap();
+    assert!(
+        log.state()
+            .has_context_invalidation_after(seq_before_checkout)
+    );
+    assert_eq!(log.state().window_baseline_env(), Some(&env_1));
+    assert_eq!(log.state().latest_environment_snapshot(), Some(&env_3));
+    assert_eq!(
+        log.state().window_baseline_env_at(Some(&comp_1)),
+        Some(&env_2)
+    );
+    assert_eq!(log.state().window_baseline_env_at(Some(&u1)), Some(&env_1));
+
+    // Build a second branch off a1 and compact it under env_3, then switch to env_4:
+    let (_r3, _u3, a3) = commit_simple_exchange(&mut log, "Branch B prompt", "Branch B answer");
+    let comp_2 = item_id_for_number(log.state().next_item_num());
+    log.commit(LogEvent::HistoryNode {
+        node: HistoryNode {
+            id: comp_2.clone(),
+            parent_id: Some(a3),
+            run_id: None,
+            step_index: None,
+            created_at: Timestamp::now_utc(),
+            kind: NodeKind::Compaction(CompactionNode {
+                trigger: ContextTrigger::Manual,
+                is_split_run: false,
+                summarized_through: a1.clone(),
+                retained_from: _u3,
+                summary: "Summary on branch B under env_3".into(),
+                working_set: WorkingSet::default(),
+                focus_instructions: None,
+                tokens_before: None,
+                tokens_after: None,
+            }),
+        },
+    })
+    .unwrap();
+    let env_4 = make_env(
+        &log,
+        "env-4",
+        "anthropic/claude-opus-4-5",
+        Some(200_000),
+        "release",
+    );
+    log.commit(LogEvent::EnvironmentSnapshot(env_4.clone()))
+        .unwrap();
+    assert_eq!(log.state().window_baseline_env(), Some(&env_3));
+    assert_eq!(log.state().latest_environment_snapshot(), Some(&env_4));
+
+    // Checkout back to comp_1 branch -> baseline deterministically returns to env_2!
+    log.commit(LogEvent::BranchSelected {
+        head_node_id: Some(comp_1),
+    })
+    .unwrap();
+    assert_eq!(log.state().window_baseline_env(), Some(&env_2));
+
+    // Close and DELETE source session -> verify both forked sessions remain 100% self-contained!
+    log.close().unwrap();
+    store.delete(&source_id).unwrap();
+
+    let post_fork_state = store.read_state(&post_compact_fork.id).unwrap();
+    assert_eq!(post_fork_state.window_baseline_env(), Some(&env_2));
+    assert_eq!(post_fork_state.latest_environment_snapshot(), Some(&env_3));
+
+    // Verify all frozen env artifacts and nested DiscoveredInstruction artifact exist in forked child!
+    let post_arts = store.artifacts(&post_compact_fork.id);
+    let baseline_frozen: FrozenEnvironment =
+        post_arts.read_json(&env_2.snapshot_artifact_id).unwrap();
+    assert_eq!(baseline_frozen.base_system_prompt, "env-2");
+    let latest_frozen: FrozenEnvironment =
+        post_arts.read_json(&env_3.snapshot_artifact_id).unwrap();
+    assert_eq!(latest_frozen.base_system_prompt, "env-3");
+    let nested_lines = post_arts.read_lines(&nested_agents_art.id, 1, 10).unwrap();
+    assert_eq!(
+        nested_lines.lines,
+        vec!["# Subdirectory AGENTS.md", "Always run local checks."]
     );
 }

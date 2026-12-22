@@ -15,10 +15,11 @@ use rpi_protocol::{
     CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, DeleteSessionResponse,
     EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest, ExpandSkillResponse,
     ExportedSession, ForkSessionRequest, GcOptions, GcReport, HealthResponse, Item, ListPage,
-    ModelInfo, OpenSessionRequest, OpenSessionResponse, PublicConfig, ReadyResponse, RepairReport,
-    RepairTarget, ResolveSessionPrefixResponse, RevokeGrantResponse, Run, RunId, ServerInfo,
-    Session, SessionId, SessionPermissionsView, SessionResources, SessionTreeView, StartRunRequest,
-    StepSummary, UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    ModelInfo, OpenSessionRequest, OpenSessionResponse, PruneSessionRequest, PruneSessionResponse,
+    PublicConfig, ReadyResponse, RepairReport, RepairTarget, ResolveSessionPrefixResponse,
+    RevokeGrantResponse, Run, RunId, ServerInfo, Session, SessionContextView, SessionId,
+    SessionPermissionsView, SessionResources, SessionTreeView, StartRunRequest, StepSummary,
+    UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 use rpi_server::{ItemQuery, ListSessionsFilter, RunQuery, ServerCore, ServerError};
 use std::sync::Arc;
@@ -367,6 +368,31 @@ impl RpiClient for LocalClient {
                         limit: query.limit,
                     },
                 )
+                .await
+                .map_err(map_server_error)
+        })
+    }
+
+    fn get_session_context<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<SessionContextView, ClientError>> {
+        Box::pin(async move {
+            self.core
+                .get_session_context(session_id)
+                .await
+                .map_err(map_server_error)
+        })
+    }
+
+    fn prune_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        req: PruneSessionRequest,
+    ) -> BoxFuture<'a, Result<PruneSessionResponse, ClientError>> {
+        Box::pin(async move {
+            self.core
+                .prune_session(session_id, req)
                 .await
                 .map_err(map_server_error)
         })

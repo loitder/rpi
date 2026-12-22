@@ -1,9 +1,9 @@
 //! End-to-end coding, memory, display, failure and cooperative cleanup contracts.
 mod common;
-use common::Fixture;
-use rpi_agent::{AgentMessage, CancellationToken};
+use common::{Fixture, ToolResultEntry};
+use rpi_agent::CancellationToken;
 use rpi_ai::{
-    ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderOptions, StopReason,
+    ApiKind, Auth, BlockKind, Client, ContentDelta, Model, ProviderOptions, StopReason,
     api::scripted::{ScriptStep, ScriptedAdapter},
     stream::AdapterEvent,
 };
@@ -95,15 +95,8 @@ async fn session(
     )
 }
 
-fn results(session: &Fixture) -> Vec<&rpi_ai::ToolResultMessage> {
-    session
-        .history()
-        .iter()
-        .filter_map(|m| match m {
-            AgentMessage::Model(Message::ToolResult(result)) => Some(result),
-            _ => None,
-        })
-        .collect()
+fn results(session: &Fixture) -> Vec<ToolResultEntry> {
+    session.tool_results()
 }
 
 #[derive(Debug)]
@@ -237,8 +230,8 @@ async fn hook_replaced_parallel_tools_still_execute_serially_and_commit_raw_and_
         settlements,
         [
             ("1", false, "raw"),
-            ("1", true, "final"),
             ("2", false, "raw"),
+            ("1", true, "final"),
             ("2", true, "final")
         ]
     );
@@ -286,16 +279,29 @@ async fn coding_task_reads_edits_writes_and_runs_real_rust_tests_with_memory() {
         std::fs::read_to_string(cwd.join("lib.rs")).unwrap(),
         "pub fn value() -> u8 { 42 }\n"
     );
-    let prompt = adapter.requests()[0].context.system_prompt.clone().unwrap();
+    let system_prompt = adapter.requests()[0]
+        .context
+        .system
+        .iter()
+        .map(|block| block.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
     assert!(
-        prompt.find("Use focused changes.").unwrap() < prompt.find("Run the Rust tests.").unwrap()
+        system_prompt.find("Use focused changes.").unwrap()
+            < system_prompt.find("Run the Rust tests.").unwrap()
     );
+    let expected_agents_md = cwd
+        .canonicalize()
+        .unwrap()
+        .join("AGENTS.md")
+        .display()
+        .to_string();
     assert!(
         session
-            .prompt_snapshot()
-            .sources
+            .resources()
+            .instructions
             .iter()
-            .any(|s| s.path == cwd.canonicalize().unwrap().join("AGENTS.md"))
+            .any(|s| s == &expected_agents_md)
     );
     let mut tools = Vec::new();
     while let Ok(event) = events.try_recv() {
@@ -306,14 +312,17 @@ async fn coding_task_reads_edits_writes_and_runs_real_rust_tests_with_memory() {
         }
     }
     assert_eq!(tools, ["read", "edit", "write", "bash"]);
-    let old_length = session.history().len();
+    let old_length = session.items().len();
     let next = session
         .prompt(input("What is the value now?"), CancellationToken::new())
         .await
         .unwrap();
     assert_eq!(next.id.as_str(), "run_000002");
-    assert_eq!(session.history().len(), old_length + 2);
-    assert_eq!(adapter.requests()[2].context.messages.len(), old_length + 1);
+    assert_eq!(session.items().len(), old_length + 2);
+    assert_eq!(
+        adapter.requests()[2].context.messages.len(),
+        adapter.requests()[1].context.messages.len() + 2
+    );
     assert_eq!(session.last_run(), Some(&next));
 }
 
@@ -382,10 +391,10 @@ async fn file_ranges_unique_edit_and_tool_errors_preserve_original_data() {
 #[tokio::test]
 async fn truncated_file_and_shell_output_retain_full_artifacts() {
     let root = tempfile::tempdir().unwrap();
-    let content = "汉字".repeat(1000);
+    let content = "汉字\n".repeat(400);
     std::fs::write(root.path().join("large"), &content).unwrap();
     let mut settings = unrestricted_workspace(root.path());
-    settings.max_output_bytes = 256;
+    settings.context.tool_output_max_bytes = 512;
     let (mut session, _) = session(
         settings,
         vec![
@@ -397,34 +406,34 @@ async fn truncated_file_and_shell_output_retain_full_artifacts() {
         ],
     )
     .await;
-    let mut events = session.subscribe();
     session
         .prompt(input("large output"), CancellationToken::new())
         .await
         .unwrap();
+    let tool_results = results(&session);
+    assert_eq!(tool_results.len(), 2);
     assert!(
-        results(&session)
-            .iter()
-            .all(|r| r.content.contains("truncated"))
+        tool_results.iter().all(|r| r.content.contains("truncated")),
+        "{tool_results:?}"
     );
-    let mut artifact_count = 0;
-    while let Ok(event) = events.try_recv() {
-        if let ServerEventPayload::ItemCompleted { item, .. } = event
-            && let Item::ToolCall {
-                metadata: Some(details),
-                ..
-            } = *item
-        {
-            for key in ["artifact", "stdout_artifact", "stderr_artifact"] {
-                if let Some(path) = details.get(key).and_then(|value| value.as_str()) {
-                    assert_eq!(std::fs::read_to_string(path).unwrap(), content);
-                    std::fs::remove_file(path).unwrap();
-                    artifact_count += 1;
-                }
-            }
-        }
-    }
-    assert_eq!(artifact_count, 3);
+    assert!(
+        tool_results[0].artifact_id.is_none(),
+        "workspace read must not duplicate workspace files into ArtifactStore"
+    );
+    let bash_artifact = tool_results[1]
+        .artifact_id
+        .as_ref()
+        .expect("truncated bash output must store full output in ArtifactStore");
+    let stored = String::from_utf8(
+        session
+            .handle()
+            .read_artifact_bytes(bash_artifact)
+            .await
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    assert!(stored.contains(&content));
 }
 
 #[tokio::test]
@@ -480,7 +489,7 @@ async fn cancel_during_generation_does_not_commit_or_execute_draft_calls() {
     };
     let (result, _) = tokio::join!(run, cancel);
     assert_eq!(result.unwrap().status, RunStatus::Cancelled);
-    assert_eq!(session.history().len(), 1);
+    assert_eq!(session.items().len(), 1);
     assert!(!root.path().join("never").exists());
 }
 
@@ -502,7 +511,7 @@ async fn failed_generation_retains_diagnostic_draft_without_executing_calls() {
     };
     assert_eq!(source.partial().unwrap().blocks.len(), 1);
     assert_eq!(session.last_run().unwrap().status, RunStatus::Failed);
-    assert_eq!(session.history().len(), 1);
+    assert_eq!(session.items().len(), 1);
     assert!(!root.path().join("never").exists());
 }
 
@@ -525,7 +534,7 @@ async fn truncated_answer_is_incomplete_while_filtered_and_empty_fail_with_histo
             IncompleteReason::MaxTokens
         );
         assert_eq!(result.output_text.as_deref(), Some("partial answer"));
-        assert_eq!(session.history().len(), 2);
+        assert_eq!(session.items().len(), 2);
     }
     for (answer, reason) in [
         ("filtered answer", StopReason::ContentFilter),
@@ -548,7 +557,7 @@ async fn truncated_answer_is_incomplete_while_filtered_and_empty_fail_with_histo
         assert!(result.error.is_some());
         assert_eq!(result.output_text.as_deref().unwrap_or(""), answer);
         assert_eq!(
-            session.history().len(),
+            session.items().len(),
             2,
             "complete SDK messages remain in history"
         );
@@ -585,7 +594,7 @@ async fn independent_sessions_keep_their_cwd_and_history_separate() {
         std::fs::read_to_string(second.path().join("location")).unwrap(),
         second.path().canonicalize().unwrap().to_str().unwrap()
     );
-    assert_ne!(left.history().first(), right.history().first());
+    assert_ne!(left.items().first(), right.items().first());
 }
 
 #[cfg(unix)]
@@ -636,19 +645,18 @@ async fn cancellation_reaps_shell_and_children_and_pairs_unstarted_calls() {
     // Observe the would-be side effect after its scheduled time.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert!(!root.path().join("leaked").exists());
-    let mut calls = Vec::new();
-    for message in session.history() {
-        if let AgentMessage::Model(Message::Assistant(assistant)) = message {
-            for content in &assistant.content {
-                if let rpi_ai::AssistantContent::ToolCall(call) = content {
-                    calls.push(call.id.as_str());
-                }
-            }
-        }
-    }
+    let calls: Vec<_> = session
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            Item::ToolCall { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let settled = results(&session);
     assert_eq!(
         calls,
-        results(&session)
+        settled
             .iter()
             .map(|r| r.tool_call_id.as_str())
             .collect::<Vec<_>>()

@@ -30,19 +30,19 @@ pub struct FindParams {
 #[derive(Debug, Clone)]
 pub struct FindTool {
     cwd: PathBuf,
-    max_output_bytes: usize,
     executable: PathBuf,
 }
 impl FindTool {
-    /// Uses fd from PATH and a byte budget for complete result rows.
-    pub fn new(cwd: PathBuf, max_output_bytes: usize) -> Self {
+    /// Uses fd from PATH in `cwd`.
+    #[must_use]
+    pub fn new(cwd: PathBuf) -> Self {
         Self {
             cwd,
-            max_output_bytes,
             executable: "fd".into(),
         }
     }
     /// Selects a managed fd executable; use an absolute path for external installs.
+    #[must_use]
     pub fn with_executable(mut self, executable: PathBuf) -> Self {
         self.executable = executable;
         self
@@ -118,7 +118,7 @@ impl Tool for FindTool {
             ]);
             let mut count = 0_u64;
             let mut more = false;
-            let mut rows = Rows::new(self.max_output_bytes);
+            let mut rows = Rows::new();
             let command = SearchCommand {
                 executable: self.executable.clone(),
                 cwd: root.clone(),

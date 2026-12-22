@@ -50,7 +50,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         model,
     };
     let view = transform_messages(&history, &target)?;
-    assert_eq!(view, transform_messages(&view, &target)?);
-    println!("{}", serde_json::to_string_pretty(&view)?);
+    let second = transform_messages(&view.messages, &target)?;
+    assert_eq!(view.messages, second.messages);
+    assert_eq!(second.report.remapped_call_ids, 0);
+    assert_eq!(second.report.thinking_stripped_count, 0);
+    println!("{}", serde_json::to_string_pretty(&view.messages)?);
     Ok(())
 }

@@ -542,9 +542,20 @@ impl App {
                 }
                 self.spawn_resync(id, ResyncKind::HistoryOnly);
             }
-            Ok(Outcome::Compacted { item, response }) => {
-                for line in output::format_command_outcome(&Outcome::Compacted { item, response })?
-                {
+            Ok(Outcome::Pruned(resp)) => {
+                let pruned_any = resp.pruned_count > 0;
+                for line in output::format_command_outcome(&Outcome::Pruned(resp))? {
+                    if let Some(state) = self.states.get_mut(&id) {
+                        state.set_toast(line.clone());
+                    }
+                    self.notice(&id, &line);
+                }
+                if pruned_any {
+                    self.spawn_resync(id, ResyncKind::HistoryOnly);
+                }
+            }
+            Ok(Outcome::Compacted(resp)) => {
+                for line in output::format_command_outcome(&Outcome::Compacted(resp))? {
                     self.notice(&id, &line);
                 }
                 self.spawn_resync(id, ResyncKind::HistoryOnly);
@@ -717,6 +728,24 @@ impl App {
             }
             ServerEventPayload::ItemDelta { .. } | ServerEventPayload::StepRetrying { .. } => {
                 state.transcript.event(&event, &state.session, &state.items);
+            }
+            ServerEventPayload::ContextPruned {
+                trigger,
+                pruned_count,
+                saved_tokens,
+                ..
+            } => {
+                state.session.record_seq = state.session.record_seq.max(event.record_seq);
+                if *pruned_count > 0 {
+                    if *trigger == rpi_protocol::ContextTrigger::Auto {
+                        state.set_toast(format!(
+                            "Auto-pruned {pruned_count} tool output(s) (-{saved_tokens} tok)"
+                        ));
+                    }
+                    if state.session.active_run_id.is_none() {
+                        resync_kind = Some(ResyncKind::HistoryOnly);
+                    }
+                }
             }
             ServerEventPayload::ApprovalRequested { approval } => {
                 state.session.status = SessionStatus::RequiresAction;

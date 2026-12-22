@@ -7,7 +7,7 @@ use rpi_agent::{
     EventSink, ExecutionCommitError, ExecutionFact, ExecutionSink, HookError, LoopOutcome,
     RegisteredTool, RequestContext, RequestUpdate, SubscriberError, Tool, ToolContext, ToolError,
 };
-use rpi_ai::StopReason;
+use rpi_ai::{CacheHints, StopReason, SystemBlock};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
@@ -22,7 +22,7 @@ use std::{
 #[derive(Debug, Default)]
 struct Preparation {
     calls: AtomicUsize,
-    max_tokens: Option<u32>,
+    max_tokens: Option<u64>,
 }
 impl AgentHooks for Preparation {
     fn prepare_request(
@@ -287,7 +287,12 @@ async fn options_register_typed_and_dynamic_tools_and_reject_duplicates_at_const
         },
     );
     let mut agent = Agent::new(AgentOptions {
-        system_prompt: Some(("configured").into()),
+        system: vec![SystemBlock::new("configured").with_cache_breakpoint(true)],
+        cache: CacheHints {
+            cache_breakpoints: true,
+            prompt_cache_key: Some("rpi:test".into()),
+            anthropic_context_editing: None,
+        },
         tools: vec![
             RegisteredTool::new(TypedEcho),
             RegisteredTool::from(dynamic),
@@ -302,8 +307,16 @@ async fn options_register_typed_and_dynamic_tools_and_reject_duplicates_at_const
     assert_eq!(results[0].content, "first");
     assert_eq!(results[1].content, "second");
     assert_eq!(
-        adapter.requests()[0].context.system_prompt.as_deref(),
-        Some("configured")
+        adapter.requests()[0].context.system,
+        vec![SystemBlock::new("configured").with_cache_breakpoint(true)]
+    );
+    assert_eq!(
+        adapter.requests()[0]
+            .context
+            .cache
+            .prompt_cache_key
+            .as_deref(),
+        Some("rpi:test")
     );
 
     let (options, adapter) = setup(vec![]);
@@ -330,9 +343,9 @@ async fn options_register_typed_and_dynamic_tools_and_reject_duplicates_at_const
 
 #[tokio::test]
 async fn replacing_context_synchronizes_the_next_request_without_reemitting_old_history() {
-    let (options, adapter) = setup(vec![text("first"), text("second")]);
+    let (options, adapter) = setup(vec![text("first"), text("second"), text("third")]);
     let mut agent = Agent::new(AgentOptions {
-        system_prompt: Some(("old").into()),
+        system: vec![SystemBlock::new("old")],
         ..options
     })
     .unwrap();
@@ -340,7 +353,15 @@ async fn replacing_context_synchronizes_the_next_request_without_reemitting_old_
     agent
         .replace_context(
             AgentContext::new()
-                .with_system_prompt("new")
+                .with_system(vec![
+                    SystemBlock::new("base"),
+                    SystemBlock::new("skills").with_cache_breakpoint(true),
+                ])
+                .with_cache_hints(CacheHints {
+                    cache_breakpoints: true,
+                    prompt_cache_key: Some("rpi:replaced".into()),
+                    anthropic_context_editing: None,
+                })
                 .with_messages(vec![user("restored")]),
         )
         .unwrap();
@@ -356,7 +377,17 @@ async fn replacing_context_synchronizes_the_next_request_without_reemitting_old_
         user_texts(&requests[1].context.messages),
         ["restored", "new question"]
     );
-    assert_eq!(requests[1].context.system_prompt.as_deref(), Some("new"));
+    assert_eq!(
+        requests[1].context.system,
+        vec![
+            SystemBlock::new("base"),
+            SystemBlock::new("skills").with_cache_breakpoint(true),
+        ]
+    );
+    assert_eq!(
+        requests[1].context.cache.prompt_cache_key.as_deref(),
+        Some("rpi:replaced")
+    );
     let restored = user("restored");
     assert!(
         recorder
@@ -367,6 +398,23 @@ async fn replacing_context_synchronizes_the_next_request_without_reemitting_old_
             .all(|(event, _)| !matches!(event,
                 AgentEvent::MessageEnd(message) if message == &restored
             ))
+    );
+
+    agent.set_system(vec![SystemBlock::new("mutated")]);
+    agent.set_cache_hints(CacheHints {
+        cache_breakpoints: false,
+        prompt_cache_key: Some("rpi:mutated".into()),
+        anthropic_context_editing: None,
+    });
+    agent.prompt("third question").await.unwrap();
+    let requests = adapter.requests();
+    assert_eq!(
+        requests[2].context.system,
+        vec![SystemBlock::new("mutated")]
+    );
+    assert_eq!(
+        requests[2].context.cache.prompt_cache_key.as_deref(),
+        Some("rpi:mutated")
     );
 }
 

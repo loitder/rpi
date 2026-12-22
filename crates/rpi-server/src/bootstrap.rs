@@ -10,7 +10,7 @@ use crate::{
         SessionsLifecycleConfig,
     },
     core::{
-        ServerCore,
+        ServerCore, context_options_from_config,
         models::{ModelProfile, ModelRegistry},
     },
     error::{ServerError, StartupError},
@@ -103,6 +103,7 @@ fn assemble_from_host_config_with_env(
         rules: host.host_rules(),
     };
     let host_skill_dirs = host.resolved_host_skill_directories();
+    let default_context = context_options_from_config(&host.resolved_context());
     let workspace_config = host.to_workspace_config(overrides.workspace_store_path.clone());
     let loaded_files: Vec<String> = host
         .loaded_files
@@ -337,8 +338,7 @@ fn assemble_from_host_config_with_env(
         }
         server_config.default_bash_timeout = Duration::from_secs(secs);
     }
-    server_config.default_context_budget = cfg.defaults.context_budget;
-    server_config.default_auto_compact = cfg.defaults.auto_compact.unwrap_or(false);
+    server_config.default_context = default_context;
     server_config.skill_directories = host_skill_dirs;
     server_config.idle_unload = IdleUnloadConfig {
         idle_timeout,

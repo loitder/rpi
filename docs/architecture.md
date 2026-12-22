@@ -30,6 +30,8 @@ RpiClient (统一客户端契约，纯 rpi-protocol + ClientEventStream)
 | **Run** | `RunId` (`run_*`) | 一次由用户输入触发的异步任务，含 1..N 个 `Step`，具备独立生命周期与 `maxSteps` 上限，可等待、协作取消或因审批挂起进入 `requires_action`。 |
 | **Step** | `stepIndex`（1-based） | `Run` 内部的一次「模型推理 + 该次触发的工具批次」迭代。承载单步精确 `Usage` 与步内瞬态重试（`step.retrying`，重试不消耗 `maxSteps`）。 |
 | **Item** | `ItemId` (`itm_*`) | 会话历史与实时事件流共用的最小展示单元：`user_message` / `assistant_message` / `reasoning` / `tool_call` / `compaction` / `custom`。 |
+| **Artifact** | `ArtifactId` (`art_*`) | 同会话 `ses_*/artifacts/` 下内容寻址的外置大工具输出、媒体或子目录规范文件，支持 `read("artifact://art_*")` 按行回读。 |
+| **SessionContextView** | `GET .../context` | 与模型实际送模请求 100% 同源的上下文窗口预算、缓存命中率、12 项分类 Token 拆解与活跃分支节点状态视图（在线活体与离线无锁共用）。 |
 | **ContentPart** | — | 多模态内容片段：`text` / `file` / `image` / `custom`。用户输入 `Input` 同时支持纯字符串与 `ContentPart[]`。 |
 | **Approval** | `ApprovalId` (`apr_*`) | 需外部确认的工具调用审批单，由 Session Owner 权威持久化与裁决，决策统一为 `allow_once` / `allow_session` / `deny` / `cancel_run`。 |
 | **Skill** | `name` + `SKILL.md` | 唯一的可发现工作流/知识扩展单元（`.agents/skills/<name>/SKILL.md`、`.rpi/skills/<name>/SKILL.md`），支持模型按需读取与服务端权威展开（`POST /v1/sessions/{sessionId}/skills/{name}/expand`）。 |
@@ -95,13 +97,13 @@ flowchart TB
 
 | Crate | 核心职责 | 核心接口与类型 | 使用文档 |
 | --- | --- | --- | --- |
-| `rpi-ai` | 单次模型请求（OpenAI Chat / Anthropic Messages）、有界 SSE 解析、Thinking 与 Usage 归一化、跨模型消息转换 | `Client`、`Model`、`ApiKind`、`RequestOptions`、`RequestControl`、`AssistantStream`、`Usage` | [rpi-ai README](../crates/rpi-ai/README.md) |
-| `rpi-protocol` | 全仓共享领域模型与线协议契约；零运行时/HTTP 依赖，可选 `openapi` feature | `Session`、`Run`、`StepSummary`、`Item`、`ApprovalRequest`、`SessionPermissionsView`、`ServerEvent`、`ListPage`、`ApiErrorBody` | [rpi-protocol README](../crates/rpi-protocol/README.md) |
-| `rpi-policy` | 纯内存权限策略与安全隔离内核（零 UI / 零 TOML）：规则编译、路径/Shell AST 解析、OS 沙箱与脱敏诊断 | `PolicySnapshot`、`DefaultActionNormalizer`、`DefaultPolicyEngine`、`SandboxRuntime`、`inspect_policy_snapshot` | [rpi-policy README](../crates/rpi-policy/README.md) |
-| `rpi-config` | 全仓唯一配置与本机状态组件：`RpiHome` 路径布局、宿主/项目双 Schema 解析、`${ENV_VAR}` 展开、脱敏视图与 `workspaces.toml` 原子存储 | `RpiHome`、`HostConfigFile`、`HostConfig`、`ProjectConfigFile`、`WorkspaceConfig`、`WorkspaceStore`、`RedactedConfigView`、`expand_env_vars` | [rpi-config README](../crates/rpi-config/README.md) |
-| `rpi-agent` | 内存态 `Run → Step` 四阶段循环、工具 Schema 校验与调度、Hooks、`steer`/`follow_up` 队列、提交屏障 | `Agent`、`AgentOptions`、`AgentLoopRequest`、`Tool`、`DynamicTool`、`AgentHooks`、`ExecutionSink`、`EventSink`、`AgentHandle` | [rpi-agent README](../crates/rpi-agent/README.md) |
-| `rpi-session` | 纯同步会话域与 Schema v4 目录存储（零 `tokio`）：`events.jsonl`、`meta.json` 加速索引、`ArtifactStore`、对话树、工作区身份识别、无锁 `SessionStore`（列举/前缀解析/`fork`/脱敏 `export`/`gc`/`repair`） | `SessionStore`、`SessionLog`、`ArtifactStore`、`SessionState`、`SessionTree`、`HistoryNode`、`detect_workspace_identity` | [会话管理设计](session-management/README.md) |
-| `rpi-harness` | 纯注入 `Runtime` 多会话宿主、Draft 延迟物化、上下文投影、权限审批屏障、`AGENTS.md` + `Skill`、内置与 MCP 工具 | `Runtime`、`SessionHandle`、`SessionOptions`、`OpenSessionOverrides`、`WorkspaceOptions`、`RulePersister`、`ApprovalChannel`、`Extension`、`Skill`、`McpConnection` | [rpi-harness README](../crates/rpi-harness/README.md) |
+| `rpi-ai` | 单次模型请求（OpenAI Chat / Anthropic Messages）、分段 `SystemBlock` + `CacheHints`、工具 Schema 键序规范化、有界 SSE 解析、Thinking 与 Usage 归一化、幂等跨模型消息转换 | `Client`、`Model`、`ApiKind`、`Context`、`SystemBlock`、`CacheHints`、`TransformedMessages`、`RequestOptions`、`AssistantStream`、`Usage` | [rpi-ai README](../crates/rpi-ai/README.md) |
+| `rpi-protocol` | 全仓共享领域模型与线协议契约；零运行时/HTTP 依赖，可选 `openapi` feature | `Session`、`Run`、`StepSummary`、`Item`、`ArtifactId`、`SessionContextView`、`ApprovalRequest`、`SessionPermissionsView`、`ServerEvent`、`ListPage`、`ApiErrorBody` | [rpi-protocol README](../crates/rpi-protocol/README.md) |
+| `rpi-policy` | 纯内存权限策略与安全隔离内核（零 UI / 零 TOML）：规则编译、路径/Shell AST/`artifact://` 解析、OS 沙箱与脱敏诊断 | `PolicySnapshot`、`DefaultActionNormalizer`、`is_valid_artifact_uri`、`DefaultPolicyEngine`、`SandboxRuntime`、`inspect_policy_snapshot` | [rpi-policy README](../crates/rpi-policy/README.md) |
+| `rpi-config` | 全仓唯一配置与本机状态组件：`RpiHome` 路径布局、宿主/项目双 Schema 解析（含 `[context]`）、`${ENV_VAR}` 展开、脱敏视图与 `workspaces.toml` 原子存储 | `RpiHome`、`HostConfigFile`、`HostConfig`、`ProjectConfigFile`、`ContextSectionConfig`、`ResolvedContextConfig`、`WorkspaceConfig`、`WorkspaceStore`、`RedactedConfigView` | [rpi-config README](../crates/rpi-config/README.md) |
+| `rpi-agent` | 内存态 `Run → Step` 四阶段循环、工具 Schema 校验与调度、批次汇合 Hooks、`steer`/`follow_up` 队列、提交屏障 | `Agent`、`AgentOptions`、`AgentLoopRequest`、`Tool`、`DynamicTool`、`AgentHooks`（含 `after_tool_batch`）、`ExecutionSink`、`EventSink`、`AgentHandle` | [rpi-agent README](../crates/rpi-agent/README.md) |
+| `rpi-session` | 纯同步会话域与 Schema v4 目录存储（零 `tokio`）：`events.jsonl`、`meta.json` 加速索引、`ArtifactStore`、对话树、工作区身份识别、无锁 `SessionStore`（列举/前缀解析/`fork`/脱敏 `export`/`gc`/`repair`） | `SessionStore`、`SessionLog`、`ArtifactStore`、`SessionState`、`SessionTree`、`HistoryNode`、`LastStepTelemetry`、`detect_workspace_identity` | [rpi-session README](../crates/rpi-session/README.md) · [会话管理方案](session-management/README.md) |
+| `rpi-harness` | 纯注入 `Runtime` 多会话宿主、Draft 延迟物化、同源 `build_session_context` 与四层长上下文治理、权限审批屏障、`AGENTS.md` + `Skill`、内置与 MCP 工具 | `Runtime`、`SessionHandle`、`SessionOptions`、`ContextOptions`、`build_session_context`、`inspect_offline`、`WorkspaceOptions`、`ApprovalChannel`、`Extension`、`Skill`、`McpConnection` | [rpi-harness README](../crates/rpi-harness/README.md) · [上下文治理方案](context-management/README.md) |
 | `rpi-server` | 纯注入传输无关 `ServerCore` + `bootstrap`（`HostConfig` → `ServerHost` 装配）+ `http`（REST / SSE / Unix Socket / OpenAPI 3.1） | `ServerCore`、`ServerHost`、`assemble_from_host_config`、`BootstrapOverrides`、`HttpServer`、`PolicyCeiling`、`ModelRegistry` | [rpi-server README](../crates/rpi-server/README.md) |
 | `rpi-client` | 官方 Rust SDK、双传输客户端（TCP / Unix Socket / SSE 自动重连 / 嵌入式零网络直调）与纯注入本机 Daemon 引擎（`daemon::connect_or_spawn`） | `RpiClient`、`Client`、`HttpClient`、`LocalClient`、`Endpoint`、`DaemonSpec`、`DaemonStatus`、`connect_or_spawn`、`ClientError`、`DaemonError` | [rpi-client README](../crates/rpi-client/README.md) |
 | `rpi-cli` | 极简纯客户端命令行入口（默认 Daemon-First，显式 `--embedded`）：`rpi`（全屏 TUI）、`rpi resume`、`rpi attach`、`rpi run`、`rpi serve`、`rpi daemon`、`rpi session`、`rpi doctor` | 依赖 `rpi-protocol`、`rpi-policy`、`rpi-config`、`rpi-client`、`rpi-server` | [apps/rpi-cli README](../apps/rpi-cli/README.md) |
@@ -122,9 +124,12 @@ flowchart TB
 ```text
 RpiClient (LocalClient / HttpClient) 提交 StartRunRequest
   → ServerCore 校验幂等键与会话状态 → 委托 Session Owner
-  → 从当前活动分支构造 ContextProjection
   → 创建本次临时 Agent，绑定 ExecutionSink / EventSink / Hooks / CancellationToken
-  → PreparingStep → Generating → [ExecutingTools] → FinishingStep
+  → PreparingStep（build_session_context 同源拼装分段 SystemBlock + 规范化 Tools + CacheHints + 历史消息，
+                   按水位执行缓存感知 Prune / Cache-Safe 或慢路径 5 节锚定 Compact，冻结 head_before 与 StepContextSummary）
+      → Generating（流式推理；若遇 ContextOverflow 执行步内两级抢救与防震荡熔断）
+      → [ExecutingTools（单条 32 KB/400 行截断 + after_tool_batch 单步 96 KB 折叠并外置 ArtifactStore）]
+      → FinishingStep（若触发自动 Compact 则优雅 Split-Run 无缝续跑）
           ↑                                               │
           └──────── Next(PreparingStep(...)) ─────────────┤
                                                           └─ Terminal(RunResult)
@@ -133,14 +138,15 @@ RpiClient (LocalClient / HttpClient) 提交 StartRunRequest
 
 | 数据与职责 | 所有者 |
 | --- | --- |
-| 完整历史、不可变对话树、活动游标（`checkout`）、压缩摘要、JSONL 写锁、Draft 物化与恢复 | `rpi-session` (`SessionLog` / `SessionState`) + `rpi-harness` Session Owner |
+| 完整历史、不可变对话树、活动游标（`checkout`）、Prune 账本、压缩摘要、JSONL 写锁、Draft 物化与恢复 | `rpi-session` (`SessionLog` / `SessionState`) + `rpi-harness` Session Owner |
 | 未加载会话只读扫描（`meta.json` 加速）、分页投影、前缀解析、`fork`、`export`、`gc` 与 `repair` | `rpi-session` `SessionStore` |
-| 单次 Run 的工作上下文、四阶段循环、步数计数与步内重试 | `rpi-agent` `Agent`（Run 结束后释放） |
+| 同源 4 块上下文拼装（`SessionContext` / `SessionContextView`）、离线无锁 `inspect_offline` 与四层长上下文治理 | `rpi-harness::context` |
+| 单次 Run 的工作上下文、四阶段循环、步数计数、批次汇合与步内重试 | `rpi-agent` `Agent`（Run 结束后释放） |
 | 多模型凭证隔离、跨会话审批索引、幂等表、SSE 回放、空闲卸载与按会话工作区配置解析 | `rpi-server` `ServerCore` / `ServerHost` |
 | 统一客户端抽象、TCP/Unix Socket 传输与 SSE `Last-Event-ID` 断线重连 | `rpi-client` `Client` |
 
 - **Schema v4 目录存储与恢复**：每个持久化会话对应 `$RPI_HOME/sessions/<SessionId>/` 目录（含 `events.jsonl` 唯一真相源、`meta.json` 可重建快查侧车、`artifacts/` 大载荷目录、`backups/` 损坏尾行备份；仅读写 `SCHEMA_VERSION = 4`）。默认采用 `draft` 延迟物化（首次 Run 提交前不触盘，空草稿超 `draft_ttl` 自动回收）；`loaded` 超过 `max_loaded_sessions` 时按 LRU 优雅淘汰最久未活跃的无订阅空闲会话（`SessionCloseReason::Evicted`）。损坏尾行先备份再截断，中部损坏拒绝可写打开；恢复时未结算 Run 标记为 `incomplete (interrupted)`，未决审批标记为 `expired`，未配对工具补中断错误，绝不自动重放工具或 hooks。
-- **结构操作**：`checkout`（原地切分支游标）、`compact`（追加摘要节点）与 `PATCH { modelId }`（空闲原子切换模型）仅在 `idle` 时允许，均保留完整原始日志、不回滚文件系统副作用。
+- **结构操作**：`checkout`（原地切分支游标）、`prune`（批量折叠保护窗口外的旧工具输出并广播 `context.pruned`）、`compact`（追加 5 节锚定摘要节点并保留后续热尾部与受控水合）与 `PATCH { modelId }`（空闲原子切换模型）仅在 `idle` 时允许，均保留完整原始日志、不回滚文件系统副作用。
 
 ## 5. 工具权限与审批契约
 
@@ -165,6 +171,7 @@ RpiClient (LocalClient / HttpClient) 提交 StartRunRequest
 | [`crates/rpi-protocol/src/lib.rs`](../crates/rpi-protocol/src/lib.rs) | 统一领域模型、线协议 DTO 与 OpenAPI 派生 |
 | [`crates/rpi-agent/src/loop.rs`](../crates/rpi-agent/src/loop.rs) | `AgentLoopRequest`、四阶段状态机与工具收尾 |
 | [`crates/rpi-session/src/lib.rs`](../crates/rpi-session/src/lib.rs) | 纯同步 Schema v4 会话存储、`ArtifactStore`、无锁 `SessionStore` 与对话树 |
+| [`crates/rpi-harness/src/context/mod.rs`](../crates/rpi-harness/src/context/mod.rs) | 同源 `build_session_context`、`inspect_offline` 与四层长上下文治理引擎 |
 | [`crates/rpi-harness/src/session/owner.rs`](../crates/rpi-harness/src/session/owner.rs) | Session Owner 事件循环、事实提交、Draft 物化、审批屏障与运行控制 |
 | [`crates/rpi-server/src/core/mod.rs`](../crates/rpi-server/src/core/mod.rs) | 传输无关 `ServerCore` 业务编排 |
 | [`crates/rpi-server/src/bootstrap.rs`](../crates/rpi-server/src/bootstrap.rs) | 纯注入 `HostConfig` 装配、`${ENV_VAR}` 展开与 `ServerHost` 生命周期 |

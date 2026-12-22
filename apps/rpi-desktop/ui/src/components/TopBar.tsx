@@ -2,34 +2,42 @@ import {
   AlertTriangle,
   Check,
   Copy,
+  Gauge,
   GitBranch,
   Lock,
+  MessageSquare,
   PanelLeft,
-  PanelRight,
   RefreshCw,
   Settings,
   ShieldAlert,
-  SlidersHorizontal,
 } from "lucide-react";
 import { useState } from "react";
-import type { Session, SessionPermissionsView } from "../protocol/types";
+import { formatCompactTokens } from "../analytics/contextMetrics";
+import type {
+  Session,
+  SessionContextView,
+  SessionPermissionsView,
+  StageView,
+} from "../protocol/types";
 import { useDesktopStore } from "../store";
 
 interface TopBarProps {
   session: Session | null;
+  context: SessionContextView | null;
   permissions: SessionPermissionsView | null;
   lockedReadOnly: boolean;
 }
 
-export function TopBar({ session, permissions, lockedReadOnly }: TopBarProps) {
+export function TopBar({ session, context, permissions, lockedReadOnly }: TopBarProps) {
   const versionMismatch = useDesktopStore((s) => s.versionMismatch);
   const prefs = useDesktopStore((s) => s.prefs);
+  const activeStageView = useDesktopStore((s) => s.activeStageView);
+  const setActiveStageView = useDesktopStore((s) => s.setActiveStageView);
   const restartLocalDaemon = useDesktopStore((s) => s.restartLocalDaemon);
   const renameSession = useDesktopStore((s) => s.renameSession);
   const ensureSessionOpen = useDesktopStore((s) => s.ensureSessionOpen);
   const updateSessionPermissions = useDesktopStore((s) => s.updateSessionPermissions);
   const updatePreferences = useDesktopStore((s) => s.updatePreferences);
-  const toggleRightSurface = useDesktopStore((s) => s.toggleRightSurface);
   const openSettings = useDesktopStore((s) => s.openSettings);
 
   const [editingTitle, setEditingTitle] = useState(false);
@@ -48,8 +56,12 @@ export function TopBar({ session, permissions, lockedReadOnly }: TopBarProps) {
       ));
 
   const sidebarCollapsed = prefs?.sidebarCollapsed ?? false;
-  const rightOpen = prefs?.rightSurfaceOpen ?? false;
-  const rightTab = prefs?.rightSurfaceTab ?? "inspector";
+  const contextBadge =
+    context?.budget.utilization !== null && context?.budget.utilization !== undefined
+      ? `${Math.min(100, Math.round(context.budget.utilization * 100))}%`
+      : context
+      ? formatCompactTokens(context.budget.currentInputTokens)
+      : null;
 
   const commitTitle = async () => {
     setEditingTitle(false);
@@ -143,58 +155,44 @@ export function TopBar({ session, permissions, lockedReadOnly }: TopBarProps) {
           </div>
         )}
 
-        {/* Right Surface Segmented Switcher & Quick Settings */}
+        {/* Stage Segmented Switcher (Chat | Context | Tree) & Quick Settings */}
         <div className="flex items-center gap-1.5">
           {session ? (
             <div className="flex items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-subtle)] p-0.5">
-              <button
-                type="button"
-                onClick={() => void toggleRightSurface("inspector")}
-                title="Toggle Inspector panel"
-                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                  rightOpen && rightTab === "inspector"
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)]"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                }`}
-                style={
-                  rightOpen && rightTab === "inspector"
-                    ? { boxShadow: "var(--shadow-xs)" }
-                    : undefined
-                }
-              >
-                <SlidersHorizontal className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Inspector</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void toggleRightSurface("tree")}
-                title="Toggle Conversation Tree panel"
-                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                  rightOpen && rightTab === "tree"
-                    ? "bg-[var(--bg-surface)] text-[var(--text-primary)]"
-                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                }`}
-                style={
-                  rightOpen && rightTab === "tree"
-                    ? { boxShadow: "var(--shadow-xs)" }
-                    : undefined
-                }
-              >
-                <GitBranch className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Tree</span>
-              </button>
+              {(
+                [
+                  { id: "chat", label: "Chat", icon: MessageSquare, title: "Conversation timeline (⌘1)" },
+                  { id: "context", label: "Context", icon: Gauge, title: "Context observability & budget (⌘2 / ⌘.)" },
+                  { id: "tree", label: "Tree", icon: GitBranch, title: "Conversation DAG & branches (⌘3)" },
+                ] as Array<{ id: StageView; label: string; icon: typeof MessageSquare; title: string }>
+              ).map((tab) => {
+                const Icon = tab.icon;
+                const active = activeStageView === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveStageView(tab.id)}
+                    title={tab.title}
+                    className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                      active
+                        ? "bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                    style={active ? { boxShadow: "var(--shadow-xs)" } : undefined}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">{tab.label}</span>
+                    {tab.id === "context" && contextBadge ? (
+                      <span className="rounded bg-[var(--bg-surface-subtle)] px-1 py-0.2 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                        {contextBadge}
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
             </div>
           ) : null}
-
-          <button
-            type="button"
-            disabled={!session}
-            onClick={() => void toggleRightSurface()}
-            title="Toggle right panel (⌘.)"
-            className="rounded-lg p-1.5 text-[var(--text-muted)] transition hover:bg-[var(--bg-surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-35"
-          >
-            <PanelRight className="h-4 w-4" />
-          </button>
 
           {sidebarCollapsed ? (
             <button

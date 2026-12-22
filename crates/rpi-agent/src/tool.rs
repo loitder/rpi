@@ -203,7 +203,12 @@ impl RegisteredTool {
     pub fn execution_mode(&self) -> Option<ToolExecutionMode> {
         self.inner.execution_mode()
     }
-    pub(crate) fn execute(
+    /// Executes this registered tool with `call` and `context`, honoring pre-execution cancellation.
+    ///
+    /// # Errors
+    /// Returns [`ToolError`] if cancelled before execution, if arguments fail decoding, or if the
+    /// underlying tool implementation fails.
+    pub fn execute(
         &self,
         call: ToolCall,
         context: ToolContext,

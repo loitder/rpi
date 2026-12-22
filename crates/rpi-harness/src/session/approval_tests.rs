@@ -49,10 +49,10 @@ fn approval_options(cwd: &Path) -> SessionOptions {
 
 #[tokio::test]
 async fn failed_or_uncertain_approval_and_start_writes_never_execute_tools() {
-    // 1: Header, 2: RunAccepted, 3: RunStarted, 4: UserNode, 5: StepStarted,
-    // 6: AssistantNode, 7: ApprovalRequested, 8: PermissionDecided, 9: ToolStarted
+    // 1: Header, 2: EnvironmentSnapshot, 3: RunAccepted, 4: RunStarted, 5: UserNode,
+    // 6: StepStarted, 7: AssistantNode, 8: ApprovalRequested, 9: PermissionDecided, 10: ToolStarted
     for uncertain in [false, true] {
-        for sequence in 7..=9 {
+        for sequence in 8..=10 {
             let root = tempfile::tempdir().unwrap();
             let store_root = root.path().join("sessions");
             let sid = SessionId::try_new("ses_approval").unwrap();
@@ -70,7 +70,7 @@ async fn failed_or_uncertain_approval_and_start_writes_never_execute_tools() {
             let runtime = crate::Runtime::new();
             let handle = runtime.register_test(session).await.unwrap();
             let run = handle.submit(Input::from("write")).await.unwrap();
-            if sequence > 7 {
+            if sequence > 8 {
                 let request = pending(&handle).await;
                 let result = handle
                     .respond_approval(
@@ -81,7 +81,7 @@ async fn failed_or_uncertain_approval_and_start_writes_never_execute_tools() {
                         },
                     )
                     .await;
-                assert_eq!(result.is_err(), sequence == 8);
+                assert_eq!(result.is_err(), sequence == 9);
             }
             assert!(handle.wait(&run.id).await.is_err());
             assert_eq!(handle.snapshot().session.status, SessionStatus::Faulted);
@@ -169,11 +169,15 @@ async fn request_allow_and_start_prefixes_recover_without_recreating_authority()
             last_run.incomplete_details.unwrap().reason,
             IncompleteReason::Interrupted
         );
-        let messages = recovered.projection().unwrap().messages;
+        let messages = recovered
+            .compile_session_context()
+            .unwrap()
+            .model_context
+            .messages;
         let result = messages
             .iter()
             .find_map(|message| match message {
-                AgentMessage::Model(Message::ToolResult(result)) => Some(result),
+                Message::ToolResult(result) => Some(result),
                 _ => None,
             })
             .unwrap();

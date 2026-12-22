@@ -1,6 +1,10 @@
 use super::{ApiAdapter, ApiRequest, EventStream, Parser, drive, protocol};
 use crate::{
-    error::{GenerationError, RequestError, StreamErrorKind as K},
+    context::canonicalize_json_value,
+    error::{
+        DIAGNOSTIC_MAX_BYTES, GenerationError, RequestError, bounded_diagnostic,
+        classify_provider_error,
+    },
     message::*,
     model::ApiKind,
     request::{ReasoningLevel, RequestOptions, ToolChoice},
@@ -11,13 +15,13 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 /// Anthropic extended thinking budget for [`ReasoningLevel::Low`] (Anthropic API minimum).
-const THINKING_BUDGET_LOW: u32 = 1_024;
+const THINKING_BUDGET_LOW: u64 = 1_024;
 /// Anthropic extended thinking budget for [`ReasoningLevel::Medium`].
-const THINKING_BUDGET_MEDIUM: u32 = 4_096;
+const THINKING_BUDGET_MEDIUM: u64 = 4_096;
 /// Anthropic extended thinking budget for [`ReasoningLevel::High`].
-const THINKING_BUDGET_HIGH: u32 = 16_384;
+const THINKING_BUDGET_HIGH: u64 = 16_384;
 
-pub(crate) fn thinking_budget_tokens(level: ReasoningLevel) -> u32 {
+pub(crate) fn thinking_budget_tokens(level: ReasoningLevel) -> u64 {
     match level {
         ReasoningLevel::Low => THINKING_BUDGET_LOW,
         ReasoningLevel::Medium => THINKING_BUDGET_MEDIUM,
@@ -26,7 +30,7 @@ pub(crate) fn thinking_budget_tokens(level: ReasoningLevel) -> u32 {
 }
 
 pub(crate) fn validate_reasoning(
-    max_tokens: u32,
+    max_tokens: u64,
     options: &RequestOptions,
 ) -> Result<(), RequestError> {
     let Some(level) = options.reasoning else {
@@ -64,18 +68,55 @@ fn encode(request: &ApiRequest) -> Value {
     let mut messages: Vec<Value> = vec![];
     for message in &request.context.messages {
         let (role, blocks) = match message {
-            Message::User(user) => ("user", user.content.iter().map(|b| match b {
-                UserContent::Text(text) => json!({"type":"text","text":text}),
-                UserContent::Image { mime_type, data } => json!({"type":"image","source":{"type":"base64","media_type":mime_type,"data":data}}),
-            }).collect::<Vec<_>>()),
-            Message::Assistant(assistant) => ("assistant", assistant.content.iter().map(|b| match b {
-                AssistantContent::Text(text) => json!({"type":"text","text":text}),
-                AssistantContent::Thinking(thinking) => { let mut b = json!({"type":"thinking","thinking":thinking.text}); if let Some(ReplayMetadata::AnthropicSignature(s)) = &thinking.replay { b["signature"] = json!(s); } b },
-                AssistantContent::RedactedThinking(ReplayMetadata::AnthropicRedacted(data)) => json!({"type":"redacted_thinking","data":data}),
-                AssistantContent::RedactedThinking(_) => Value::Null,
-                AssistantContent::ToolCall(call) => json!({"type":"tool_use","id":call.id,"name":call.name,"input":call.arguments}),
-            }).collect()),
-            Message::ToolResult(result) => ("user", vec![json!({"type":"tool_result","tool_use_id":result.tool_call_id,"content":result.content,"is_error":result.is_error})]),
+            Message::User(user) => (
+                "user",
+                user.content
+                    .iter()
+                    .map(|b| match b {
+                        UserContent::Text(text) => json!({"type":"text","text":text}),
+                        UserContent::Image { mime_type, data } => json!({
+                            "type":"image",
+                            "source":{"type":"base64","media_type":mime_type,"data":data}
+                        }),
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            Message::Assistant(assistant) => (
+                "assistant",
+                assistant
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        AssistantContent::Text(text) => Some(json!({"type":"text","text":text})),
+                        AssistantContent::Thinking(thinking) => {
+                            let mut b = json!({"type":"thinking","thinking":thinking.text});
+                            if let Some(ReplayMetadata::AnthropicSignature(s)) = &thinking.replay {
+                                b["signature"] = json!(s);
+                            }
+                            Some(b)
+                        }
+                        AssistantContent::RedactedThinking(ReplayMetadata::AnthropicRedacted(
+                            data,
+                        )) => Some(json!({"type":"redacted_thinking","data":data})),
+                        AssistantContent::RedactedThinking(_) => None,
+                        AssistantContent::ToolCall(call) => Some(json!({
+                            "type":"tool_use",
+                            "id":call.id,
+                            "name":call.name,
+                            "input":call.arguments
+                        })),
+                    })
+                    .collect(),
+            ),
+            Message::ToolResult(result) => (
+                "user",
+                vec![json!({
+                    "type":"tool_result",
+                    "tool_use_id":result.tool_call_id,
+                    "content":result.content,
+                    "is_error":result.is_error
+                })],
+            ),
         };
         // Consecutive tool results and user text share an Anthropic user turn.
         if let Some(last) = messages.last_mut().filter(|m| m["role"] == role) {
@@ -87,10 +128,48 @@ fn encode(request: &ApiRequest) -> Value {
             messages.push(json!({"role":role,"content":blocks}));
         }
     }
-    let mut body = json!({"model":request.model.key.id,"messages":messages,"stream":true,"max_tokens":request.options.max_tokens.or(request.model.max_output_tokens)});
-    if let Some(system) = &request.context.system_prompt {
-        body["system"] = json!(system);
+
+    if request.context.cache.cache_breakpoints {
+        'outer: for msg in messages.iter_mut().rev() {
+            if let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) {
+                for block in blocks.iter_mut().rev() {
+                    let block_type = block.get("type").and_then(Value::as_str);
+                    if !matches!(block_type, Some("thinking" | "redacted_thinking") | None) {
+                        block["cache_control"] = json!({"type": "ephemeral"});
+                        break 'outer;
+                    }
+                }
+            }
+        }
     }
+
+    let mut body = json!({
+        "model": request.model.key.id,
+        "messages": messages,
+        "stream": true,
+        "max_tokens": request.options.max_tokens.or(request.model.max_output_tokens),
+    });
+
+    let system_blocks: Vec<Value> = request
+        .context
+        .system
+        .iter()
+        .filter(|b| !b.text.is_empty())
+        .map(|block| {
+            let mut obj = json!({
+                "type": "text",
+                "text": block.text,
+            });
+            if block.cache_breakpoint {
+                obj["cache_control"] = json!({"type": "ephemeral"});
+            }
+            obj
+        })
+        .collect();
+    if !system_blocks.is_empty() {
+        body["system"] = Value::Array(system_blocks);
+    }
+
     if let Some(temperature) = request.options.temperature {
         body["temperature"] = json!(temperature);
     }
@@ -101,7 +180,24 @@ fn encode(request: &ApiRequest) -> Value {
         });
     }
     if !request.context.tools.is_empty() {
-        body["tools"] = json!(request.context.tools.iter().map(|t| json!({"name":t.name,"description":t.description,"input_schema":t.parameters})).collect::<Vec<_>>());
+        let mut tools: Vec<Value> = request
+            .context
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": canonicalize_json_value(&t.parameters),
+                })
+            })
+            .collect();
+        if request.context.cache.cache_breakpoints
+            && let Some(last_tool) = tools.last_mut()
+        {
+            last_tool["cache_control"] = json!({"type": "ephemeral"});
+        }
+        body["tools"] = Value::Array(tools);
     }
     if let Some(choice) = &request.options.tool_choice {
         body["tool_choice"] = match choice {
@@ -110,6 +206,22 @@ fn encode(request: &ApiRequest) -> Value {
             ToolChoice::Required => json!({"type":"any"}),
             ToolChoice::Named(name) => json!({"type":"tool","name":name}),
         };
+    }
+    if let Some(cfg) = request.context.cache.anthropic_context_editing {
+        body["context_management"] = json!({
+            "edits": [
+                {
+                    "type": "clear_tool_uses_20250919",
+                    "trigger": { "type": "input_tokens", "value": cfg.trigger_input_tokens },
+                    "keep": { "type": "tool_uses", "value": cfg.keep_tool_uses },
+                    "clear_at_least": { "type": "input_tokens", "value": cfg.clear_at_least_tokens }
+                },
+                {
+                    "type": "clear_thinking_20251015",
+                    "keep": { "type": "thinking_turns", "value": cfg.keep_thinking_turns }
+                }
+            ]
+        });
     }
     body
 }
@@ -146,19 +258,16 @@ impl MessagesParser {
             &mut self.usage.cache_write_tokens,
         )?;
         count(&value["output_tokens"], &mut self.usage.output_tokens)?;
-        // Do not turn unknown input components into synthetic zero counts.
-        self.usage.input_tokens = match (
-            self.ordinary_input,
-            self.usage.cache_read_tokens,
-            self.usage.cache_write_tokens,
-        ) {
-            (Some(input), Some(read), Some(write)) => Some(
+        // Sum known cache read/write components whenever base input_tokens is present so omitted
+        // cache fields on uncached requests or compatible gateways never degrade input_tokens to None.
+        self.usage.input_tokens = match self.ordinary_input {
+            Some(input) => Some(
                 input
-                    .checked_add(read)
-                    .and_then(|n| n.checked_add(write))
+                    .checked_add(self.usage.cache_read_tokens.unwrap_or(0))
+                    .and_then(|n| n.checked_add(self.usage.cache_write_tokens.unwrap_or(0)))
                     .ok_or_else(protocol)?,
             ),
-            _ => None,
+            None => None,
         };
         Ok(())
     }
@@ -171,7 +280,9 @@ impl Parser for MessagesParser {
             return Err(protocol());
         }
         if kind == "error" {
-            return Err(GenerationError::new(K::Provider));
+            let mut err = GenerationError::new(classify_provider_error(None, &event.data));
+            err.diagnostic = Some(bounded_diagnostic(&event.data, DIAGNOSTIC_MAX_BYTES));
+            return Err(err);
         }
         if kind == "ping" {
             return Ok(vec![]);
@@ -439,7 +550,10 @@ mod tests {
                 super::super::parse_fixture(MessagesParser::default(), &request, &sse(&events))
                     .await;
             if arguments == Some("[]") {
-                assert_eq!(result.unwrap_err().kind(), K::InvalidJson);
+                assert_eq!(
+                    result.unwrap_err().kind(),
+                    crate::error::StreamErrorKind::InvalidJson
+                );
             } else {
                 let message = result.unwrap();
                 let AssistantContent::ToolCall(t) = &message.content[0] else {
@@ -450,22 +564,158 @@ mod tests {
         }
     }
     #[test]
-    fn unknown_input_components_stay_unknown_and_later_snapshots_preserve_subtotals() {
+    fn input_tokens_computes_when_cache_fields_are_omitted_and_accumulates_subtotals() {
         let mut parser = MessagesParser::default();
-        parser
-            .usage(&json!({"input_tokens":3,"output_tokens":0}))
-            .unwrap();
+        // Output-only snapshot before message_start keeps input_tokens as None.
+        parser.usage(&json!({"output_tokens": 2})).unwrap();
         assert_eq!(parser.usage.input_tokens, None);
+
+        // Omitted cache_read / cache_creation fields still produce exact input_tokens.
         parser
-            .usage(&json!({"cache_read_input_tokens":2,"cache_creation_input_tokens":1}))
+            .usage(&json!({"input_tokens": 3, "output_tokens": 0}))
+            .unwrap();
+        assert_eq!(parser.usage.input_tokens, Some(3));
+        assert_eq!(parser.usage.cache_read_tokens, None);
+        assert_eq!(parser.usage.cache_write_tokens, None);
+
+        // Subsequent cache subtotals add cleanly onto ordinary_input.
+        parser
+            .usage(&json!({"cache_read_input_tokens": 2, "cache_creation_input_tokens": 1}))
             .unwrap();
         assert_eq!(parser.usage.input_tokens, Some(6));
+
         parser
-            .usage(&json!({"input_tokens":4,"output_tokens":5}))
+            .usage(&json!({"input_tokens": 4, "output_tokens": 5}))
             .unwrap();
         assert_eq!(parser.usage.input_tokens, Some(7));
         assert_eq!(parser.usage.total_tokens(), Some(12));
-        assert!(parser.usage(&json!({"input_tokens":-1})).is_err());
+        assert!(parser.usage(&json!({"input_tokens": -1})).is_err());
+        assert!(
+            parser
+                .usage(&json!({"input_tokens": u64::MAX, "cache_read_input_tokens": 1}))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_encoding_supports_three_cache_breakpoints_context_editing_and_sse_overflow()
+    {
+        let mut request = super::super::test_request(ApiKind::AnthropicMessages);
+        request.context.system = vec![
+            crate::SystemBlock::new("Base behavioral rules"),
+            crate::SystemBlock::new(""),
+            crate::SystemBlock::new("Skills catalog").with_cache_breakpoint(true),
+        ];
+        request.context.tools = vec![
+            crate::Tool {
+                name: "bash".into(),
+                description: "Run command".into(),
+                parameters: json!({"type": "object", "required": ["cmd"]}),
+            },
+            crate::Tool {
+                name: "read".into(),
+                description: "Read file".into(),
+                parameters: serde_json::from_str(
+                    r#"{"required":["path"],"properties":{"path":{"type":"string"}},"type":"object"}"#,
+                )
+                .unwrap(),
+            },
+        ];
+        request.context.cache = crate::CacheHints {
+            cache_breakpoints: true,
+            prompt_cache_key: Some("ignored-by-anthropic".into()),
+            anthropic_context_editing: Some(crate::AnthropicContextEditing {
+                trigger_input_tokens: 111_675,
+                keep_tool_uses: 6,
+                clear_at_least_tokens: 20_000,
+                keep_thinking_turns: 2,
+            }),
+        };
+        // User message followed by an assistant message that has ONLY thinking blocks:
+        // breakpoint 3 must walk back to the last non-thinking block (the user text block)!
+        request.context.messages = vec![
+            Message::User(UserMessage {
+                content: vec![
+                    UserContent::Text("env".into()),
+                    UserContent::Text("question".into()),
+                ],
+            }),
+            Message::Assistant(AssistantMessage {
+                origin: request.origin.clone(),
+                content: vec![AssistantContent::Thinking(ThinkingContent {
+                    text: "pondering".into(),
+                    replay: Some(ReplayMetadata::AnthropicSignature("sig".into())),
+                })],
+                usage: Usage::default(),
+                stop_reason: StopReason::Stop,
+            }),
+        ];
+
+        let body = encode(&request);
+        // Breakpoint 1: system blocks (empty skipped, breakpoint on last non-empty block)
+        let sys = body["system"].as_array().unwrap();
+        assert_eq!(sys.len(), 2);
+        assert!(sys[0].get("cache_control").is_none());
+        assert_eq!(sys[1]["cache_control"], json!({"type": "ephemeral"}));
+
+        // Breakpoint 2: last tool only + canonicalized input_schema keys
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert!(tools[0].get("cache_control").is_none());
+        assert_eq!(tools[1]["cache_control"], json!({"type": "ephemeral"}));
+        let schema_keys: Vec<&str> = tools[1]["input_schema"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(schema_keys, vec!["properties", "required", "type"]);
+
+        // Breakpoint 3: skipped thinking-only final message and attached to user's second text block
+        assert!(
+            body["messages"][1]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+        assert!(
+            body["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+        assert_eq!(
+            body["messages"][0]["content"][1]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+
+        // Server-side context editing
+        assert_eq!(
+            body["context_management"],
+            json!({
+                "edits": [
+                    {
+                        "type": "clear_tool_uses_20250919",
+                        "trigger": { "type": "input_tokens", "value": 111_675 },
+                        "keep": { "type": "tool_uses", "value": 6 },
+                        "clear_at_least": { "type": "input_tokens", "value": 20_000 }
+                    },
+                    {
+                        "type": "clear_thinking_20251015",
+                        "keep": { "type": "thinking_turns", "value": 2 }
+                    }
+                ]
+            })
+        );
+
+        // Empty system omits "system" field completely
+        let empty_sys_req = super::super::test_request(ApiKind::AnthropicMessages);
+        assert!(encode(&empty_sys_req).get("system").is_none());
+
+        // SSE error event classifies prompt-too-long as ContextOverflow
+        let overflow_sse = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 210000 tokens > 200000 maximum\"}}\n\n";
+        let err = super::super::parse_fixture(MessagesParser::default(), &request, overflow_sse)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), crate::error::StreamErrorKind::ContextOverflow);
     }
     #[test]
     fn encoding_retains_replay_data_merges_tool_results_and_uses_declared_output_limit() {

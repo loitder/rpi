@@ -1,6 +1,7 @@
 //! Host-level `config.toml` schema and `cwd`-independent [`HostConfig`] loader.
 
 use crate::{
+    context::{ContextSectionConfig, ResolvedContextConfig, merge_context_section},
     env::{canonicalize_best_effort, expand_tilde},
     error::ConfigError,
     paths::{RpiHome, resolve_home_dir},
@@ -27,7 +28,7 @@ use std::{
 pub const SUPPORTED_CONFIG_VERSION: u32 = SUPPORTED_POLICY_VERSION;
 
 /// Default maximum output tokens per model step when omitted by a provider entry.
-pub const DEFAULT_MAX_TOKENS: u32 = 8192;
+pub const DEFAULT_MAX_TOKENS: u64 = 8192;
 
 /// Default loopback TCP listen address surfaced in diagnostics when `[server].listen` is unset.
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:4096";
@@ -81,6 +82,9 @@ pub struct HostConfigFile {
     /// Low-frequency runtime execution defaults (`[defaults]`).
     #[serde(default)]
     pub defaults: DefaultsConfig,
+    /// Context window governance, prompt caching, truncation, pruning, and compaction (`[context]`).
+    #[serde(default)]
+    pub context: ContextSectionConfig,
     /// Global permission mode and declarative rules (`[permissions]` / `[[permissions.rules]]`).
     #[serde(default)]
     pub permissions: PermissionsSection,
@@ -106,6 +110,7 @@ impl Default for HostConfigFile {
             reasoning: None,
             providers: BTreeMap::new(),
             defaults: DefaultsConfig::default(),
+            context: ContextSectionConfig::default(),
             permissions: PermissionsSection::default(),
             sandbox: SandboxConfig::default(),
             mcp_servers: BTreeMap::new(),
@@ -120,8 +125,8 @@ impl HostConfigFile {
     ///
     /// # Errors
     /// Returns [`ConfigError::Io`] on filesystem error, [`ConfigError::Parse`] when TOML is
-    /// malformed or contains unknown fields, or [`ConfigError::UnsupportedVersion`] when `version`
-    /// is unsupported.
+    /// malformed or contains unknown fields, [`ConfigError::UnsupportedVersion`] when `version`
+    /// is unsupported, or [`ConfigError::Validation`] when `[context]` bounds are out of range.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
         let raw = fs::read_to_string(path).map_err(|source| ConfigError::Io {
@@ -139,6 +144,7 @@ impl HostConfigFile {
                 expected: SUPPORTED_CONFIG_VERSION,
             });
         }
+        parsed.context.validate(path)?;
         Ok(parsed)
     }
 
@@ -187,10 +193,10 @@ pub struct ProviderEntryConfig {
     pub models: Vec<String>,
     /// Optional default maximum output tokens per step (defaults to `8192`).
     #[serde(default)]
-    pub max_tokens: Option<u32>,
-    /// Optional informational context window size in tokens.
+    pub max_tokens: Option<u64>,
+    /// Optional context window size in tokens.
     #[serde(default)]
-    pub context_window: Option<u32>,
+    pub context_window: Option<u64>,
     /// Whether models on this provider accept image inputs (defaults to `false`).
     #[serde(default)]
     pub image_input: Option<bool>,
@@ -230,12 +236,6 @@ pub struct DefaultsConfig {
     /// Optional ordered list of enabled built-in tool names (`read`, `edit`, `write`, `bash`, `grep`, `find`, `ls`).
     #[serde(default)]
     pub builtin_tools: Option<Vec<String>>,
-    /// Optional conservative context byte budget.
-    #[serde(default)]
-    pub context_budget: Option<usize>,
-    /// Whether automatic compaction is enabled by default (requires `context_budget`).
-    #[serde(default)]
-    pub auto_compact: Option<bool>,
     /// Additional directories containing skill subdirectories with `SKILL.md` files.
     #[serde(default)]
     pub skill_directories: Vec<PathBuf>,
@@ -438,8 +438,12 @@ impl HostConfig {
         {
             let file = HostConfigFile::load(path)?;
             let base_dir = rpi_home.map(RpiHome::root);
-            user_global_defaults =
-                SessionDefaultsLayer::from_host_file(&file, base_dir, home_dir.as_deref());
+            user_global_defaults = SessionDefaultsLayer::from_host_file(
+                &file,
+                Some(path.to_path_buf()),
+                base_dir,
+                home_dir.as_deref(),
+            );
             user_global_layer = Some(PolicyLayer {
                 tier: ConfigTier::UserGlobal,
                 source: path.to_path_buf(),
@@ -455,6 +459,7 @@ impl HostConfig {
             let base_dir = path.parent().or_else(|| rpi_home.map(RpiHome::root));
             explicit_defaults = Some(SessionDefaultsLayer::from_host_file(
                 &file,
+                Some(path.to_path_buf()),
                 base_dir,
                 home_dir.as_deref(),
             ));
@@ -465,6 +470,12 @@ impl HostConfig {
             });
             merge_host_config(&mut merged, file);
             loaded_files.push(path.to_path_buf());
+        }
+
+        if let Some(last_loaded) = loaded_files.last() {
+            let mut resolved_ctx = ResolvedContextConfig::default();
+            resolved_ctx.apply_layer(&merged.context);
+            resolved_ctx.validate(last_loaded)?;
         }
 
         let global_instruction_files = rpi_home
@@ -511,6 +522,14 @@ impl HostConfig {
     #[must_use]
     pub fn host_rules(&self) -> Vec<RuleConfig> {
         self.merged.permissions.rules.clone()
+    }
+
+    /// Returns the effective host-level [`ResolvedContextConfig`] (`UserGlobal` overlaid by `--config`).
+    #[must_use]
+    pub fn resolved_context(&self) -> ResolvedContextConfig {
+        let mut resolved = ResolvedContextConfig::default();
+        resolved.apply_layer(&self.merged.context);
+        resolved
     }
 
     /// Resolves host-configured `defaults.skill_directories` (expanding `~/` and resolving
@@ -669,6 +688,7 @@ impl HostConfig {
             },
             default_model: workspace.session_defaults.model.clone(),
             reasoning: workspace.session_defaults.reasoning,
+            context: workspace.context.clone(),
             providers,
             permission_mode: workspace.snapshot.default_mode.to_string(),
             sandbox_mode: workspace.snapshot.default_sandbox.to_string(),
@@ -699,12 +719,6 @@ pub(crate) fn merge_defaults(base: &mut DefaultsConfig, overlay: DefaultsConfig)
     }
     if overlay.builtin_tools.is_some() {
         base.builtin_tools = overlay.builtin_tools;
-    }
-    if overlay.context_budget.is_some() {
-        base.context_budget = overlay.context_budget;
-    }
-    if overlay.auto_compact.is_some() {
-        base.auto_compact = overlay.auto_compact;
     }
     for dir in overlay.skill_directories {
         if !base.skill_directories.contains(&dir) {
@@ -748,6 +762,7 @@ fn merge_host_config(base: &mut HostConfigFile, overlay: HostConfigFile) {
         }
     }
     merge_defaults(&mut base.defaults, overlay.defaults);
+    merge_context_section(&mut base.context, overlay.context);
     if overlay.permissions.mode.is_some() {
         base.permissions.mode = overlay.permissions.mode;
     }

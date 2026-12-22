@@ -1,7 +1,6 @@
 # `rpi-desktop` 整体架构与交互设计
 
-> **定位**：基于全仓 **Daemon-First 统一控制面**，Stage 1 构建**轻量多会话 Agent 控制台**；架构底座同步为 Stage 2+「代码浏览 + Git Diff + 内置浏览器 + Computer Use」预留不返工的扩展边界，Stage 1 保持**零空壳、零摆设**。  
-> **分期执行计划**：见 [plan.md](./plan.md)。
+> **定位**：基于全仓 **Daemon-First 统一控制面**，Stage 1 构建**轻量多会话 Agent 控制台**；架构底座同步为 Stage 2+「代码浏览 + Git Diff + 内置浏览器 + Computer Use」预留不返工的扩展边界，Stage 1 保持**零空壳、零摆设**。
 
 ---
 
@@ -18,7 +17,7 @@
 
 ## 2. 底座就绪度（基于当前 `RpiHome` 与双 Schema 架构）
 
-现有 9 个 Crate 已提供桌面端所需的全部底层原语：
+现有 10 个 Crate 已提供桌面端所需的全部底层原语：
 
 - **统一路径布局（`rpi-config::RpiHome`）**：集中管理 `$RPI_HOME/config.toml`、`workspaces.toml`、`sessions/`、`run/{rpi.sock, daemon.lock, daemon.pid, daemon.log}`、`desktop.json`、`AGENTS.md`、`skills/`，内置 `is_same_config_dir` 防止 `$HOME` 目录配置重入。
 - **宿主 / 项目配置双 Schema**：`HostConfig` 启动 100% 与 `cwd` 无关（`rpi serve` 原生即宿主页模式）；`<cwd>/.rpi/config.toml`（`ProjectConfigFile`）与 `$RPI_HOME/workspaces.toml`（`WorkspaceStore`，存 Trust 与持久化审批规则、零仓库污染）均由 `ServerCore` 按会话 `cwd` 动态解析生效。

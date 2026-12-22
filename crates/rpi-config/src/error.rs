@@ -48,6 +48,15 @@ pub enum ConfigError {
         expected: u32,
     },
 
+    /// Configuration values failed domain range or cross-field invariant validation.
+    #[error("invalid configuration in `{path}`: {reason}")]
+    Validation {
+        /// Path of the offending configuration file.
+        path: PathBuf,
+        /// Human-readable validation failure reason.
+        reason: String,
+    },
+
     /// Referenced `${ENV_VAR}` placeholder was unset or empty.
     #[error("environment variable `{var}` referenced by `{field}` is not set or empty")]
     MissingEnvVar {

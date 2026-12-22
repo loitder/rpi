@@ -94,6 +94,24 @@ async fn http_and_sse_errors_are_bounded_and_keep_request_identity() {
             K::Provider,
         ),
         (
+            413,
+            "application/json",
+            "{\"error\":{\"message\":\"payload too large\"}}".into(),
+            K::ContextOverflow,
+        ),
+        (
+            400,
+            "application/json",
+            "{\"error\":{\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\",\"message\":\"This model's maximum context length is 128000 tokens.\"}}".into(),
+            K::ContextOverflow,
+        ),
+        (
+            200,
+            "text/event-stream",
+            "data: {\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 205000 tokens > 200000 maximum\"}}\n\n".into(),
+            K::ContextOverflow,
+        ),
+        (
             200,
             "text/event-stream",
             "data: [DONE]\n\n".into(),
@@ -207,7 +225,36 @@ async fn anthropic_thinking_signatures_redacted_blocks_and_usage_replay() {
     let view =
         rpi_ai::transform::transform_messages(&[Message::Assistant(message.clone())], &target)
             .unwrap();
-    assert_eq!(view, [Message::Assistant(message)]);
+    assert_eq!(view.messages, [Message::Assistant(message)]);
+    assert_eq!(view.report.thinking_retained_count, 2);
+    assert_eq!(view.report.thinking_stripped_count, 0);
+}
+
+#[tokio::test]
+async fn anthropic_omitted_cache_usage_fields_still_report_input_tokens() {
+    let events = vec![
+        json!({"type":"message_start","message":{"role":"assistant","content":[],"usage":{"input_tokens":42,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":8}}),
+        json!({"type":"message_stop"}),
+    ];
+    let mock = mock(200, "text/event-stream", &sse(&events), 64).await;
+    let (client, model) = setup(&mock.url, ApiKind::AnthropicMessages);
+    let message = client
+        .complete(
+            &model,
+            input(),
+            RequestOptions::default(),
+            RequestControl::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(message.usage.input_tokens, Some(42));
+    assert_eq!(message.usage.output_tokens, Some(8));
+    assert_eq!(message.usage.cache_read_tokens, None);
+    assert_eq!(message.usage.cache_write_tokens, None);
+    assert_eq!(message.usage.total_tokens(), Some(50));
 }
 #[tokio::test]
 async fn anthropic_empty_tool_arguments_and_fragmented_arguments() {

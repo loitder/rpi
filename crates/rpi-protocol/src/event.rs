@@ -90,7 +90,7 @@ impl ServerEvent {
     }
 }
 
-/// Discriminated union of all 16 `ServerEvent` payloads defined by the `rpi-server` specification.
+/// Discriminated union of all 17 `ServerEvent` payloads defined by the `rpi-server` specification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "type")]
@@ -223,6 +223,18 @@ pub enum ServerEventPayload {
         /// Resolved approval request.
         approval: Box<ApprovalRequest>,
     },
+    /// Historical tool outputs were folded by context pruning to reclaim input token budget.
+    #[serde(rename = "context.pruned", rename_all = "camelCase")]
+    ContextPruned {
+        /// Active branch head item when pruning ran (`itm_*`).
+        anchor_item_id: ItemId,
+        /// What triggered pruning (`auto`, `manual`, or `overflow_recovery`).
+        trigger: crate::ContextTrigger,
+        /// Number of historical tool result nodes pruned in this batch.
+        pruned_count: usize,
+        /// Estimated input tokens reclaimed by this batch.
+        saved_tokens: u64,
+    },
 }
 
 impl ServerEventPayload {
@@ -246,6 +258,7 @@ impl ServerEventPayload {
             Self::ItemCompleted { .. } => "item.completed",
             Self::ApprovalRequested { .. } => "approval.requested",
             Self::ApprovalResolved { .. } => "approval.resolved",
+            Self::ContextPruned { .. } => "context.pruned",
         }
     }
 }

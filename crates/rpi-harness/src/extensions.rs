@@ -1,10 +1,18 @@
-use crate::{WorkspaceOptions, tools};
+use crate::{
+    WorkspaceOptions,
+    context::{build::tool_declaration_sort_key, govern::wrap_tool_for_stage_a},
+    permissions::Registry,
+    tools,
+};
 use rpi_agent::{
     AgentHooks, AgentMessage, AgentToolResult, BoxFuture, CancellationToken, HookError,
     ModelRetryContext, ModelRetryDecision, NextStepUpdate, NoHooks, RegisteredTool, RequestContext,
-    RequestUpdate, StepContext, StepDecision, ToolCallContext, ToolCallDecision,
+    RequestUpdate, StepContext, StepDecision, ToolBatchContext, ToolCallContext, ToolCallDecision,
 };
 use rpi_ai::Message;
+use rpi_policy::McpAnnotations;
+use rpi_protocol::{ToolDeclaration, ToolOrigin};
+use rpi_session::ArtifactStore;
 use std::sync::Arc;
 
 /// A compiled extension contributing tools and ordered policy hooks.
@@ -13,9 +21,9 @@ use std::sync::Arc;
 /// unique across builtins, MCP tools and extensions; session creation validates them.
 #[derive(Debug, Clone)]
 pub struct Extension {
-    pub(crate) origins: Vec<(RegisteredTool, rpi_protocol::ToolOrigin)>,
+    pub(crate) origins: Vec<(RegisteredTool, ToolOrigin)>,
     /// Advisory MCP annotations parsed from `tools/list` for registered MCP tools.
-    pub mcp_annotations: Vec<(RegisteredTool, rpi_policy::McpAnnotations)>,
+    pub mcp_annotations: Vec<(RegisteredTool, McpAnnotations)>,
     /// Human-readable source name used by applications to identify this extension.
     pub name: String,
     /// Additional tools registered when the session opens.
@@ -26,6 +34,7 @@ pub struct Extension {
 
 impl Extension {
     /// Creates an empty extension with a source name.
+    #[must_use]
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             origins: Vec::new(),
@@ -50,18 +59,96 @@ impl Extension {
     }
 }
 
-pub(crate) fn tools(
+/// Assembles, deterministically sorts, wraps with Stage A output offloading, and registers
+/// provenance for all workspace tools (Builtin + Extension + MCP).
+pub(crate) fn assemble_workspace_tools(
     settings: &WorkspaceOptions,
     sandbox_mode: &rpi_policy::SandboxMode,
-) -> Vec<RegisteredTool> {
-    let mut result = tools::builtins(settings, sandbox_mode);
-    result.extend(
-        settings
-            .extensions
-            .iter()
-            .flat_map(|extension| extension.tools.iter().cloned()),
-    );
-    result
+    artifacts: &ArtifactStore,
+) -> (Vec<RegisteredTool>, Vec<ToolDeclaration>, Registry) {
+    struct RawEntry {
+        raw: RegisteredTool,
+        origin: ToolOrigin,
+        annotations: Option<McpAnnotations>,
+        decl: ToolDeclaration,
+    }
+
+    let mut entries: Vec<RawEntry> = Vec::new();
+    for raw in tools::builtins(settings, sandbox_mode, artifacts) {
+        let decl = ToolDeclaration {
+            name: raw.declaration().name.clone(),
+            origin: ToolOrigin::Builtin,
+            description: raw.declaration().description.clone(),
+            parameters: Some(raw.declaration().parameters.clone()),
+        };
+        entries.push(RawEntry {
+            raw,
+            origin: ToolOrigin::Builtin,
+            annotations: None,
+            decl,
+        });
+    }
+
+    for extension in &settings.extensions {
+        for raw in &extension.tools {
+            let origin = extension
+                .origins
+                .iter()
+                .find(|(handle, _)| handle.same_registration(raw))
+                .map(|(_, origin)| origin.clone())
+                .unwrap_or_else(|| ToolOrigin::Extension {
+                    name: extension.name.clone(),
+                });
+            let annotations = extension
+                .mcp_annotations
+                .iter()
+                .find(|(handle, _)| handle.same_registration(raw))
+                .map(|(_, ann)| *ann);
+            let decl = ToolDeclaration {
+                name: raw.declaration().name.clone(),
+                origin: origin.clone(),
+                description: raw.declaration().description.clone(),
+                parameters: Some(raw.declaration().parameters.clone()),
+            };
+            entries.push(RawEntry {
+                raw: raw.clone(),
+                origin,
+                annotations,
+                decl,
+            });
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        tool_declaration_sort_key(&a.decl).cmp(&tool_declaration_sort_key(&b.decl))
+    });
+
+    let mut registry = Registry::default();
+    let mut wrapped_tools = Vec::with_capacity(entries.len());
+    let mut declarations = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        let wrapped = wrap_tool_for_stage_a(
+            entry.raw.clone(),
+            entry.origin.clone(),
+            artifacts.clone(),
+            settings.context.clone(),
+        );
+        // Register BOTH the wrapped handle (stored in AgentContext.tools) and the raw handle
+        // (stored in Extension.tools) so provenance and MCP annotations never degrade to Dynamic.
+        registry.register(wrapped.clone(), entry.origin.clone(), entry.annotations);
+        registry.register(entry.raw, entry.origin.clone(), entry.annotations);
+
+        declarations.push(ToolDeclaration {
+            name: wrapped.declaration().name.clone(),
+            origin: entry.origin,
+            description: wrapped.declaration().description.clone(),
+            parameters: Some(wrapped.declaration().parameters.clone()),
+        });
+        wrapped_tools.push(wrapped);
+    }
+
+    (wrapped_tools, declarations, registry)
 }
 
 pub(crate) fn hooks(settings: &WorkspaceOptions) -> Arc<dyn AgentHooks> {
@@ -73,6 +160,7 @@ pub(crate) fn hooks(settings: &WorkspaceOptions) -> Arc<dyn AgentHooks> {
             .collect(),
     })
 }
+
 #[derive(Debug)]
 struct HookChain {
     hooks: Vec<Arc<dyn AgentHooks>>,
@@ -133,8 +221,6 @@ impl AgentHooks for HookChain {
         cancellation: CancellationToken,
     ) -> BoxFuture<'_, Result<Vec<Message>, HookError>> {
         Box::pin(async move {
-            // Each converter receives the model messages emitted by its predecessor.
-            // Custom application entries are available to the first converter.
             let mut current = messages;
             let mut converted = Vec::new();
             if self.hooks.is_empty() {
@@ -205,6 +291,22 @@ impl AgentHooks for HookChain {
                     .await?;
             }
             Ok(result)
+        })
+    }
+
+    fn after_tool_batch(
+        &self,
+        context: ToolBatchContext,
+        mut results: Vec<AgentToolResult>,
+        cancellation: CancellationToken,
+    ) -> BoxFuture<'_, Result<Vec<AgentToolResult>, HookError>> {
+        Box::pin(async move {
+            for hook in &self.hooks {
+                results = hook
+                    .after_tool_batch(context.clone(), results, cancellation.clone())
+                    .await?;
+            }
+            Ok(results)
         })
     }
 

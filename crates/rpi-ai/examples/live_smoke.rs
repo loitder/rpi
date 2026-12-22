@@ -3,8 +3,8 @@ mod common;
 
 use rpi_ai::{
     AssistantContent, ContentDelta, Context, Message, ModelCapabilities, RequestControl,
-    RequestOptions, StopReason, StreamEvent, Tool, ToolChoice, ToolResultMessage, UserContent,
-    UserMessage,
+    RequestOptions, StopReason, StreamEvent, SystemBlock, Tool, ToolChoice, ToolResultMessage,
+    UserContent, UserMessage,
 };
 use serde_json::json;
 use std::{
@@ -68,10 +68,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let mut context = Context {
-        system_prompt: Some(
-            "Call echo once with text rpi-ai. After receiving its result, reply with exactly the complete tool result, without quotes or explanation."
-                .into(),
-        ),
+        system: vec![SystemBlock::new(
+            "Call echo once with text rpi-ai. After receiving its result, reply with exactly the complete tool result, without quotes or explanation.",
+        )],
         messages: vec![Message::User(UserMessage {
             content: vec![UserContent::Text("Run the echo check now.".into())],
         })],
@@ -85,6 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "additionalProperties": false
             }),
         }],
+        ..Default::default()
     };
     let started = Instant::now();
     let first = client

@@ -9,7 +9,7 @@
 | 历史痛点 | 为什么会混淆 | 全仓统一约定 |
 | :--- | :--- | :--- |
 | **`Fact` / `Record` 黑话** | 旧代码沿用事件溯源术语：`Record`（信封：版本号+序号+时间戳）包着 `Fact`（信纸：发生了什么事），阅读成本高且容易泄漏到上层。 | 磁盘流水账的一行统一叫 **`LogRecord`**（第 1 行为独占 `Header`，第 2..N 行为 15 种可追加 **`LogEvent`**）；`LogEvent` 仅作为 `rpi-harness -> rpi-session` 的受控写入协议，不污染客户端/UI 业务词汇。 |
-| **`SessionEntry` vs `Item`** | 模型一次回复可能含 `[思考 + 文本 + 工具A + 工具B]`：在**对话树**上这是一整块不可拆分节点（切分支/压缩的最小单位）；但在 **UI 界面**上需要拆成独立思考块、回复气泡、工具卡片（并合并对应工具结果）。旧代码两者都用混，极其割裂。 | 对话树上的不可变节点统一叫 **`HistoryNode`**（4 变体强类型）；面向客户端/UI 展示的卡片单元统一叫 **`Item`**；发给 LLM 前实时编译出的叫 **`CompiledContext`**。 |
+| **`SessionEntry` vs `Item`** | 模型一次回复可能含 `[思考 + 文本 + 工具A + 工具B]`：在**对话树**上这是一整块不可拆分节点（切分支/压缩的最小单位）；但在 **UI 界面**上需要拆成独立思考块、回复气泡、工具卡片（并合并对应工具结果）。旧代码两者都用混，极其割裂。 | 对话树上的不可变节点统一叫 **`HistoryNode`**（4 变体强类型）；面向客户端/UI 展示的卡片单元统一叫 **`Item`**；发给 LLM 前实时由 `build_session_context` 构建出的叫 **`SessionContext`**。 |
 | **`cursor` 一词两用** | 旧代码既把“对话树当前停在哪个节点”叫 `cursor`，又把“列表翻页位置”叫 `cursor`。 | 当前活跃分支末尾指针全仓统一叫 **`head`**（树内 `head_node_id`，对外协议 `head_item_id`）；**`cursor` 仅专用于分页**。 |
 
 ---
@@ -40,14 +40,14 @@
              ┌─────────────────┘               │               └─────────────────┐
              ▼                                 ▼                                 ▼
    【视图 1：摘要名片】                【视图 2：UI 展示流】              【视图 3：模型输入】
-   Session (meta.json)                Item / Run / StepSummary          CompiledContext
+   Session (meta.json)                Item / Run / StepSummary          SessionContext / View
    ──────────────────                 ────────────────────────          ──────────────────
    给列表、搜索、侧边栏用               给 TUI / Web / SDK 渲染用         给 LLM 推理 & GET /context 用
    (标题/项目/分支/用量/状态)           (聊天气泡、工具卡片、步骤统计)      (System+Tools+环境Diff+活动分支)
    [归属: rpi-session]                [归属: rpi-session]               [归属: rpi-harness::context]
 ```
 
-> **零漂移保证**：`rpi-session` 负责维护唯一真相源并产出**视图 1（摘要名片）**与**视图 2（UI 展示流）**；`rpi-harness::context` 负责从同一份 `SessionState` 产出**视图 3（模型输入）**，且真实送模与 `GET /v1/sessions/{id}/context`（含未加载会话离线查询）调用同一个 `compile` 函数。
+> **零漂移保证**：`rpi-session` 负责维护唯一真相源并产出**视图 1（摘要名片）**与**视图 2（UI 展示流）**；`rpi-harness::context` 负责从同一份 `SessionState` 产出**视图 3（模型输入）**，且真实送模与 `GET /v1/sessions/{id}/context`（含未加载会话离线查询）调用同一个 `build_session_context` 函数。
 
 ---
 
@@ -105,7 +105,7 @@ stateDiagram-v2
 
 ### 3. 流水账（`events.jsonl`）里的 `Header` + 4 类 15 种可追加 `LogEvent`
 
-所有落盘记录均为全量 `camelCase` JSON（与 HTTP/OpenAPI/SSE 完全统一，仅 `config.toml` 保持 `snake_case`）。第 1 行固定由 `SessionLog` 独占写入 `Header`（编译期禁止经 `commit()` 重复提交），第 2..N 行按语义归为 4 组共 **15 种可追加 `LogEvent`**（完整 Rust 结构体见 [02-crate-boundaries-and-api.md 第三节](./02-crate-boundaries-and-api.md#34-schema-v4-日志信封header--15-种可追加-logeventcratesrpi-sessionsrcrecordrs)，磁盘语义见 [03-session-persistence.md](../context-management/03-session-persistence.md)）：
+所有落盘记录均为全量 `camelCase` JSON（与 HTTP/OpenAPI/SSE 完全统一，仅 `config.toml` 保持 `snake_case`）。第 1 行固定由 `SessionLog` 独占写入 `Header`（编译期禁止经 `commit()` 重复提交），第 2..N 行按语义归为 4 组共 **15 种可追加 `LogEvent`**（完整 Rust 结构体与存储接口见 [02-crate-boundaries-and-api.md 第三节](./02-crate-boundaries-and-api.md#34-schema-v4-日志信封header--15-种可追加-logeventcratesrpi-sessionsrcrecordrs)，端到端落盘编排示例见 [03-formats-and-examples.md](./03-formats-and-examples.md)）：
 
 1. **档案与环境（Metadata & Environment：第 1 行 `header` + 2 种可追加）**
    - `header`（第 1 行不可变开户档案：ID、`cwd`、`WorkspaceIdentity`、`origin`、初始模型与标题；由 `SessionLog` 独占落盘）；
@@ -160,6 +160,6 @@ HTTP REST、SDK（`LocalClient` / `HttpClient`）、CLI 与 TUI 严格共用同�
 | 重复的 `cwd` + `workspace.cwd` | 顶层唯一 **`cwd`** + `WorkspaceIdentity`（`projectId`/`repoRoot`/`gitBranch`） | 绝不重复存两份路径 |
 | `ArtifactWriter`（带读方法） / `UserSource` / 双 Trigger | **`ArtifactStore`** / 复用 **`InputDelivery`** / 统一 **`ContextTrigger`** | 命名名实相符，砍掉冗余平行枚举 |
 | JSON 大小写混搭（`snake_case` 嵌 `camelCase`） | 全仓 JSON 100% 统一 **`camelCase`**（仅 `config.toml` 用 `snake_case`） | 零包装转换、`jq` 排障零心智负担 |
-| `ContextProjection` / `PromptSnapshot` | **`CompiledContext`**（内部）→ **`SessionContextView`**（对外） | 在线/离线唯一编译管线 |
+| `ContextProjection` / `PromptSnapshot` | **`SessionContext`**（内部，由 `build_session_context` 构建）→ **`SessionContextView`**（对外） | 在线/离线唯一构建管线 |
 | 两套 `fresh_session_id()` | **`rpi_session::fresh_session_id()`** | 删除 `rpi-server` 重复实现 |
 | `Turn`（二义性旧词） | **禁用** | 严格用 `Run`（用户任务）与 `Step`（步迭代） |

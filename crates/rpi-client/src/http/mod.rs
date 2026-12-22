@@ -25,10 +25,11 @@ use rpi_protocol::{
     DeleteSessionResponse, EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest,
     ExpandSkillResponse, ExportFormat, ExportedSession, ForkSessionRequest, GcOptions, GcReport,
     HealthResponse, Item, ListPage, ModelInfo, OpenSessionRequest, OpenSessionResponse,
-    PublicConfig, ReadyResponse, RepairReport, RepairTarget, ResolveSessionPrefixResponse,
-    RevokeGrantResponse, Run, RunId, ServerInfo, Session, SessionId, SessionKind,
-    SessionPermissionsView, SessionResources, SessionScopeFilter, SessionTreeView, SortOrder,
-    StartRunRequest, StepSummary, UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    PruneSessionRequest, PruneSessionResponse, PublicConfig, ReadyResponse, RepairReport,
+    RepairTarget, ResolveSessionPrefixResponse, RevokeGrantResponse, Run, RunId, ServerInfo,
+    Session, SessionContextView, SessionId, SessionKind, SessionPermissionsView, SessionResources,
+    SessionScopeFilter, SessionTreeView, SortOrder, StartRunRequest, StepSummary,
+    UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{fmt, sync::Arc};
@@ -522,6 +523,29 @@ impl RpiClient for HttpClient {
                 params.push(("limit".into(), limit.to_string()));
             }
             self.request_json(Method::GET, &path, &params, &[], None)
+                .await
+        })
+    }
+
+    fn get_session_context<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<SessionContextView, ClientError>> {
+        Box::pin(async move {
+            let path = format!("/v1/sessions/{session_id}/context");
+            self.request_json(Method::GET, &path, &[], &[], None).await
+        })
+    }
+
+    fn prune_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        req: PruneSessionRequest,
+    ) -> BoxFuture<'a, Result<PruneSessionResponse, ClientError>> {
+        Box::pin(async move {
+            let path = format!("/v1/sessions/{session_id}/prune");
+            let body = Self::serialize_body(&req)?;
+            self.request_json(Method::POST, &path, &[], &[], Some(body))
                 .await
         })
     }

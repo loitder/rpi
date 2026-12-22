@@ -160,7 +160,9 @@ fn approval_kind(tool_name: &str, origin: &ToolOrigin) -> ApprovalKind {
 }
 
 impl Session {
-    fn effective_sandbox_status(&self) -> (rpi_policy::SandboxMode, bool, Option<String>) {
+    pub(super) fn effective_sandbox_status(
+        &self,
+    ) -> (rpi_policy::SandboxMode, bool, Option<String>) {
         let sandbox_mode = crate::permissions::effective_sandbox_mode(
             self.settings.permissions.mode,
             &self.approvals.policy_snapshot,
@@ -187,13 +189,19 @@ impl Session {
         &mut self,
         sandbox_mode: &rpi_policy::SandboxMode,
     ) -> Result<(), SessionError> {
-        let tools = crate::extensions::tools(&self.settings, sandbox_mode);
-        let registry = Registry::new(&self.settings, &tools);
-        let context = rpi_agent::AgentContext::new()
-            .with_system_prompt(&self.resources.system_prompt)
+        let (tools, declarations, registry) = crate::extensions::assemble_workspace_tools(
+            &self.settings,
+            sandbox_mode,
+            &self.artifacts,
+        );
+        let context = self
+            .environment
+            .context
+            .clone()
             .with_tools(tools)
             .map_err(|err| SessionError::Invalid(err.to_string()))?;
         self.approvals.registry = registry;
+        self.frozen_env.tools = declarations;
         self.environment.context = context;
         Ok(())
     }
@@ -219,7 +227,7 @@ impl Session {
             self.settings.permissions.mode,
             &self.approvals.policy_snapshot,
         );
-        if next_sandbox != previous_sandbox && self.active.is_none() {
+        if next_sandbox != previous_sandbox && !self.is_busy() {
             self.rebuild_tools_for_sandbox(&next_sandbox)?;
         }
         Ok(())
@@ -243,7 +251,7 @@ impl Session {
             crate::permissions::effective_sandbox_mode(previous, &self.approvals.policy_snapshot);
         let next_sandbox =
             crate::permissions::effective_sandbox_mode(mode, &self.approvals.policy_snapshot);
-        if self.active.is_some() && previous_sandbox != next_sandbox {
+        if self.is_busy() && previous_sandbox != next_sandbox {
             return Err(self.busy_error());
         }
         self.settings.permissions.mode = mode;

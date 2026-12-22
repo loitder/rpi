@@ -173,6 +173,14 @@ pub enum ServerError {
     /// Compaction boundary item does not lie on a valid retention boundary.
     #[error("{0}")]
     InvalidCompactionBoundary(String),
+    /// Prompt context exceeded model window limits after bounded Layer 4 overflow recovery.
+    #[error("{message}")]
+    ContextOverflow {
+        /// Human-readable overflow diagnostic message.
+        message: String,
+        /// Structured diagnostic metadata (`modelId`, `tokensBefore`, `tokensAfter`, `breakdown`, `hint`).
+        details: serde_json::Map<String, serde_json::Value>,
+    },
     /// Session JSONL log is exclusively locked by another active owner.
     #[error("session log is locked by another active owner: {0}")]
     SessionLocked(String),
@@ -236,6 +244,7 @@ impl ServerError {
             Self::InvalidApprovalDecision(_)
             | Self::InvalidCursor(_)
             | Self::InvalidCompactionBoundary(_)
+            | Self::ContextOverflow { .. }
             | Self::NonTextArtifact(_) => 422,
             Self::SessionLocked(_) => 423,
             Self::ServerOverloaded { .. } => 429,
@@ -376,6 +385,14 @@ impl ServerError {
             Self::InvalidCompactionBoundary(msg) => {
                 ApiErrorBody::new(ErrorCode::InvalidCompactionBoundary, msg.clone())
             }
+            Self::ContextOverflow { message, details } => {
+                let body = ApiErrorBody::new(ErrorCode::ContextOverflow, message.clone());
+                if details.is_empty() {
+                    body
+                } else {
+                    body.with_details(details.clone())
+                }
+            }
             Self::SessionLocked(_) => ApiErrorBody::new(ErrorCode::SessionLocked, self.to_string()),
             Self::ServerOverloaded { message, .. } => {
                 ApiErrorBody::new(ErrorCode::ServerOverloaded, message.clone())
@@ -456,6 +473,9 @@ impl From<SessionError> for ServerError {
             },
             SessionError::InvalidApprovalDecision(msg) => Self::InvalidApprovalDecision(msg),
             SessionError::UnknownSkill(name) => Self::SkillNotFound(name),
+            SessionError::ContextOverflow { message, details } => {
+                Self::ContextOverflow { message, details }
+            }
             SessionError::Faulted(msg) => Self::SessionFaulted(msg),
             SessionError::Closed => Self::SessionFaulted("session is closed".into()),
             SessionError::ShuttingDown => Self::ServerShuttingDown,
@@ -464,7 +484,17 @@ impl From<SessionError> for ServerError {
                 message: err.to_string(),
             },
             SessionError::Incomplete { reason, .. } => Self::Internal(reason),
-            SessionError::Run { source, .. } => Self::Internal(source.to_string()),
+            SessionError::Run { .. } => {
+                let api = error.to_api_error();
+                if api.known_code() == Some(ErrorCode::ContextOverflow) {
+                    Self::ContextOverflow {
+                        message: api.message,
+                        details: api.details.unwrap_or_default(),
+                    }
+                } else {
+                    Self::Internal(api.message)
+                }
+            }
             SessionError::RunFailed(inner) => match inner.as_ref() {
                 SessionError::Store(err) => Self::from(match err {
                     StoreError::NotFound(id) => StoreError::NotFound(id.clone()),
@@ -486,13 +516,30 @@ impl From<SessionError> for ServerError {
                     },
                     StoreError::ArtifactNotFound(id) => StoreError::ArtifactNotFound(id.clone()),
                     StoreError::NonTextArtifact(id) => StoreError::NonTextArtifact(id.clone()),
+                    StoreError::InvalidCompactionBoundary(msg) => {
+                        StoreError::InvalidCompactionBoundary(msg.clone())
+                    }
                     other => StoreError::Invalid(other.to_string()),
                 }),
                 SessionError::BlankInput => Self::BlankInput,
                 SessionError::UnknownSkill(name) => Self::SkillNotFound(name.clone()),
+                SessionError::ContextOverflow { message, details } => Self::ContextOverflow {
+                    message: message.clone(),
+                    details: details.clone(),
+                },
                 SessionError::ShuttingDown => Self::ServerShuttingDown,
                 SessionError::Faulted(msg) => Self::SessionFaulted(msg.clone()),
-                other => Self::Internal(other.to_string()),
+                other => {
+                    let api = other.to_api_error();
+                    if api.known_code() == Some(ErrorCode::ContextOverflow) {
+                        Self::ContextOverflow {
+                            message: api.message,
+                            details: api.details.unwrap_or_default(),
+                        }
+                    } else {
+                        Self::Internal(other.to_string())
+                    }
+                }
             },
             SessionError::Io { path, source } => {
                 Self::Internal(format!("I/O error accessing {}: {source}", path.display()))

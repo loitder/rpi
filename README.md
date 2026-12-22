@@ -12,7 +12,7 @@
 [![OpenAPI 3.1](https://img.shields.io/badge/OpenAPI-3.1-6BA539.svg)](docs/api.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-[核心亮点](#核心亮点) · [60 秒上手](#60-秒快速上手) · [安全与沙箱](#纵深安全与-os-硬沙箱) · [SDK 嵌入](#作为-rust-sdk-嵌入) · [架构与 Crates](#架构与工作区9-crates) · [文档](#深度文档)
+[核心亮点](#核心亮点) · [60 秒上手](#60-秒快速上手) · [安全与沙箱](#纵深安全与-os-硬沙箱) · [SDK 嵌入](#作为-rust-sdk-嵌入) · [架构与 Crates](#架构与工作区10-crates) · [文档](#深度文档)
 
 </div>
 
@@ -24,9 +24,9 @@
 
 - **一套内核，全端统一控制面（Daemon-First）**：默认自动拉起并复用本机共享后台 Daemon（`unix://$RPI_HOME/run/rpi.sock`），CLI、桌面端与多终端共享同一 `ServerCore` 无锁冲突；需单进程隔离时传 `--embedded`；也支持 `rpi serve` + `rpi attach` 远程挂载与 `git diff | rpi run --json` 无头管道。
 - **纵深安全与可审计策略**：内置递归下降 **Shell AST 解析器**（拆解复合命令、重定向与包装器）+ 符号链接祖先校验 + **macOS Seatbelt / Linux `bwrap` OS 级硬沙箱** + `Deny > Ask > Allow` 确定性策略引擎。无交互通道默认 **Fail-Closed**，并支持离线策略推演与完整决策追踪（`rpi doctor check`）。
-- **Git 风格的不可变会话树**：基于 JSONL Schema v3 持久化，所有状态先 `sync_data` 落盘再推进副作用，崩溃自动恢复且不重放工具；只读查询与 `fork` 零锁解耦；随时 `/tree` 查看、`/checkout` 切分支、`/compact` 压缩上下文。
-- **模型无关，会话中无缝切换**：流式优先适配 OpenAI Chat（兼容 DeepSeek / vLLM 等）与 Anthropic Messages（原生保留 Thinking 签名与预算控制），支持会话中途 `/model` 原子切换模型并自动做跨协议上下文转换。
-- **纯 Rust 分层架构，按需取用**：全仓 9 个职责清晰的 Crate，全局 `#![forbid(unsafe_code)]`，解耦配置、策略、引擎与传输层。你可以只装 CLI，也可以按需引入 `rpi-ai` / `rpi-agent` / `rpi-harness` / `rpi-client` 构建自己的 Agent 产品。
+- **Git 风格的不可变会话树与四层上下文治理**：基于目录型 Schema v4 持久化（`ses_*/{events.jsonl,meta.json,artifacts/,backups/}`），所有状态先 `sync_data` 落盘再推进副作用，只读查询与 `fork` 零锁解耦；内置缓存前缀锁定的 **四层长上下文引擎**（大输出外置 `ArtifactStore` + `read("artifact://...")` 回读 → 缓存感知批量 `Prune` → Cache-Safe `Split-Run` 5 节锚定 `Compact` → 步内两级 `ContextOverflow` 抢救），随时 `/tree` 查看、`/checkout` 切分支、`/context` 审计窗口预算、`/prune` 裁剪旧输出、`/compact` 压缩历史。
+- **模型无关，会话中无缝切换**：流式优先适配 OpenAI Chat（兼容 DeepSeek / vLLM 等，`prompt_cache_key` 路由）与 Anthropic Messages（原生 3 断点 Prompt Caching 与 Thinking 签名回放），支持会话中途 `/model` 原子切换模型并自动做幂等跨协议上下文转换。
+- **纯 Rust 分层架构，按需取用**：全仓 10 个职责清晰的 Crate，全局 `#![forbid(unsafe_code)]`，解耦配置、策略、存储、引擎与传输层。你可以只装 CLI / Desktop，也可以按需引入 `rpi-ai` / `rpi-agent` / `rpi-session` / `rpi-harness` / `rpi-client` 构建自己的 Agent 产品。
 
 ---
 
@@ -204,26 +204,29 @@ async fn run_agent() -> Result<(), Box<dyn std::error::Error>> {
 
 ---
 
-## 架构与工作区（9 Crates）
+## 架构与工作区（10 Crates）
 
-全仓统一遵循 **`Session (ses_*) → Run (run_*) → Step → Item (itm_*)`** 四层领域模型与 **`Approval (apr_*)`** 审批契约。依赖方向严格单向，配置与策略完全通过纯依赖注入（DI）进入引擎层：
+全仓统一遵循 **`Session (ses_*) → Run (run_*) → Step → Item (itm_*) / Artifact (art_*)`** 领域模型与 **`Approval (apr_*)`** 审批契约。依赖方向严格单向，配置与策略完全通过纯依赖注入（DI）进入引擎层：
 
 ```mermaid
 flowchart LR
-    CLI["apps/rpi-cli<br/>(TUI / resume / attach / run / serve / session / doctor)"] --> Client
+    CLI["apps/rpi-cli & rpi-desktop<br/>(TUI / Desktop / attach / run / serve / session / doctor)"] --> Client
     Other["Web / IDE / 多语言 SDK"] -->|HTTP REST + SSE| Server
 
     subgraph Transport["统一客户端与控制面"]
-        Client["rpi-client<br/>(LocalClient / HttpClient)"]
+        Client["rpi-client<br/>(LocalClient / HttpClient / Daemon)"]
         Server["rpi-server<br/>(ServerCore + axum + OpenAPI 3.1)"]
         Client -->|embedded / HTTP / Unix| Server
     end
 
     subgraph Engine["执行引擎（零 TOML / 纯注入）"]
-        Harness["rpi-harness<br/>(Runtime / JSONL v3 / Skills / MCP)"]
+        Harness["rpi-harness<br/>(Runtime / 四层上下文治理 / Skills / MCP)"]
+        Session["rpi-session<br/>(纯同步 Schema v4 / ArtifactStore / SessionStore)"]
         Agent["rpi-agent<br/>(Run → Step 状态机 / Hooks)"]
-        AI["rpi-ai<br/>(OpenAI / Anthropic 流式适配)"]
+        AI["rpi-ai<br/>(OpenAI / Anthropic 流式适配 & CacheHints)"]
         Server --> Harness --> Agent --> AI
+        Server --> Session
+        Harness --> Session
     end
 
     Protocol["rpi-protocol (领域模型与线协议)"] -.-> Transport
@@ -234,15 +237,16 @@ flowchart LR
 
 | Crate | 分层 | 核心职责 | 文档 |
 | --- | --- | --- | --- |
-| `rpi-cli` | 前端 | 纯客户端命令行入口：`rpi`（全屏 TUI）、`resume`、`attach`、`run`、`serve`、`session`、`doctor` | [README](apps/rpi-cli/README.md) |
-| `rpi-client` | SDK | 官方 Rust SDK：`RpiClient` trait、`HttpClient`（TCP / Unix / SSE 自动重连）与 `LocalClient`（`embedded`） | [README](crates/rpi-client/README.md) |
+| `rpi-cli` | 前端 | 纯客户端命令行入口：`rpi`（全屏 TUI）、`resume`、`attach`、`run`、`serve`、`daemon`、`session`、`doctor` | [README](apps/rpi-cli/README.md) |
+| `rpi-client` | SDK | 官方 Rust SDK：`RpiClient` trait、`HttpClient`（TCP / Unix / SSE 自动重连）、`LocalClient`（`embedded`）与本机 Daemon 引擎 | [README](crates/rpi-client/README.md) |
 | `rpi-server` | 控制面 | 传输无关 `ServerCore`、`ServerHost` 生命周期装配、`axum` REST/SSE 服务与 OpenAPI 3.1 导出 | [README](crates/rpi-server/README.md) |
-| `rpi-harness` | 运行时 | 多会话 `Runtime`、JSONL v3 崩溃安全持久化、无锁 `SessionStore`、对话树、内置工具、Skills 与 stdio MCP | [README](crates/rpi-harness/README.md) |
-| `rpi-agent` | 核心循环 | 内存态 `Run → Step` 四阶段状态机、工具校验与调度、Hooks、`steer`/`follow_up` 队列与提交屏障 | [README](crates/rpi-agent/README.md) |
-| `rpi-ai` | 模型适配 | 流式优先 LLM SDK（OpenAI Chat / Anthropic Messages）、Thinking & Usage 归一化与跨模型转换 | [README](crates/rpi-ai/README.md) |
-| `rpi-protocol` | 横向契约 | 全仓共享领域模型、带前缀 ID、`ServerEvent`、统一错误码与可选 `openapi` 派生（零运行时依赖） | [README](crates/rpi-protocol/README.md) |
-| `rpi-policy` | 安全内核 | 零 UI / 零 TOML 纯内存策略内核：规则编译、Shell AST 与路径防绕过、OS 沙箱与脱敏诊断 | [README](crates/rpi-policy/README.md) |
-| `rpi-config` | 配置组件 | 全仓唯一配置与状态组件：`RpiHome` 路径布局、宿主/项目双 Schema 解析、`${ENV_VAR}` 展开、脱敏视图与 `workspaces.toml` 原子存储 | [README](crates/rpi-config/README.md) |
+| `rpi-harness` | 运行时 | 多会话 `Runtime`、同源 `build_session_context` 与四层长上下文治理、审批屏障、内置工具、Skills 与 stdio MCP | [README](crates/rpi-harness/README.md) |
+| `rpi-session` | 存储域 | 纯同步 Schema v4 目录存储（`events.jsonl`、`meta.json`、`ArtifactStore`）、不可变对话树与无锁 `SessionStore` | [README](crates/rpi-session/README.md) |
+| `rpi-agent` | 核心循环 | 内存态 `Run → Step` 四阶段状态机、工具校验与批次汇合 Hooks、`steer`/`follow_up` 队列与提交屏障 | [README](crates/rpi-agent/README.md) |
+| `rpi-ai` | 模型适配 | 流式优先 LLM SDK（OpenAI Chat / Anthropic Messages）、分段 `SystemBlock` + `CacheHints`、Thinking & Usage 归一化与幂等跨模型转换 | [README](crates/rpi-ai/README.md) |
+| `rpi-protocol` | 横向契约 | 全仓共享领域模型、带前缀 ID、`SessionContextView`、`ServerEvent`、统一错误码与可选 `openapi` 派生（零运行时依赖） | [README](crates/rpi-protocol/README.md) |
+| `rpi-policy` | 安全内核 | 零 UI / 零 TOML 纯内存策略内核：规则编译、Shell AST 与路径/`artifact://` 防绕过、OS 沙箱与脱敏诊断 | [README](crates/rpi-policy/README.md) |
+| `rpi-config` | 配置组件 | 全仓唯一配置与状态组件：`RpiHome` 路径布局、宿主/项目双 Schema（含 `[context]`）、`${ENV_VAR}` 展开与 `workspaces.toml` 原子存储 | [README](crates/rpi-config/README.md) |
 
 ---
 
@@ -250,6 +254,8 @@ flowchart LR
 
 - **[整体架构与统一领域模型](docs/architecture.md)**：四层领域模型、核心系统不变量、执行链路、持久化恢复与权限契约。
 - **[控制面 API 与线协议规范](docs/api.md)**：完整 HTTP REST 端点、SSE 事件流、错误码、鉴权边界与 `config.toml` 配置参考。
+- **[会话管理与 Schema v4 存储规范](docs/session-management/README.md)**：单会话目录布局、无锁 `SessionStore`、`ArtifactStore`、Draft 延迟物化与崩溃恢复细则。
+- **[上下文引擎与四层长会话治理方案](docs/context-management/README.md)**：4 块缓存友好拼装、双源预算锚定、两阶段工具输出预算、缓存感知 `Prune`、`Split-Run` 锚定 `Compact` 与同源 `SessionContextView`。
 - **[权限与审批体系方案](docs/permission-approval/README.md)**：行业横向调研、四层纵深防御设计、Shell AST 规则与 OS 沙箱细则。
 - **[工程协作指南](AGENTS.md)**：依赖红线、领域词汇、代码风格与提交规范。
 

@@ -1,6 +1,6 @@
 # rpi-harness
 
-Coding Agent 的原生执行宿主。对外对齐四层领域模型（`Session → Run → Step → Item`）与 `rpi-protocol` 契约，提供多会话 `Runtime`、JSONL Schema v3 持久化与崩溃恢复、无锁只读 `SessionStore`（含 `fork`）、权限审批屏障、内置工作区工具、`AGENTS.md` + `Skill`（按需加载与 `Skill::expand`）、扩展 Hooks 与 stdio MCP 接入。
+Coding Agent 的原生执行宿主。对外对齐四层领域模型（`Session → Run → Step → Item / Artifact`）与 `rpi-protocol` 契约，提供多会话 `Runtime`、目录型 Schema v4 持久化与崩溃恢复、四层上下文治理引擎（`context`）、权限审批屏障、内置工作区工具、`AGENTS.md` + `Skill`（按需加载与 `Skill::expand`）、扩展 Hooks 与 stdio MCP 接入。
 
 ## 快速嵌入
 
@@ -17,7 +17,9 @@ async fn run_task(client: Client, model: Model) -> Result<(), Box<dyn std::error
             max_steps: 16,
             ..Default::default()
         },
-        persistence: SessionPersistence::Jsonl("ses_demo.jsonl".into()),
+        persistence: SessionPersistence::Persisted {
+            store_root: "/path/to/sessions".into(),
+        },
         ..SessionOptions::new(client, model)
     }).await?;
 
@@ -37,13 +39,12 @@ async fn run_task(client: Client, model: Model) -> Result<(), Box<dyn std::error
 
 - **`Runtime` 与 `SessionHandle`**：
   - `Runtime::create_session` / `open_session` / `session` / `list` / `close_session` / `shutdown` 统一管理活跃会话任务与独占文件锁。
-  - `SessionHandle` 提供 `submit` / `submit_with_options`、`wait`、`steer` / `follow_up` / `clear_inputs`、`cancel`、`run` / `runs` / `steps` / `items` / `tree` / `resources`、`checkout`、`compact`、`update_metadata`、`update_model`（空闲原子切换模型与请求选项）、`approvals` / `respond_approval`、`watch()`（权威 `SessionView`）与 `subscribe()`（有界 `ServerEvent` 广播，含 `reasoning_delta` / `text_delta` / `step.completed`）。
-- **步数、重试与预算**：
+  - `SessionHandle` 提供 `submit` / `submit_with_options`、`wait`、`steer` / `follow_up` / `clear_inputs`、`cancel`、`run` / `runs` / `steps` / `items` / `tree` / `resources` / `context_view`、`checkout`、`prune`、`compact`（支持非阻塞自动摘要）、`update_metadata`、`update_session`（空闲原子切换模型与请求选项）、`approvals` / `respond_approval`、`watch()`（权威 `SessionView`）与 `subscribe()`（有界 `ServerEvent` 广播）。
+- **步数、重试与四层上下文治理（`WorkspaceOptions::context`）**：
   - `WorkspaceOptions::max_steps`（默认 32）按 1-based `Step` 计数，超限以 `RunStatus::Incomplete(MaxSteps)` 结算；`model_retries`（默认 0）仅控制单步内瞬态模型流重试，**不消耗 `max_steps`**，也不重放工具。
-  - `context_budget` 启用保守消息序列化字节预算，`auto_compact = true` 超限时由模型生成摘要并在满足边界与预算时提交。
-- **JSONL Schema v3 持久化与无锁 `SessionStore`**：
-  - 仅读写 `SCHEMA_VERSION = 3`（拒绝旧版日志）；所有事实先 `sync_data` 确认再推进副作用。崩溃恢复备份并截断损坏尾行、将未结算 Run 记为 `incomplete (interrupted)`、过期未决审批并补齐未配对工具错误，绝不重放工具。
-  - `SessionStore` 提供无锁只读查询（`list_persisted` / `read_session` / `read_items` / `read_runs` / `read_steps` / `read_tree`）及 `fork_session`，绝不获取写锁、不修改目标文件、不启动 Session Owner。
+  - `ContextOptions` 驱动确定性 4 块拼装（分段 `Vec<SystemBlock>`、规范化 `Tools` + `prefix_hash`、冻结 `<environment_context>` / `<environment_delta>` / 子目录 `<nested_instructions>`、活跃分支与压后 4 块水合）及四层长上下文治理：Layer 1（单条 `32 KB / 400 行` 截断 + 单步 `96 KB` 批次折叠并落盘 `ArtifactStore`）、Layer 2（65% 水位缓存感知两梯队批量 `Prune` 至 50% 目标线）、Layer 3（85% 水位 Cache-Safe 快路径 / 慢路径 5 节锚定 `Compact` + `Split-Run`）、Layer 4（步内两级 `ContextOverflow` 抢救与防震荡硬熔断），并提供离线同源 `context::inspect_offline`。
+- **目录型 Schema v4 持久化（`rpi-session`）**：
+  - 会话采用自包含目录 `ses_*/{events.jsonl,meta.json,artifacts/,backups/}`（支持 `Memory` / `Draft` / `Persisted`）；所有事实先 `sync_data` 确认再推进副作用。崩溃恢复备份并截断损坏尾行、将未结算 Run 记为 `incomplete (interrupted)`、过期未决审批并补齐未配对工具错误，绝不重放工具。
 - **权限审批与资源边界**：
   - 默认自动允许工作区内内置只读工具（`read` / `grep` / `find` / `ls`），其余调用按 `WorkspaceOptions::permissions` 求值（`deny > ask > allow`）。嵌入式 SDK 默认关闭审批通道（fail-closed）；启用 `ApprovalChannel::Handle` 后可通过 `watch()` + `respond_approval` 应答。详见 [工具权限与审批契约](../../docs/architecture.md#5-工具权限与审批契约)。
   - 工具以宿主权限串行执行，`cwd` 不构成 OS 沙箱。
@@ -52,7 +53,7 @@ async fn run_task(client: Client, model: Model) -> Result<(), Box<dyn std::error
 
 | 工具 | 默认开启 | 行为要点 |
 | --- | --- | --- |
-| `read` | 是 | UTF-8 分页读取（默认 2000 行，最大 16 MiB），超限预览写临时 artifact |
+| `read` | 是 | UTF-8 工作区文件读取（默认 2000 行，最大 16 MiB）及同会话 `artifact://art_*` 分页回读 |
 | `edit` | 是 | 要求恰好一次精确匹配，返回 unified diff 并保留原换行符 |
 | `write` | 是 | 自动建父目录并写入文件，返回写入字节数 |
 | `bash` | 是 | 独立进程组执行 `bash --noprofile --norc -c`（默认 120s），取消/超时终止整组并回收 |

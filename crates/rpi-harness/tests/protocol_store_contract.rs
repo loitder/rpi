@@ -806,7 +806,11 @@ async fn server_ready_metadata_patch_force_close_multimodal_and_approval_contrac
     assert!(matches!(
         first_user,
         Message::User(user)
-            if matches!(user.content.as_slice(), [UserContent::Text(_), UserContent::Image { .. }])
+            if matches!(
+                user.content.as_slice(),
+                [UserContent::Text(env), UserContent::Text(prompt), UserContent::Image { .. }]
+                    if env.starts_with("<environment_context>") && prompt == "describe this"
+            )
     ));
 
     // 2. Metadata patch + model options patch while idle.

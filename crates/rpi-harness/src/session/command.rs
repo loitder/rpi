@@ -1,10 +1,11 @@
-use crate::{ApprovalMode, ContextProjection, ItemQuery, PromptSnapshot, SessionError};
+use crate::{ApprovalMode, ItemQuery, SessionError};
 use rpi_ai::{Client, Model, RequestOptions};
 use rpi_protocol::{
     ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ExpandSkillResponse, Input,
-    InputDelivery, Item, ItemId, ListPage, ModelOptionsPatch, Run, RunId, Sequence, Session,
-    SessionCloseReason, SessionPermissionsView, SessionResources, SessionTreeView, SortOrder,
-    StepSummary, UpdateSessionRequest,
+    InputDelivery, Item, ItemId, ListPage, ModelOptionsPatch, PruneSessionRequest,
+    PruneSessionResponse, Run, RunId, Sequence, Session, SessionCloseReason, SessionContextView,
+    SessionPermissionsView, SessionResources, SessionTreeView, SortOrder, StepSummary,
+    UpdateSessionRequest,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::sync::oneshot;
@@ -116,8 +117,8 @@ pub(crate) enum Command {
         include_items: bool,
         reply: Reply<SessionTreeView>,
     },
-    Projection {
-        reply: Reply<ContextProjection>,
+    Context {
+        reply: Reply<SessionContextView>,
     },
     Pending {
         reply: Reply<Vec<Input>>,
@@ -129,9 +130,6 @@ pub(crate) enum Command {
         name: String,
         arguments: Option<String>,
         reply: Reply<ExpandSkillResponse>,
-    },
-    PromptSnapshot {
-        reply: Reply<PromptSnapshot>,
     },
     Options {
         options: RequestOptions,
@@ -170,6 +168,10 @@ pub(crate) enum Command {
     Checkout {
         item_id: Option<ItemId>,
         reply: Reply<(Option<ItemId>, Sequence)>,
+    },
+    Prune {
+        request: PruneSessionRequest,
+        reply: Reply<PruneSessionResponse>,
     },
     Compact {
         instructions: Option<String>,

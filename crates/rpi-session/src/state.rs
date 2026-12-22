@@ -3,7 +3,7 @@
 use crate::{
     AssistantBlock, ContextPrunedEvent, EnvironmentSnapshot, HistoryNode, LogEvent, LogPayload,
     LogRecord, NodeKind, PruneTarget, RecordedToolCall, SessionHeader, SessionMeta, SessionTree,
-    StoreError, StoredPart, ToolResultNode, ToolSettledEvent,
+    StepContextSummary, StoreError, StoredPart, ToolResultNode, ToolSettledEvent,
     identity::{item_id_for_number, parse_item_number, parse_run_number, run_id_for_number},
     node::single_line,
     record::{ArchiveUpdate, SCHEMA_VERSION, SessionMetadataPatch},
@@ -97,9 +97,27 @@ impl Default for RunQuery {
 pub(crate) struct ForkSnapshot {
     pub source_node_id: Option<ItemId>,
     pub nodes: Vec<HistoryNode>,
-    pub environment: Option<EnvironmentSnapshot>,
+    pub baseline_env: Option<EnvironmentSnapshot>,
+    pub latest_env: Option<EnvironmentSnapshot>,
     pub prunes: Vec<ContextPrunedEvent>,
     pub referenced_artifacts: Vec<ArtifactId>,
+}
+
+/// Immutable telemetry captured from the most recently completed model step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastStepTelemetry {
+    /// Active branch `head` immediately before the step sent its model request (`None` on an empty tree).
+    pub head_before: Option<ItemId>,
+    /// Model profile identifier executed by the step.
+    pub model_id: String,
+    /// Authoritative token usage reported by the provider for the step.
+    pub usage: Usage,
+    /// UTC timestamp when the step completed.
+    pub completed_at: Timestamp,
+    /// Optional pre-step compiled context summary (including `prefix_hash`).
+    pub context: Option<StepContextSummary>,
+    /// Durable commit sequence number of the `StepCompleted` log record.
+    pub record_seq: Sequence,
 }
 
 /// Unconsumed accepted/queued input tracked by [`SessionState`].
@@ -179,8 +197,10 @@ pub struct SessionState {
     usage: Usage,
     tree: SessionTree,
     prunes: Vec<ContextPrunedEvent>,
-    latest_env: Option<EnvironmentSnapshot>,
-    last_step_usage: Option<(ItemId, Usage)>,
+    env_snapshots: Vec<(Sequence, EnvironmentSnapshot)>,
+    node_seqs: BTreeMap<ItemId, Sequence>,
+    last_context_invalidation_seq: Option<Sequence>,
+    last_step_telemetry: Option<LastStepTelemetry>,
     runs: BTreeMap<RunId, RunState>,
     run_order: Vec<RunId>,
     active_run: Option<RunId>,
@@ -223,8 +243,10 @@ impl SessionState {
             usage: Usage::default(),
             tree: SessionTree::default(),
             prunes: Vec::new(),
-            latest_env: None,
-            last_step_usage: None,
+            env_snapshots: Vec::new(),
+            node_seqs: BTreeMap::new(),
+            last_context_invalidation_seq: None,
+            last_step_telemetry: None,
             runs: BTreeMap::new(),
             run_order: Vec::new(),
             active_run: None,
@@ -489,14 +511,60 @@ impl SessionState {
 
     /// Returns the most recently committed [`EnvironmentSnapshot`], if any.
     #[must_use]
-    pub const fn latest_environment_snapshot(&self) -> Option<&EnvironmentSnapshot> {
-        self.latest_env.as_ref()
+    pub fn latest_environment_snapshot(&self) -> Option<&EnvironmentSnapshot> {
+        self.env_snapshots.last().map(|(_, env)| env)
     }
 
-    /// Returns the `(head_before_or_node_id, usage)` of the most recent completed step, if any.
+    /// Returns the frozen baseline [`EnvironmentSnapshot`] for the current active branch window.
     #[must_use]
-    pub fn last_step_usage(&self) -> Option<(&ItemId, &Usage)> {
-        self.last_step_usage.as_ref().map(|(id, usage)| (id, usage))
+    pub fn window_baseline_env(&self) -> Option<&EnvironmentSnapshot> {
+        self.window_baseline_env_at(self.tree.head())
+    }
+
+    /// Returns the frozen baseline [`EnvironmentSnapshot`] for the conversation window ending at `head`.
+    ///
+    /// When the ancestor chain of `head` contains no [`NodeKind::Compaction`], returns the first
+    /// recorded [`EnvironmentSnapshot`] so mid-session model switches never mutate historical
+    /// prefixes. When a [`NodeKind::Compaction`] is present, returns the last snapshot committed
+    /// at or before the latest compaction node on that ancestor chain (falling back to the first).
+    #[must_use]
+    pub fn window_baseline_env_at(&self, head: Option<&ItemId>) -> Option<&EnvironmentSnapshot> {
+        let first_env = &self.env_snapshots.first()?.1;
+        let resolved_head = match head {
+            Some(id) => Some(self.tree.resolve_node_id(id)?),
+            None => None,
+        };
+        let ancestors = self.tree.ancestors_of(resolved_head).ok()?;
+        let latest_compaction = ancestors
+            .iter()
+            .rev()
+            .find(|node| matches!(node.kind, NodeKind::Compaction(_)));
+        let Some(comp_node) = latest_compaction else {
+            return Some(first_env);
+        };
+        let Some(&comp_seq) = self.node_seqs.get(&comp_node.id) else {
+            return Some(first_env);
+        };
+        self.env_snapshots
+            .iter()
+            .rev()
+            .find(|(seq, _)| *seq <= comp_seq)
+            .map(|(_, env)| env)
+            .or(Some(first_env))
+    }
+
+    /// Returns immutable telemetry from the most recently completed model step, if any.
+    #[must_use]
+    pub const fn last_step_telemetry(&self) -> Option<&LastStepTelemetry> {
+        self.last_step_telemetry.as_ref()
+    }
+
+    /// Returns `true` if a `ContextPruned`, `BranchSelected`, or `Compaction` history node
+    /// was committed at a record sequence strictly greater than `seq`.
+    #[must_use]
+    pub fn has_context_invalidation_after(&self, seq: Sequence) -> bool {
+        self.last_context_invalidation_seq
+            .is_some_and(|inv_seq| inv_seq > seq)
     }
 
     // -------------------------------------------------------------------------
@@ -1169,6 +1237,14 @@ impl SessionState {
             .ok_or_else(|| StoreError::Invalid("missing accepted input for run".into()))
     }
 
+    /// Looks up an unconsumed accepted or queued input by `input_id`.
+    #[must_use]
+    pub fn unconsumed_input(&self, input_id: &str) -> Option<&QueuedInput> {
+        self.inputs
+            .iter()
+            .find(|input| input.input_id == input_id && !input.consumed)
+    }
+
     /// Returns all unconsumed queued inputs across the session.
     #[must_use]
     pub fn unconsumed_inputs(&self) -> Vec<&QueuedInput> {
@@ -1427,8 +1503,12 @@ impl SessionState {
             nodes.push(cloned);
         }
 
-        let environment = self.latest_env.clone();
-        if let Some(env) = &environment {
+        let baseline_env = self.window_baseline_env_at(target_head.as_ref()).cloned();
+        if let Some(env) = &baseline_env {
+            artifact_set.insert(env.snapshot_artifact_id.clone());
+        }
+        let latest_env = self.latest_environment_snapshot().cloned();
+        if let Some(env) = &latest_env {
             artifact_set.insert(env.snapshot_artifact_id.clone());
         }
 
@@ -1460,7 +1540,8 @@ impl SessionState {
         Ok(ForkSnapshot {
             source_node_id: target_head,
             nodes,
-            environment,
+            baseline_env,
+            latest_env,
             prunes,
             referenced_artifacts: artifact_set.into_iter().collect(),
         })
@@ -1914,7 +1995,7 @@ impl SessionState {
     /// Applies a pre-validated [`LogEvent`] at `record_seq` and `timestamp`.
     pub(crate) fn apply(&mut self, event: LogEvent, record_seq: Sequence, timestamp: Timestamp) {
         self.record_seq = record_seq;
-        self.updated_at = timestamp;
+        self.updated_at = timestamp.clone();
         match event {
             LogEvent::SessionMetadataUpdated(patch) => {
                 self.apply_metadata_patch(patch);
@@ -1923,7 +2004,7 @@ impl SessionState {
                 if let Some(branch) = &snapshot.runtime.git_branch {
                     self.workspace.git_branch = Some(branch.clone());
                 }
-                self.latest_env = Some(snapshot);
+                self.env_snapshots.push((record_seq, snapshot));
             }
             LogEvent::RunAccepted(evt) => {
                 if self.title.is_none()
@@ -1994,9 +2075,19 @@ impl SessionState {
                 if let Some(run) = self.runs.get_mut(&evt.summary.run_id) {
                     run.usage.accumulate(&evt.summary.usage);
                     self.usage.accumulate(&evt.summary.usage);
-                    if let Some(anchor) = evt.head_before.or_else(|| self.tree.head().cloned()) {
-                        self.last_step_usage = Some((anchor, evt.summary.usage));
-                    }
+                    let completed_at = evt
+                        .summary
+                        .completed_at
+                        .clone()
+                        .unwrap_or_else(|| timestamp.clone());
+                    self.last_step_telemetry = Some(LastStepTelemetry {
+                        head_before: evt.head_before,
+                        model_id: evt.summary.model_id.clone(),
+                        usage: evt.summary.usage,
+                        completed_at,
+                        context: evt.context,
+                        record_seq,
+                    });
                     run.steps.insert(evt.summary.step_index, evt.summary);
                 }
             }
@@ -2010,6 +2101,10 @@ impl SessionState {
                 });
             }
             LogEvent::HistoryNode { node } => {
+                self.node_seqs.insert(node.id.clone(), record_seq);
+                if matches!(node.kind, NodeKind::Compaction(_)) {
+                    self.last_context_invalidation_seq = Some(record_seq);
+                }
                 self.observe_item_id(&node.id);
                 for item_id in node.owned_item_ids() {
                     self.observe_item_id(&item_id);
@@ -2118,9 +2213,11 @@ impl SessionState {
             }
             LogEvent::BranchSelected { head_node_id } => {
                 self.tree.set_head(head_node_id);
+                self.last_context_invalidation_seq = Some(record_seq);
             }
             LogEvent::ContextPruned(evt) => {
                 self.prunes.push(evt);
+                self.last_context_invalidation_seq = Some(record_seq);
             }
             LogEvent::ApprovalRequested {
                 node_id,

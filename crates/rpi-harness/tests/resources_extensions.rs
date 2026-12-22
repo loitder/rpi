@@ -2,12 +2,11 @@
 mod common;
 use common::Fixture;
 use rpi_agent::{
-    AgentHooks, AgentMessage, BoxFuture, CancellationToken, HookError, RequestContext,
-    RequestUpdate,
+    AgentHooks, BoxFuture, CancellationToken, HookError, RequestContext, RequestUpdate,
 };
 use rpi_ai::{
-    ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderOptions,
-    RequestOptions, StopReason,
+    ApiKind, Auth, BlockKind, Client, ContentDelta, Model, ProviderOptions, RequestOptions,
+    StopReason, SystemBlock,
     api::scripted::{ScriptStep, ScriptedAdapter},
     stream::AdapterEvent,
 };
@@ -15,7 +14,9 @@ use rpi_harness::{
     Extension, ResourceCatalog, Runtime, SessionError, SessionOptions, SessionPersistence,
     WorkspaceOptions,
 };
-use rpi_protocol::{Input, Item, RunStatus, UpdateSessionRequest};
+use rpi_protocol::{
+    ContextNodeStatus, Input, Item, RunStatus, SystemBlockKind, UpdateSessionRequest,
+};
 use std::sync::{Arc, Mutex};
 
 fn text_script(text: &str, reason: StopReason) -> Vec<ScriptStep> {
@@ -40,16 +41,19 @@ fn text_script(text: &str, reason: StopReason) -> Vec<ScriptStep> {
 }
 
 async fn session(settings: WorkspaceOptions) -> (Fixture, ScriptedAdapter) {
-    session_with_scripts(settings, vec![text_script("done", StopReason::Stop)]).await
+    session_with_window(settings, None, vec![text_script("done", StopReason::Stop)]).await
 }
 
-async fn session_with_scripts(
+async fn session_with_window(
     settings: WorkspaceOptions,
+    context_window: Option<u64>,
     scripts: Vec<Vec<ScriptStep>>,
 ) -> (Fixture, ScriptedAdapter) {
     let adapter = ScriptedAdapter::new(ApiKind::OpenAiChat, scripts);
     let mut model = Model::new("offline", "test", ApiKind::OpenAiChat);
     model.capabilities.tool_calling = true;
+    model.context_window = context_window;
+    model.max_output_tokens = context_window.map(|_| 512);
     let client = Client::builder()
         .provider(ProviderOptions::new(
             "offline",
@@ -66,18 +70,27 @@ async fn session_with_scripts(
     )
 }
 
+fn compacting_workspace(cwd: impl Into<std::path::PathBuf>) -> WorkspaceOptions {
+    let mut settings = unrestricted_workspace(cwd);
+    settings.builtin_tools.clear();
+    settings.context.auto_prune = false;
+    settings.context.auto_compact = true;
+    settings.context.safety_reserve_tokens = Some(200);
+    settings.context.compact_keep_recent_tokens = Some(100);
+    settings
+}
+
 #[tokio::test]
 async fn automatic_compaction_commits_summary_preserves_sources_and_original_tree() {
     let root = tempfile::tempdir().unwrap();
-    let mut settings = unrestricted_workspace(root.path());
-    settings.context_budget = Some(1000);
-    settings.auto_compact = true;
-    let (mut session, adapter) = session_with_scripts(
+    let settings = compacting_workspace(root.path());
+    let (mut session, adapter) = session_with_window(
         settings,
+        Some(1_500),
         vec![
-            text_script(&"details ".repeat(400), StopReason::Stop),
+            text_script(&"details ".repeat(450), StopReason::Stop),
             text_script(
-                "First task completed; continue verification.",
+                "### 1. Goal & User Constraints\n- First task completed; continue verification.",
                 StopReason::Stop,
             ),
             text_script("verified", StopReason::Stop),
@@ -94,14 +107,18 @@ async fn automatic_compaction_commits_summary_preserves_sources_and_original_tre
         .unwrap();
     assert_eq!(result.step_count, 1);
     assert_eq!(adapter.calls(), 3);
-    assert!(adapter.requests()[1].context.tools.is_empty());
     assert_eq!(
         session.tree().nodes.len(),
         5,
         "originals, summary and new answer remain stored"
     );
-    assert_eq!(session.projection().messages.len(), 3);
-    assert_eq!(session.history(), session.projection().messages);
+    let non_compacted = session
+        .context_view()
+        .nodes
+        .iter()
+        .filter(|n| n.status != ContextNodeStatus::Compacted)
+        .count();
+    assert_eq!(non_compacted, 3);
     assert!(matches!(
         session.tree().nodes[3].items.first(),
         Some(Item::Compaction { .. })
@@ -114,13 +131,12 @@ async fn automatic_compaction_commits_summary_preserves_sources_and_original_tre
 #[tokio::test]
 async fn incomplete_automatic_summary_does_not_change_authoritative_history() {
     let root = tempfile::tempdir().unwrap();
-    let mut settings = unrestricted_workspace(root.path());
-    settings.context_budget = Some(1000);
-    settings.auto_compact = true;
-    let (mut session, adapter) = session_with_scripts(
+    let settings = compacting_workspace(root.path());
+    let (mut session, adapter) = session_with_window(
         settings,
+        Some(1_500),
         vec![
-            text_script(&"details ".repeat(400), StopReason::Stop),
+            text_script(&"details ".repeat(450), StopReason::Stop),
             text_script("incomplete summary", StopReason::Length),
         ],
     )
@@ -151,15 +167,17 @@ async fn incomplete_automatic_summary_does_not_change_authoritative_history() {
 #[tokio::test]
 async fn automatic_summary_prepares_step_within_single_step_budget() {
     let root = tempfile::tempdir().unwrap();
-    let mut settings = unrestricted_workspace(root.path());
-    settings.context_budget = Some(1000);
-    settings.auto_compact = true;
+    let mut settings = compacting_workspace(root.path());
     settings.max_steps = 1;
-    let (mut session, adapter) = session_with_scripts(
+    let (mut session, adapter) = session_with_window(
         settings,
+        Some(1_500),
         vec![
-            text_script(&"details ".repeat(400), StopReason::Stop),
-            text_script("Summarized prior work.", StopReason::Stop),
+            text_script(&"details ".repeat(450), StopReason::Stop),
+            text_script(
+                "### 1. Goal & User Constraints\n- Summarized prior work.",
+                StopReason::Stop,
+            ),
             text_script("completed step 1", StopReason::Stop),
         ],
     )
@@ -181,14 +199,13 @@ async fn automatic_summary_prepares_step_within_single_step_budget() {
 #[tokio::test]
 async fn cancelling_automatic_summary_never_commits_its_draft() {
     let root = tempfile::tempdir().unwrap();
-    let mut settings = unrestricted_workspace(root.path());
-    settings.context_budget = Some(1000);
-    settings.auto_compact = true;
+    let settings = compacting_workspace(root.path());
     let barrier = Arc::new(tokio::sync::Notify::new());
-    let (mut session, adapter) = session_with_scripts(
+    let (mut session, adapter) = session_with_window(
         settings,
+        Some(1_500),
         vec![
-            text_script(&"details ".repeat(400), StopReason::Stop),
+            text_script(&"details ".repeat(450), StopReason::Stop),
             vec![ScriptStep::Barrier(barrier)],
         ],
     )
@@ -255,7 +272,7 @@ async fn nearest_resources_override_ancestors_and_load_on_demand() {
     let expanded_with_args = skill.expand(Some("src/main.rs")).await.unwrap();
     assert!(expanded_with_args.ends_with("\n\nsrc/main.rs"));
 
-    let (session, _) = session(settings).await;
+    let (mut session, adapter) = session(settings).await;
     let handle = session.handle();
     let expanded_resp = handle
         .expand_skill("review", Some("src/lib.rs"))
@@ -271,15 +288,25 @@ async fn nearest_resources_override_ancestors_and_load_on_demand() {
 
     assert!(
         session
-            .prompt_snapshot()
-            .system_prompt
-            .contains("child instructions")
+            .context_view()
+            .system
+            .iter()
+            .any(|b| b.kind == SystemBlockKind::SkillsCatalog && b.count == Some(1))
     );
+    session
+        .prompt(Input::from("check"), CancellationToken::new())
+        .await
+        .unwrap();
+    let system_joined = adapter.requests()[0]
+        .context
+        .system
+        .iter()
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    assert!(system_joined.contains("child instructions"));
     assert!(
-        !session
-            .prompt_snapshot()
-            .system_prompt
-            .contains("Use tests."),
+        !system_joined.contains("Use tests."),
         "skill body must remain lazy"
     );
 }
@@ -287,7 +314,6 @@ async fn nearest_resources_override_ancestors_and_load_on_demand() {
 #[tokio::test]
 async fn update_session_switches_model_atomically_when_idle_and_rejects_when_busy() {
     let root = tempfile::tempdir().unwrap();
-    let log_path = root.path().join("ses_model_switch.jsonl");
 
     let adapter_a = ScriptedAdapter::new(
         ApiKind::OpenAiChat,
@@ -330,7 +356,6 @@ async fn update_session_switches_model_atomically_when_idle_and_rejects_when_bus
     let store_root = root.path().join("sessions");
     let sid = rpi_protocol::SessionId::try_new("ses_model_switch").unwrap();
     let session_dir = store_root.join(sid.as_str());
-    let _ = &log_path;
     let runtime = Runtime::new();
     let mut options = SessionOptions::new(client_a.clone(), model_a.clone());
     options.session_id = Some(sid);
@@ -415,15 +440,18 @@ impl AgentHooks for AppendHook {
         _: CancellationToken,
     ) -> BoxFuture<'_, Result<RequestUpdate, HookError>> {
         Box::pin(async move {
-            let system = context.context.system_prompt().unwrap_or_default();
-            self.seen.lock().unwrap().push(system.to_owned());
+            let joined = context
+                .context
+                .system()
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            self.seen.lock().unwrap().push(joined.clone());
+            let mut next_blocks = context.context.system().to_vec();
+            next_blocks.push(SystemBlock::new(self.name));
             Ok(RequestUpdate {
-                context: Some(
-                    context
-                        .context
-                        .clone()
-                        .with_system_prompt(format!("{system}\n{}", self.name)),
-                ),
+                context: Some(context.context.clone().with_system(next_blocks)),
                 ..RequestUpdate::default()
             })
         })
@@ -450,33 +478,17 @@ async fn extension_hooks_observe_prior_updates_in_registration_order() {
         .unwrap();
     assert!(!seen.lock().unwrap()[0].ends_with("first"));
     assert!(seen.lock().unwrap()[1].ends_with("first"));
-    assert!(
-        adapter.requests()[0]
-            .context
-            .system_prompt
-            .as_ref()
-            .unwrap()
-            .ends_with("first\nsecond")
-    );
-    assert!(matches!(
-        session.history()[0],
-        AgentMessage::Model(Message::User(_))
-    ));
-}
-
-#[tokio::test]
-async fn context_budget_rejects_before_provider_and_preserves_accepted_input() {
-    let root = tempfile::tempdir().unwrap();
-    let mut settings = unrestricted_workspace(root.path());
-    settings.context_budget = Some(1);
-    let (mut session, adapter) = session(settings).await;
-    let error = session
-        .prompt(Input::from("large request"), CancellationToken::new())
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("byte budget"));
-    assert_eq!(adapter.calls(), 0);
-    assert_eq!(session.history().len(), 1);
+    let requests = adapter.requests();
+    let texts: Vec<&str> = requests[0]
+        .context
+        .system
+        .iter()
+        .map(|b| b.text.as_str())
+        .collect();
+    assert!(texts.len() >= 3);
+    assert_eq!(texts[texts.len() - 2], "first");
+    assert_eq!(texts[texts.len() - 1], "second");
+    assert!(matches!(session.items()[0], Item::UserMessage { .. }));
 }
 
 fn unrestricted_workspace(cwd: impl Into<std::path::PathBuf>) -> rpi_harness::WorkspaceOptions {

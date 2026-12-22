@@ -2662,3 +2662,344 @@ async fn scenario_9_session_management_draft_lru_artifacts_export_gc_repair() {
 
     server.stop().await;
 }
+
+// =============================================================================
+// Scenario 10: Context Observability (Online & Unloaded Lock-Free Equivalence),
+// Cache-Aware Pruning + `context.pruned` SSE, OpenAPI Schemas, and HTTP 422 `context_overflow`
+// =============================================================================
+
+#[tokio::test]
+async fn scenario_10_context_observability_online_offline_prune_sse_and_422_context_overflow() {
+    use rpi_ai::{StreamErrorKind, error::GenerationError};
+    use rpi_protocol::{
+        BudgetSource, CompactSessionRequest, ContextNodeStatus, ContextTrigger, ErrorType,
+        PruneReason, PruneSessionRequest, PruneSessionResponse, SessionContextView, SessionStorage,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().join("ws");
+    let sessions = tmp.path().join("sessions");
+    std::fs::create_dir_all(&workspace).unwrap();
+
+    // Create a >500-byte file so tool output is eligible for manual cache-aware pruning.
+    let big_content = "alpha-beta-gamma-delta-context-line\n".repeat(30);
+    assert!(big_content.len() > 900);
+    std::fs::write(workspace.join("notes.txt"), &big_content).unwrap();
+
+    let scripts = vec![
+        // Run 1, Step 1: invoke `bash` (`cat notes.txt`) so a non-file-read tool output >500B is produced.
+        vec![
+            ScriptStep::Event(AdapterEvent::BlockStart {
+                index: 0,
+                kind: BlockKind::ToolCall,
+            }),
+            ScriptStep::Event(AdapterEvent::BlockDelta {
+                index: 0,
+                delta: ContentDelta::ToolCall {
+                    id: "call_cat_notes".into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command":"cat notes.txt"}"#.into(),
+                },
+            }),
+            ScriptStep::Event(AdapterEvent::BlockEnd {
+                index: 0,
+                replay: None,
+            }),
+            ScriptStep::Event(AdapterEvent::Usage(AiUsage {
+                input_tokens: Some(420),
+                output_tokens: Some(25),
+                cache_read_tokens: Some(300),
+                cache_write_tokens: Some(50),
+                reasoning_tokens: None,
+            })),
+            ScriptStep::Event(AdapterEvent::Done {
+                reason: StopReason::ToolUse,
+            }),
+        ],
+        // Run 1, Step 2: final reply with provider-anchored usage + cache stats.
+        vec![
+            ScriptStep::Event(AdapterEvent::BlockStart {
+                index: 0,
+                kind: BlockKind::Text,
+            }),
+            ScriptStep::Event(AdapterEvent::BlockDelta {
+                index: 0,
+                delta: ContentDelta::Text("Read notes successfully.".into()),
+            }),
+            ScriptStep::Event(AdapterEvent::BlockEnd {
+                index: 0,
+                replay: None,
+            }),
+            ScriptStep::Event(AdapterEvent::Usage(AiUsage {
+                input_tokens: Some(780),
+                output_tokens: Some(18),
+                cache_read_tokens: Some(400),
+                cache_write_tokens: Some(0),
+                reasoning_tokens: None,
+            })),
+            ScriptStep::Event(AdapterEvent::Done {
+                reason: StopReason::Stop,
+            }),
+        ],
+        // Run 2, Step 1: second turn so manual `/compact` has >=2 complete turns to compact.
+        text_only_script(&["Second turn complete."], 830, 12),
+        // Manual compaction fast-path -> ContextOverflow (triggers fallback to slow-path).
+        vec![ScriptStep::Error(GenerationError::new(
+            StreamErrorKind::ContextOverflow,
+        ))],
+        // Manual compaction slow-path -> ContextOverflow (surfaces HTTP 422 `context_overflow`).
+        vec![ScriptStep::Error(GenerationError::new(
+            StreamErrorKind::ContextOverflow,
+        ))],
+    ];
+
+    let mut cfg = loopback_config(&workspace, &sessions);
+    cfg.policy_ceiling.allow_full_access = true;
+    let server = RunningServer::start(cfg, scripted_registry(scripts)).await;
+    let http = reqwest::Client::new();
+
+    // 1. Verify OpenAPI 3.1 document exposes `/context`, `/prune`, and all Phase 4 schemas.
+    let openapi: Value = http
+        .get(format!("{}/openapi.json", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        openapi["paths"]["/v1/sessions/{sessionId}/context"]["get"].is_object(),
+        "GET /v1/sessions/{{sessionId}}/context must be registered in OpenAPI"
+    );
+    assert!(
+        openapi["paths"]["/v1/sessions/{sessionId}/prune"]["post"].is_object(),
+        "POST /v1/sessions/{{sessionId}}/prune must be registered in OpenAPI"
+    );
+    for schema_name in [
+        "SessionContextView",
+        "ContextBudgetView",
+        "ContextBreakdownView",
+        "ContextNodeView",
+        "PruneSessionRequest",
+        "PruneSessionResponse",
+        "BudgetSource",
+        "PruneReason",
+        "ToolOriginKind",
+    ] {
+        assert!(
+            openapi["components"]["schemas"][schema_name].is_object(),
+            "missing OpenAPI schema `{schema_name}`"
+        );
+    }
+
+    // 2. Create persisted session with full_access (so bash runs without manual approval pause).
+    let created: Session = http
+        .post(format!("{}/v1/sessions", server.base_url))
+        .json(&CreateSessionRequest {
+            cwd: Some(workspace.display().to_string()),
+            persistence: Some(SessionStorage::Persisted),
+            permissions: Some(PermissionsConfigDto {
+                mode: PermissionModeDto::FullAccess,
+                rules: Vec::new(),
+            }),
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = created.id;
+
+    let sse_resp = http
+        .get(format!("{}/v1/sessions/{sid}/events", server.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), 200);
+    let mut sse = SseReader::new(sse_resp);
+    let first_frame = sse.next_frame_timeout(Duration::from_secs(5)).await;
+    assert_eq!(first_frame.event, "stream.connected");
+
+    // Execute Run 1 (tool call + final answer) and Run 2.
+    for prompt in ["Inspect notes.txt", "Follow-up turn"] {
+        let run: Run = http
+            .post(format!("{}/v1/sessions/{sid}/runs", server.base_url))
+            .json(&StartRunRequest {
+                input: Input::text(prompt),
+                max_steps: Some(4),
+                options: None,
+            })
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let settled: Run = http
+            .get(format!(
+                "{}/v1/sessions/{sid}/runs/{}/wait?timeoutMs=5000",
+                server.base_url, run.id
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(settled.status, RunStatus::Completed);
+    }
+
+    // 3. Inspect loaded `GET /v1/sessions/{sid}/context`.
+    let ctx_before_prune: SessionContextView = http
+        .get(format!("{}/v1/sessions/{sid}/context", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ctx_before_prune.loaded);
+    assert_eq!(ctx_before_prune.session_id, sid);
+    assert_eq!(
+        ctx_before_prune.budget.source,
+        BudgetSource::ProviderAnchored
+    );
+    assert_eq!(ctx_before_prune.budget.context_window, Some(64_000));
+    assert!(ctx_before_prune.prefix_hash.starts_with("sha256:"));
+    assert!(ctx_before_prune.tools.total_count > 0);
+    assert!(
+        ctx_before_prune
+            .nodes
+            .iter()
+            .any(|n| n.tool_name.as_deref() == Some("bash") && n.status == ContextNodeStatus::Full)
+    );
+
+    // 4. Manual prune (`protectRecentTokens: 0`) folds the >900B bash output, externalizes artifact,
+    // and broadcasts `context.pruned` over SSE.
+    let prune_resp: PruneSessionResponse = http
+        .post(format!("{}/v1/sessions/{sid}/prune", server.base_url))
+        .json(&PruneSessionRequest {
+            protect_recent_tokens: Some(0),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prune_resp.pruned_count, 1);
+    assert!(prune_resp.saved_tokens > 0);
+
+    let mut saw_pruned_sse = false;
+    while !saw_pruned_sse {
+        let frame = sse.next_frame_timeout(Duration::from_secs(5)).await;
+        if let ServerEventPayload::ContextPruned {
+            trigger,
+            pruned_count,
+            saved_tokens,
+            ..
+        } = frame.data.payload
+        {
+            assert_eq!(frame.event, "context.pruned");
+            assert_eq!(trigger, ContextTrigger::Manual);
+            assert_eq!(pruned_count, 1);
+            assert_eq!(saved_tokens, prune_resp.saved_tokens);
+            saw_pruned_sse = true;
+        }
+    }
+
+    let ctx_live: SessionContextView = http
+        .get(format!("{}/v1/sessions/{sid}/context", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ctx_live.loaded);
+    assert_eq!(ctx_live.budget.source, BudgetSource::Estimated);
+    assert!(
+        ctx_live.breakdown.tool_results < ctx_before_prune.breakdown.tool_results,
+        "pruning must reduce tool_results token bucket"
+    );
+    let pruned_node = ctx_live
+        .nodes
+        .iter()
+        .find(|n| n.tool_name.as_deref() == Some("bash"))
+        .expect("bash tool_result node");
+    assert_eq!(pruned_node.status, ContextNodeStatus::Pruned);
+    assert_eq!(pruned_node.prune_reason, Some(PruneReason::Manual));
+    assert!(
+        pruned_node.artifact_id.is_some(),
+        "non-read pruned tool output must externalize an artifact"
+    );
+
+    // 5. HTTP 422 `context_overflow` envelope when automatic compaction hits upstream window overflow.
+    let overflow_resp = http
+        .post(format!("{}/v1/sessions/{sid}/compact", server.base_url))
+        .json(&CompactSessionRequest {
+            summary: None,
+            retained_from_item_id: None,
+            instructions: Some("Focus on key notes".into()),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(overflow_resp.status(), 422);
+    let overflow_env: ApiErrorEnvelope = overflow_resp.json().await.unwrap();
+    assert_eq!(overflow_env.error.code, "context_overflow");
+    assert_eq!(
+        overflow_env.error.error_type,
+        ErrorType::InvalidRequestError
+    );
+    assert!(!overflow_env.error.retryable);
+
+    // 6. Close session and verify lock-free offline `GET /v1/sessions/{sid}/context` equivalence
+    // without spawning a `SessionOwner`.
+    drop(sse);
+    let close_res: CloseSessionResponse = http
+        .post(format!("{}/v1/sessions/{sid}/close", server.base_url))
+        .json(&CloseSessionRequest::default())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(close_res.closed);
+
+    let ctx_offline: SessionContextView = http
+        .get(format!("{}/v1/sessions/{sid}/context", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!ctx_offline.loaded);
+    assert_eq!(ctx_offline.session_id, ctx_live.session_id);
+    assert_eq!(ctx_offline.record_seq, ctx_live.record_seq);
+    assert_eq!(ctx_offline.model_id, ctx_live.model_id);
+    assert_eq!(ctx_offline.prefix_hash, ctx_live.prefix_hash);
+    assert_eq!(ctx_offline.budget, ctx_live.budget);
+    assert_eq!(ctx_offline.breakdown, ctx_live.breakdown);
+    assert_eq!(ctx_offline.tools, ctx_live.tools);
+    assert_eq!(ctx_offline.nodes, ctx_live.nodes);
+
+    let after_offline_inspect: Session = http
+        .get(format!("{}/v1/sessions/{sid}", server.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !after_offline_inspect.loaded,
+        "offline GET /context must remain strictly lock-free and never load SessionOwner"
+    );
+
+    server.stop().await;
+}

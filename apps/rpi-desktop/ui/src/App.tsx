@@ -4,11 +4,12 @@ import { ApprovalCard } from "./components/ApprovalCard";
 import { ApprovalDrawer } from "./components/ApprovalDrawer";
 import { CommandPalette } from "./components/CommandPalette";
 import { Composer } from "./components/Composer";
-import { RightSurface } from "./components/RightSurface";
+import { ContextDashboard } from "./components/context/ContextDashboard";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { Timeline } from "./components/Timeline";
 import { TopBar } from "./components/TopBar";
+import { TreeWorkbench } from "./components/tree/TreeWorkbench";
 import { useDesktopStore } from "./store";
 import { useThemeSync } from "./theme";
 
@@ -25,14 +26,16 @@ export function App() {
   const approvals = useDesktopStore((s) => s.approvals);
   const models = useDesktopStore((s) => s.models);
   const toast = useDesktopStore((s) => s.toast);
+  const activeStageView = useDesktopStore((s) => s.activeStageView);
+  const highlightedItemId = useDesktopStore((s) => s.highlightedItemId);
 
   const clearToast = useDesktopStore((s) => s.clearToast);
   const addWorkspace = useDesktopStore((s) => s.addWorkspace);
   const createSession = useDesktopStore((s) => s.createSession);
+  const setActiveStageView = useDesktopStore((s) => s.setActiveStageView);
   const setCommandPaletteOpen = useDesktopStore((s) => s.setCommandPaletteOpen);
   const openSettings = useDesktopStore((s) => s.openSettings);
   const updatePreferences = useDesktopStore((s) => s.updatePreferences);
-  const toggleRightSurface = useDesktopStore((s) => s.toggleRightSurface);
   const toggleSafePermissionMode = useDesktopStore((s) => s.toggleSafePermissionMode);
 
   useThemeSync(prefs);
@@ -59,7 +62,13 @@ export function App() {
         void updatePreferences({ sidebarCollapsed: !collapsed });
       } else if (mod && e.key === ".") {
         e.preventDefault();
-        void toggleRightSurface();
+        const cur = useDesktopStore.getState().activeStageView;
+        setActiveStageView(cur === "context" ? "chat" : "context");
+      } else if (mod && (e.key === "1" || e.key === "2" || e.key === "3")) {
+        if (useDesktopStore.getState().activeSessionId) {
+          e.preventDefault();
+          setActiveStageView(e.key === "1" ? "chat" : e.key === "2" ? "context" : "tree");
+        }
       } else if (e.shiftKey && e.key === "Tab") {
         // Guard against accidental full_access toggle: Shift+Tab cycles ONLY auto <-> read_only.
         e.preventDefault();
@@ -72,7 +81,7 @@ export function App() {
     setCommandPaletteOpen,
     openSettings,
     updatePreferences,
-    toggleRightSurface,
+    setActiveStageView,
     toggleSafePermissionMode,
   ]);
 
@@ -103,6 +112,7 @@ export function App() {
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
         <TopBar
           session={activeSession}
+          context={activeView?.context ?? null}
           permissions={activeView?.permissions ?? null}
           lockedReadOnly={activeView?.lockedReadOnly ?? false}
         />
@@ -196,6 +206,10 @@ export function App() {
               </button>
             </div>
           </div>
+        ) : activeStageView === "context" && activeView ? (
+          <ContextDashboard session={activeSession} view={activeView} />
+        ) : activeStageView === "tree" && activeView ? (
+          <TreeWorkbench session={activeSession} view={activeView} />
         ) : (
           <>
             <Timeline
@@ -203,6 +217,7 @@ export function App() {
               items={activeView?.items ?? []}
               streamingToolArgs={activeView?.streamingToolArgs ?? {}}
               streamingToolOutput={activeView?.streamingToolOutput ?? {}}
+              highlightedItemId={highlightedItemId}
               loading={activeView?.loading ?? false}
               isBusy={isBusy}
               contentWidthClass={contentWidthClass}
@@ -241,9 +256,6 @@ export function App() {
           </>
         )}
       </main>
-
-      {/* Right Pluggable Surface (Collapsed by default; Stage 1: Inspector & Tree) */}
-      <RightSurface session={activeSession} view={activeView} />
 
       {/* Overlays & Modals */}
       <ApprovalDrawer />

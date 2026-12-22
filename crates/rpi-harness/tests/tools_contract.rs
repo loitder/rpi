@@ -1,19 +1,16 @@
-//! Public typed tools, selection and raw output capture contracts.
+//! Public typed tools, selection, and Stage A output offloading contracts.
 mod common;
 use common::Fixture;
 use rpi_agent::{
     AgentToolResult, BoxFuture, CancellationToken, RegisteredTool, Tool, ToolContext, ToolError,
 };
 use rpi_ai::{
-    ApiKind, Auth, BlockKind, Client, ContentDelta, Message, Model, ProviderOptions, StopReason,
+    ApiKind, Auth, BlockKind, Client, ContentDelta, Model, ProviderOptions, StopReason,
     api::scripted::{ScriptStep, ScriptedAdapter},
     stream::AdapterEvent,
 };
-use rpi_harness::{
-    Extension, RuntimeError, SessionError,
-    tools::{BuiltinTool, CapturedOutput, OutputCapture},
-};
-use rpi_protocol::{Input, Item, ServerEventPayload};
+use rpi_harness::{Extension, RuntimeError, SessionError, tools::BuiltinTool};
+use rpi_protocol::Input;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
@@ -130,18 +127,14 @@ impl Tool for Echo {
     ) -> BoxFuture<'_, Result<AgentToolResult, ToolError>> {
         Box::pin(async move {
             self.executed.fetch_add(1, Ordering::SeqCst);
-            let output = CapturedOutput::text(
-                &format!(
-                    "{}{}",
-                    params.prefix.unwrap_or_default(),
-                    params.target.message
-                ),
-                8,
-            )
-            .await?;
+            let out = format!(
+                "{}{}",
+                params.prefix.unwrap_or_default(),
+                params.target.message
+            );
             Ok(AgentToolResult {
-                content: output.display(),
-                details: Some(json!({"bytes":output.bytes(),"artifact":output.artifact()})),
+                details: Some(json!({ "bytes": out.len() })),
+                content: out,
                 ..Default::default()
             })
         })
@@ -149,7 +142,7 @@ impl Tool for Echo {
 }
 
 #[tokio::test]
-async fn typed_extension_validates_nested_schema_and_decodes_defaults() {
+async fn typed_extension_validates_nested_schema_decodes_defaults_and_offloads_via_stage_a() {
     let root = tempfile::tempdir().unwrap();
     let executed = Arc::new(AtomicUsize::new(0));
     let mut extension = Extension::new("typed");
@@ -162,7 +155,9 @@ async fn typed_extension_validates_nested_schema_and_decodes_defaults() {
     assert!(declaration.parameters["$defs"]["Target"].is_object());
     let mut settings = unrestricted_workspace(root.path());
     settings.builtin_tools.clear();
+    settings.context.tool_output_max_bytes = 512;
     settings.extensions.push(extension);
+    let large_msg = "汉字-line\n".repeat(120);
     let (client, model, adapter) = scripted_client(vec![
         response(&[
             ("1", "echo", json!({"target":{"message":"hi"}})),
@@ -173,12 +168,11 @@ async fn typed_extension_validates_nested_schema_and_decodes_defaults() {
             ),
             ("3", "echo", json!({"target":{"message":"reject"}})),
             ("4", "echo", json!({"target":{"message":42}})),
-            ("5", "echo", json!({"target":{"message":"abcdefghijk"}})),
+            ("5", "echo", json!({"target":{"message":large_msg}})),
         ]),
         text("done"),
     ]);
     let mut session = Fixture::new(client, model, settings).await.unwrap();
-    let mut display = session.subscribe();
     session
         .prompt(Input::from("run"), CancellationToken::new())
         .await
@@ -188,40 +182,25 @@ async fn typed_extension_validates_nested_schema_and_decodes_defaults() {
         3,
         "invalid inputs must not execute"
     );
-    let results: Vec<_> = session
-        .history()
-        .iter()
-        .filter_map(|entry| match entry {
-            rpi_agent::AgentMessage::Model(Message::ToolResult(result)) => Some(result),
-            _ => None,
-        })
-        .collect();
+    let results = session.tool_results();
     assert_eq!(results[0].content, "hi");
     assert_eq!(results[1].content, "pre hi");
     assert!(results[2].is_error && results[2].content.contains("reserved message"));
     assert!(results[3].is_error && results[3].content.contains("invalid tool arguments"));
-    assert!(results[4].content.starts_with("abcdefgh\n[truncated;"));
+    assert!(results[4].content.contains("truncated:"));
+    assert!(results[4].content.len() <= 512);
     assert_eq!(adapter.requests()[0].context.tools.len(), 1);
-    let mut artifacts = 0;
-    while let Ok(event) = display.try_recv() {
-        if let ServerEventPayload::ItemCompleted { item, .. } = event
-            && let Item::ToolCall {
-                metadata: Some(details),
-                ..
-            } = *item
-            && let Some(path) = details.get("artifact").and_then(|value| value.as_str())
-        {
-            assert_eq!(std::fs::read_to_string(path).unwrap(), "abcdefghijk");
-            std::fs::remove_file(path).unwrap();
-            artifacts += 1;
-        }
-    }
-    assert_eq!(artifacts, 1);
+    let art_id = results[4]
+        .artifact_id
+        .clone()
+        .expect("Stage A stored full extension output in ArtifactStore");
+    let blob = session.handle().read_artifact_bytes(&art_id).await.unwrap();
+    assert_eq!(String::from_utf8(blob.bytes).unwrap(), large_msg);
     session.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn builtin_selection_matches_projection_requests_and_generic_prompt() {
+async fn builtin_selection_sorts_deterministically_and_omits_dynamic_cwd_from_base_prompt() {
     let root = tempfile::tempdir().unwrap();
     let skill = root.path().join(".rpi/skills/example");
     std::fs::create_dir_all(&skill).unwrap();
@@ -238,10 +217,10 @@ async fn builtin_selection_matches_projection_requests_and_generic_prompt() {
                 BuiltinTool::Write,
                 BuiltinTool::Bash,
             ],
-            vec!["read", "edit", "write", "bash"],
+            vec!["bash", "edit", "read", "write"],
         ),
         (
-            vec![BuiltinTool::Bash, BuiltinTool::Read],
+            vec![BuiltinTool::Read, BuiltinTool::Bash],
             vec!["bash", "read"],
         ),
         (vec![], vec![]),
@@ -252,15 +231,13 @@ async fn builtin_selection_matches_projection_requests_and_generic_prompt() {
         }
         let (client, model, adapter) = scripted_client(vec![text("done")]);
         let mut session = Fixture::new(client, model, settings).await.unwrap();
-        assert_eq!(
-            session
-                .projection()
-                .tools
-                .iter()
-                .map(|tool| tool.name.as_str())
-                .collect::<Vec<_>>(),
-            expected
-        );
+        let declared_names: Vec<&str> = session
+            .resources()
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect();
+        assert_eq!(declared_names, expected);
         session
             .prompt(Input::from("go"), CancellationToken::new())
             .await
@@ -275,10 +252,17 @@ async fn builtin_selection_matches_projection_requests_and_generic_prompt() {
                 .collect::<Vec<_>>(),
             expected
         );
-        let prompt = requests[0].context.system_prompt.as_deref().unwrap();
-        assert!(!prompt.contains("Use read for"));
-        assert!(!prompt.contains("use read on"));
-        assert!(prompt.contains("example skill"));
+        let base_block = &requests[0].context.system[0].text;
+        assert!(!base_block.contains(&root.path().display().to_string()));
+        assert!(!base_block.contains("cwd is not a sandbox"));
+        let full_system = requests[0]
+            .context
+            .system
+            .iter()
+            .map(|b| b.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        assert!(full_system.contains("example skill"));
         session.close().await.unwrap();
     }
 }
@@ -360,14 +344,7 @@ async fn builtin_schemas_reject_unknown_empty_and_nonpositive_arguments_without_
         .prompt(Input::from("go"), CancellationToken::new())
         .await
         .unwrap();
-    let results: Vec<_> = session
-        .history()
-        .iter()
-        .filter_map(|entry| match entry {
-            rpi_agent::AgentMessage::Model(Message::ToolResult(result)) => Some(result),
-            _ => None,
-        })
-        .collect();
+    let results = session.tool_results();
     assert_eq!(results.len(), 7);
     assert!(
         results
@@ -376,48 +353,6 @@ async fn builtin_schemas_reject_unknown_empty_and_nonpositive_arguments_without_
     );
     assert!(!root.path().join("never").exists());
     session.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn output_capture_preserves_raw_bytes_and_utf8_across_every_chunk_boundary() {
-    for (raw, limit, preview, truncated) in [
-        (b"".as_slice(), 0, "", false),
-        (b"abc".as_slice(), 3, "abc", false),
-        (b"abc".as_slice(), 2, "ab", true),
-        (b"a".as_slice(), 0, "", true),
-        ("汉字!".as_bytes(), 6, "汉字", true),
-        ("汉字".as_bytes(), 4, "汉", true),
-        ("汉字".as_bytes(), 6, "汉字", false),
-        (b"a\xffb".as_slice(), 8, "a�b", false),
-        (b"\xff\xfe".as_slice(), 3, "�", true),
-        (b"\xff\xe6\xb1\x89".as_slice(), 3, "�", true),
-    ] {
-        for chunk_size in 1..=raw.len().max(1) {
-            let mut capture = OutputCapture::new(limit);
-            for chunk in raw.chunks(chunk_size) {
-                capture.push(chunk).await.unwrap();
-            }
-            let output = capture.finish().await.unwrap();
-            assert_eq!(output.bytes(), raw.len());
-            assert_eq!(
-                output.preview(),
-                preview,
-                "raw {raw:?}, limit {limit}, chunks {chunk_size}"
-            );
-            assert_eq!(output.is_truncated(), truncated);
-            assert!(output.preview().len() <= limit);
-            if let Some(path) = output.artifact() {
-                assert_eq!(std::fs::read(path).unwrap(), raw);
-                assert!(output.display().contains(&path.display().to_string()));
-                std::fs::remove_file(path).unwrap();
-            }
-        }
-    }
-    let output = CapturedOutput::text("汉字", 4).await.unwrap();
-    assert_eq!(output.preview(), "汉");
-    let path = output.artifact().unwrap();
-    assert_eq!(std::fs::read_to_string(path).unwrap(), "汉字");
-    std::fs::remove_file(path).unwrap();
 }
 
 #[tokio::test]
@@ -454,14 +389,7 @@ async fn oversized_files_are_rejected_and_exact_edits_preserve_line_endings() {
         .prompt(Input::from("go"), CancellationToken::new())
         .await
         .unwrap();
-    let results: Vec<_> = session
-        .history()
-        .iter()
-        .filter_map(|entry| match entry {
-            rpi_agent::AgentMessage::Model(Message::ToolResult(result)) => Some(result),
-            _ => None,
-        })
-        .collect();
+    let results = session.tool_results();
     assert!(
         results[..2]
             .iter()

@@ -18,6 +18,7 @@
   - `ItemDelta`（4 变体，tag `type`）：`text_delta` / `reasoning_delta` / `tool_arguments_delta` / `tool_output_delta`。
   - `ApprovalRequest`：`id`, `sessionId`, `runId`, `stepIndex`, `itemId`, `callId`, `kind`（`command_execution|file_change|file_read|mcp_tool|tool_execution`）, `toolName`, `origin`, `arguments`, `cwd`, `targetPath`, `reason`, `ruleId`, `sessionScope`, `allowedDecisions`, `status`, `createdAt`, `expiresAt`。
   - `SessionResources`：`instructions`（`AGENTS.md`）、`skills`（`SKILL.md`）与 `tools`（内置 / 扩展 / MCP 工具声明）。
+  - `SessionContextView`：与实际送模请求同源的上下文可观测快照，包含 `prefixHash`、窗口容量与治理水位 `budget`（`BudgetSource` + `lastStepCache` 命中率）、12 项分类 Token 拆解 `breakdown`、分段 `system`、工具分组 `tools` 与活跃分支各节点处置态 `nodes`（`active|truncated|pruned|compacted`）。
 - **统一错误信封**：`{ "error": { "type", "code", "message", "param"?, "retryable", "requestId"?, "details"? } }`。
 
 完整 Schema 以 [`crates/rpi-protocol/src/lib.rs`](../crates/rpi-protocol/src/lib.rs) 与 `rpi serve openapi` 导出的 OpenAPI 3.1 规范为准。
@@ -77,6 +78,18 @@ bash_timeout_seconds = 120
 builtin_tools = ["read", "edit", "write", "bash", "grep", "find", "ls"]
 skill_directories = []
 
+[context]
+prompt_caching = true
+provider_context_editing = false
+tool_output_max_bytes = 32768
+tool_output_max_lines = 400
+step_tool_output_max_bytes = 98304
+auto_prune = true
+prune_trigger_ratio = 0.65
+cache_ttl_seconds = 300
+auto_compact = true
+compact_trigger_ratio = 0.85
+
 # [仅宿主允许] `[providers]`、`[server]`、`[sessions]` 与 `[mcp_servers]` 启动命令仅可在 `$RPI_HOME/config.toml` 或 `--config` 中声明；
 # 出现在项目 `<cwd>/.rpi/config.toml` 中时在反序列化阶段即拒绝加载。
 [sessions]
@@ -129,7 +142,7 @@ idle_unload_seconds = 3600
 | --- | --- | --- | --- |
 | `GET /v1/sessions` | 分页列出会话（未加载走 `meta.json` 加速只读 `SessionStore`） | `scope=all\|loaded\|persisted`, `projectId?`, `projectCwd?`, `cwd?`, `kind=primary\|subagent`, `parentSessionId?`, `q?`, `archived=false\|true\|all`, `includeEmpty=false\|true`, `cursor?`, `limit?` | `200`: `ListPage<Session>` |
 | `GET /v1/sessions/resolve` | 解析完整 `ses_*` ID 或唯一短前缀（歧义返回 `409 ambiguous_prefix`） | `prefix=<string>` | `200`: `ResolveSessionPrefixResponse` |
-| `POST /v1/sessions` | 创建并加载新会话（默认 `draft` 延迟物化） | `title?`, `cwd?`, `modelId?`, `persistence?`（`memory\|draft\|persisted`）, `origin?`, `options?`, `permissions?`, `approvalTimeoutMs?`, `builtinTools?`, `maxSteps?`, `contextBudget?`, `autoCompact?`, `metadata?` | `201`: `Session` |
+| `POST /v1/sessions` | 创建并加载新会话（默认 `draft` 延迟物化） | `title?`, `cwd?`, `modelId?`, `persistence?`（`memory\|draft\|persisted`）, `origin?`, `options?`, `permissions?`, `approvalTimeoutMs?`, `builtinTools?`, `maxSteps?`, `metadata?` | `201`: `Session` |
 | `GET /v1/sessions/{sessionId}` | 只读获取会话详情（不强制加载） | — | `200`: `Session` |
 | `PATCH /v1/sessions/{sessionId}` | 更新 `title` / `metadata` / `archived`（支持未加载会话离线更新），或空闲时原子切换 `modelId` / `options` | `{ title?, metadata?, archived?, modelId?, options? }` | `200`: `Session` |
 | `DELETE /v1/sessions/{sessionId}` | 永久删除会话目录及其持久化数据（校验文件锁防跨进程误删） | `force=false\|true` | `200`: `DeleteSessionResponse` |
@@ -144,7 +157,9 @@ idle_unload_seconds = 3600
 | `GET /v1/sessions/{sessionId}/resources` | 查询会话可见的 `AGENTS.md`、Skills 与 Tools | — | `200`: `SessionResources` |
 | `POST /v1/sessions/{sessionId}/skills/{name}/expand` | 按名称权威展开工作区 Skill（未加载可只读发现） | `{ arguments?: string }`（请求体可省略） | `200`: `ExpandSkillResponse` |
 | `GET /v1/sessions/{sessionId}/items` | 分页读取当前活动路径 `Item`（未加载可只读） | `runId?`, `stepIndex?`, `order=asc\|desc`, `cursor?`, `limit?` | `200`: `ListPage<Item>` |
-| `POST /v1/sessions/{sessionId}/compact` | 空闲时压缩上下文并保留原始日志 | `{ summary?, retainedFromItemId?, instructions? }` | `200`: `CompactSessionResponse` |
+| `GET /v1/sessions/{sessionId}/context` | 查询与送模请求同源的上下文预算、缓存命中率、12 项分类拆解与节点状态（在线活体与未加载离线会话均无锁可用） | — | `200`: `SessionContextView` |
+| `POST /v1/sessions/{sessionId}/prune` | 空闲时批量折叠保护窗口外的历史工具输出 | `{ protectRecentTokens?: number }` | `200`: `PruneSessionResponse` |
+| `POST /v1/sessions/{sessionId}/compact` | 空闲时生成或写入锚定摘要节点以压缩上下文（省略 `summary` 时由服务端自动生成 5 节结构化摘要）并保留原始日志 | `{ summary?, retainedFromItemId?, instructions? }` | `200`: `CompactSessionResponse` |
 | `GET /v1/sessions/{sessionId}/tree` | 读取完整不可变对话树与当前指针（含 `nodeKind`/`onActivePath`/`preview`） | `includeItems=false\|true` | `200`: `SessionTreeView` |
 | `POST /v1/sessions/{sessionId}/checkout` | 空闲时原地切换分支指针（`null` 为空上下文） | `{ itemId: ItemId \| null }` | `200`: `CheckoutResponse` |
 
@@ -180,7 +195,7 @@ idle_unload_seconds = 3600
 | `408` | `timeout_error` | `wait_timeout` | `true` |
 | `409` | `conflict_error` | `session_busy`, `session_already_exists`, `ambiguous_prefix`, `stale_run`, `approval_conflict`, `idempotency_conflict` | `false` |
 | `415` | `invalid_request_error` | `unsupported_media_type` | `false` |
-| `422` | `invalid_request_error` | `invalid_approval_decision`, `invalid_cursor`, `invalid_compaction_boundary`, `non_text_artifact` | `false` |
+| `422` | `invalid_request_error` | `invalid_approval_decision`, `invalid_cursor`, `invalid_compaction_boundary`, `non_text_artifact`, `context_overflow` | `false` |
 | `423` | `conflict_error` | `session_locked` | `false` |
 | `429` | `rate_limit_error` | `server_overloaded`（附 `Retry-After`） | `true` |
 | `500` | `server_error` | `session_faulted`, `session_corrupt`, `internal_error` | `false` |
@@ -190,7 +205,7 @@ idle_unload_seconds = 3600
 
 - **端点**：单会话 `GET /v1/sessions/{sessionId}/events`；全局多会话 `GET /v1/events`（支持重复 `?sessionId=ses_1&sessionId=ses_2` 过滤）。每 15 秒发送 `: keepalive`。
 - **零竞态建连与重连**：先订阅广播通道，再读取权威 `Session` 与 `pendingApprovals` 快照并发送首帧 `stream.connected`，过滤 `eventSeq <= anchorEventSeq` 的重复帧；携带 `Last-Event-ID` 命中缓冲时自动补发，越界或消费滞后发送 `stream.resync_required`。单条 SSE 断连不取消 Run、不撤销待决审批。
-- **16 种事件（`ServerEvent`）**：每帧 `event:` 与 `data.type` 同名，顶层平铺 `type`, `eventId`, `timestamp`, `sessionId`, `eventSeq`, `recordSeq`：
+- **17 种事件（`ServerEvent`）**：每帧 `event:` 与 `data.type` 同名，顶层平铺 `type`, `eventId`, `timestamp`, `sessionId`, `eventSeq`, `recordSeq`：
 
 | 层级 | `type` | 关键载荷 |
 | --- | --- | --- |
@@ -200,6 +215,7 @@ idle_unload_seconds = 3600
 | **Step** | `step.started` / `step.retrying` / `step.completed` | `runId`, `stepIndex`, `modelId` / `attempt`, `error` / `step: StepSummary` |
 | **Item** | `item.started` / `item.delta` / `item.completed` | `runId`, `stepIndex`, `item`（或 `itemId` + `delta: ItemDelta`） |
 | **Approval** | `approval.requested` / `approval.resolved` | `approval: ApprovalRequest` |
+| **Context** | `context.pruned` | `anchorItemId`, `trigger`（`auto\|manual\|overflow_recovery`）, `prunedCount`, `savedTokens` |
 
 ## 6. SDK 接入与 OpenAPI 导出
 
