@@ -119,10 +119,10 @@ async fn automatic_compaction_commits_summary_preserves_sources_and_original_tre
         .filter(|n| n.status != ContextNodeStatus::Compacted)
         .count();
     assert_eq!(non_compacted, 3);
-    assert!(matches!(
-        session.tree().nodes[3].items.first(),
-        Some(Item::Compaction { .. })
-    ));
+    assert_eq!(
+        session.tree().nodes[3].kind,
+        rpi_protocol::TreeNodeKind::Compaction
+    );
     let sent = serde_json::to_string(&adapter.requests()[2].context.messages).unwrap();
     assert!(sent.contains("First task completed"));
     assert!(!sent.contains("details details"));
@@ -156,12 +156,13 @@ async fn incomplete_automatic_summary_does_not_change_authoritative_history() {
         3,
         "only the newly accepted user is appended"
     );
-    assert!(session.tree().nodes.iter().all(|node| {
-        !node
-            .items
+    assert!(
+        session
+            .tree()
+            .nodes
             .iter()
-            .any(|item| matches!(item, Item::Compaction { .. }))
-    }));
+            .all(|node| node.kind != rpi_protocol::TreeNodeKind::Compaction)
+    );
 }
 
 #[tokio::test]
@@ -228,12 +229,13 @@ async fn cancelling_automatic_summary_never_commits_its_draft() {
     .unwrap();
     assert_eq!(result.unwrap().status, RunStatus::Cancelled);
     assert_eq!(session.tree().nodes.len(), 3);
-    assert!(session.tree().nodes.iter().all(|node| {
-        !node
-            .items
+    assert!(
+        session
+            .tree()
+            .nodes
             .iter()
-            .any(|item| matches!(item, Item::Compaction { .. }))
-    }));
+            .all(|node| node.kind != rpi_protocol::TreeNodeKind::Compaction)
+    );
 }
 
 #[tokio::test]

@@ -139,6 +139,9 @@ fn commit_simple_exchange(
             retry_count: 0,
             started_at: now.clone(),
             completed_at: Some(now.clone()),
+            model_duration_ms: None,
+            tool_duration_ms: None,
+            context: None,
         },
         head_before: Some(user_id.clone()),
         context: None,
@@ -535,10 +538,11 @@ fn tree_reverse_indexing_prune_invalidation_fork_and_delete_locking() {
     })
     .unwrap();
     assert!(log.state().effective_prunes().is_empty());
-    let tree_view = log.state().tree_view(true);
-    assert_eq!(tree_view.head_item_id, Some(user_id.clone()));
-    assert_eq!(tree_view.nodes[1].node_kind, TreeNodeKind::Assistant);
-    assert_eq!(tree_view.nodes[1].items.len(), 3);
+    let tree_view = log.state().tree_view();
+    assert_eq!(tree_view.head_id, Some(user_id.clone()));
+    assert_eq!(tree_view.nodes[1].kind, TreeNodeKind::Assistant);
+    let assistant_node = log.state().get_node(&tree_view.nodes[1].id).unwrap();
+    assert_eq!(assistant_node.owned_item_ids().len(), 3);
 
     // Close source and delete it -> forked session & its hard-linked artifact MUST remain intact!
     log.close().unwrap();
@@ -1191,6 +1195,9 @@ fn window_baseline_env_tracks_compactions_model_switches_multi_branch_checkout_a
                 retry_count: 0,
                 started_at: now.clone(),
                 completed_at: None, // verifies fallback to commit timestamp
+                model_duration_ms: None,
+                tool_duration_ms: None,
+                context: None,
             },
             head_before: None, // verifies None head_before is preserved verbatim
             context: Some(step_ctx.clone()),

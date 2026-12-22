@@ -29,4 +29,4 @@ pub use core::{
 };
 pub use error::{ParseListenAddrError, ServerError, StartupError};
 pub use http::{BoundAddr, HttpServer, build_router, openapi::openapi_doc};
-pub use rpi_harness::{ArtifactBlob, ItemQuery, RunQuery};
+pub use rpi_harness::{ArtifactBlob, ItemQuery, RunQuery, StepQuery};

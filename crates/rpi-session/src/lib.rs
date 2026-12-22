@@ -9,7 +9,6 @@ mod artifacts;
 mod error;
 mod identity;
 mod log;
-mod node;
 mod record;
 mod state;
 mod storage;
@@ -25,22 +24,21 @@ pub use identity::{
     fresh_session_id, item_id_for_number, parse_item_number, parse_run_number, run_id_for_number,
 };
 pub use log::{CommittedRecord, CreateSessionOptions, OpenedSession, SessionLog};
-pub use node::{
-    AssistantBlock, AssistantNode, CompactionNode, DiscoveredInstruction, EnvDelta, HistoryNode,
-    ModelOrigin, NodeKind, PREVIEW_MAX_CHARS, SkillRef, StoredPart, ToolResultNode, UserNode,
-    WorkingSet,
-};
 pub use record::{
-    ArchiveUpdate, ContextPrunedEvent, ContextTokenBreakdown, EnvironmentSnapshot,
-    FrozenEnvironment, InputQueuedEvent, InstructionEntry, LogEvent, LogPayload, LogRecord,
-    ModelWindowSnapshot, PermissionDecidedEvent, PruneTarget, RecordedToolCall, RunAcceptedEvent,
-    RuntimeEnvSnapshot, SCHEMA_VERSION, SessionHeader, SessionMetadataPatch, StepCompletedEvent,
-    StepContextSummary, TaggedHeader, TitleUpdate, ToolSettledEvent,
+    ArchiveUpdate, ContextPrunedEvent, EnvironmentSnapshot, FrozenEnvironment, InputQueuedEvent,
+    InstructionEntry, LogEvent, LogPayload, LogRecord, ModelWindowSnapshot, PermissionDecidedEvent,
+    PruneTarget, RecordedToolCall, RunAcceptedEvent, RuntimeEnvSnapshot, SCHEMA_VERSION,
+    SessionHeader, SessionMetadataPatch, StepCompletedEvent, TaggedHeader, TitleUpdate,
+    ToolSettledEvent,
 };
-pub use rpi_protocol::{BudgetSource, PruneReason};
+pub use rpi_protocol::{
+    AssistantBlock, AssistantNode, BudgetSource, CompactionNode, ContextTokenBreakdown,
+    DiscoveredInstruction, EnvDelta, HistoryNode, ModelOrigin, NodeKind, PREVIEW_MAX_CHARS,
+    PruneReason, SkillRef, StepContextSummary, StoredPart, ToolResultNode, UserNode, WorkingSet,
+};
 pub use state::{
     ItemQuery, LastStepTelemetry, LiveSessionOverlay, QueuedInput, RunQuery, SessionState,
-    ToolCallState,
+    StepQuery, ToolCallState,
 };
 pub use storage::SessionMeta;
 pub use store::{

@@ -1,5 +1,6 @@
 //! Wire contract and OpenAPI 3.1 schema tests for `rpi-protocol`.
 
+use rpi_protocol::EnvironmentSource;
 use rpi_protocol::{
     ApiErrorBody, ApiErrorEnvelope, ApprovalDecision, ApprovalId, ApprovalKind, ApprovalOutcome,
     ApprovalReply, ApprovalRequest, ApprovalScope, ApprovalStatus, ApprovalStatusFilter,
@@ -168,6 +169,9 @@ fn sample_step() -> StepSummary {
         retry_count: 1,
         started_at: ts(),
         completed_at: Some(ts()),
+        model_duration_ms: None,
+        tool_duration_ms: None,
+        context: None,
     }
 }
 
@@ -1333,18 +1337,18 @@ fn api_dtos_tree_and_resources_round_trip_in_camel_case() {
     let clear_resp = ClearInputsResponse { cleared: true };
     let tree = SessionTreeView {
         session_id: ses_id(),
-        head_item_id: Some(item_id()),
+        head_id: Some(item_id()),
         record_seq: Sequence(12),
         nodes: vec![SessionTreeNode {
-            item_id: item_id(),
-            parent_item_id: None,
-            node_kind: TreeNodeKind::User,
+            id: item_id(),
+            parent_id: None,
+            kind: TreeNodeKind::User,
             run_id: Some(run_id()),
             step_index: Some(1),
             on_active_path: true,
+            checkoutable: true,
             created_at: ts(),
             preview: Some("hello".into()),
-            items: Vec::new(),
         }],
     };
     let resources = SessionResources {
@@ -1573,6 +1577,7 @@ fn session_context_view_known_and_unknown_windows_breakdown_and_prune_dtos_match
     let known_view = SessionContextView {
         session_id: ses_id(),
         loaded: true,
+        environment_source: EnvironmentSource::Live,
         model_id: "anthropic/claude-sonnet-4-5".into(),
         head_item_id: Some(ItemId::from_suffix("0025").unwrap()),
         record_seq: Sequence(34),
@@ -1654,6 +1659,7 @@ fn session_context_view_known_and_unknown_windows_breakdown_and_prune_dtos_match
                 },
             ],
         },
+        runtime: Vec::new(),
         nodes: vec![
             ContextNodeView {
                 item_id: ItemId::from_suffix("0001").unwrap(),
@@ -1756,6 +1762,7 @@ fn session_context_view_known_and_unknown_windows_breakdown_and_prune_dtos_match
     let unknown_view = SessionContextView {
         session_id: ses_id(),
         loaded: false,
+        environment_source: EnvironmentSource::Unavailable,
         model_id: "local/custom-model".into(),
         head_item_id: None,
         record_seq: Sequence(2),
@@ -1780,6 +1787,7 @@ fn session_context_view_known_and_unknown_windows_breakdown_and_prune_dtos_match
             cache_breakpoint: false,
             groups: Vec::new(),
         },
+        runtime: Vec::new(),
         nodes: Vec::new(),
     };
     let unknown_json = serde_json::to_value(&unknown_view).unwrap();

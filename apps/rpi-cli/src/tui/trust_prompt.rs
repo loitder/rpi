@@ -244,6 +244,7 @@ mod tests {
     ) -> SessionPermissionsView {
         SessionPermissionsView {
             session_id: SessionId::try_new("ses_trust_test").unwrap(),
+            live: true,
             mode: PermissionModeDto::Auto,
             sandbox_mode: "workspace-write".into(),
             sandbox_active: true,

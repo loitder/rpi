@@ -7,7 +7,7 @@ use rpi_protocol::{
     SessionOrigin, StepSummary, Timestamp, TitleSource, ToolDeclaration, ToolOrigin,
     WorkspaceIdentity,
 };
-pub use rpi_protocol::{BudgetSource, PruneReason};
+pub use rpi_protocol::{PruneReason, StepContextSummary};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -418,36 +418,6 @@ pub struct StepCompletedEvent {
     /// Optional pre-step compiled context summary for cache and budget observability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<StepContextSummary>,
-}
-
-/// Compiled context summary recorded on [`StepCompletedEvent`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StepContextSummary {
-    /// Hash of the cacheable prompt prefix sent to the model.
-    pub prefix_hash: String,
-    /// How token usage was calculated for this step.
-    pub budget_source: BudgetSource,
-    /// Total estimated or anchored input tokens for this step.
-    pub input_tokens: u64,
-    /// Token breakdown across system prompt, tool schemas, and history.
-    pub breakdown: ContextTokenBreakdown,
-    /// Number of pruned tool outputs in this step's compiled context.
-    pub pruned_count: usize,
-    /// Number of prior thinking blocks stripped for cross-model or budget reasons.
-    pub thinking_stripped_count: usize,
-}
-
-/// Token distribution across prompt components.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ContextTokenBreakdown {
-    /// Tokens consumed by system prompt and instructions.
-    pub system: u64,
-    /// Tokens consumed by tool declarations and schemas.
-    pub tools: u64,
-    /// Tokens consumed by active conversation history.
-    pub history: u64,
 }
 
 /// Payload for [`LogEvent::PermissionDecided`].

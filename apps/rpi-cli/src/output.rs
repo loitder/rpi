@@ -190,10 +190,10 @@ pub(crate) fn format_command_outcome(outcome: &Outcome) -> anyhow::Result<Vec<St
         Outcome::Tree(tree) => {
             for node in &tree.nodes {
                 let parent = node
-                    .parent_item_id
+                    .parent_id
                     .as_ref()
                     .map_or_else(|| "root".into(), ToString::to_string);
-                let marker = if tree.head_item_id.as_ref() == Some(&node.item_id) {
+                let marker = if tree.head_id.as_ref() == Some(&node.id) {
                     "* "
                 } else {
                     "  "
@@ -205,10 +205,10 @@ pub(crate) fn format_command_outcome(outcome: &Outcome) -> anyhow::Result<Vec<St
                     .unwrap_or_default();
                 lines.push(format!(
                     "{marker}{} <- {parent} [{:?}]{preview}",
-                    node.item_id, node.node_kind
+                    node.id, node.kind
                 ));
             }
-            if tree.head_item_id.is_none() {
+            if tree.head_id.is_none() {
                 lines.push("* root".into());
             }
         }

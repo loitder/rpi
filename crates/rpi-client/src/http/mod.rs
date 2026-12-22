@@ -13,7 +13,7 @@ use crate::{
     },
     types::{
         ArtifactBytes, ArtifactLinesQuery, CloseMode, ExportSessionQuery, ListApprovalsQuery,
-        ListItemsQuery, ListRunsQuery, ListSessionsQuery, PageQuery, TreeItems,
+        ListItemsQuery, ListRunsQuery, ListSessionsQuery, ListStepsQuery, PageQuery,
     },
 };
 use bytes::Bytes;
@@ -24,11 +24,11 @@ use rpi_protocol::{
     CloseSessionResponse, CompactSessionRequest, CompactSessionResponse, CreateSessionRequest,
     DeleteSessionResponse, EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest,
     ExpandSkillResponse, ExportFormat, ExportedSession, ForkSessionRequest, GcOptions, GcReport,
-    HealthResponse, Item, ListPage, ModelInfo, OpenSessionRequest, OpenSessionResponse,
-    PruneSessionRequest, PruneSessionResponse, PublicConfig, ReadyResponse, RepairReport,
-    RepairTarget, ResolveSessionPrefixResponse, RevokeGrantResponse, Run, RunId, ServerInfo,
-    Session, SessionContextView, SessionId, SessionKind, SessionPermissionsView, SessionResources,
-    SessionScopeFilter, SessionTreeView, SortOrder, StartRunRequest, StepSummary,
+    HealthResponse, HistoryNode, Item, ItemId, ListPage, ModelInfo, OpenSessionRequest,
+    OpenSessionResponse, PruneSessionRequest, PruneSessionResponse, PublicConfig, ReadyResponse,
+    RepairReport, RepairTarget, ResolveSessionPrefixResponse, RevokeGrantResponse, Run, RunId,
+    ServerInfo, Session, SessionContextView, SessionId, SessionKind, SessionPermissionsView,
+    SessionResources, SessionScopeFilter, SessionTreeView, SortOrder, StartRunRequest, StepSummary,
     UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -566,17 +566,21 @@ impl RpiClient for HttpClient {
     fn session_tree<'a>(
         &'a self,
         session_id: &'a SessionId,
-        items: TreeItems,
     ) -> BoxFuture<'a, Result<SessionTreeView, ClientError>> {
         Box::pin(async move {
             let path = format!("/v1/sessions/{session_id}/tree");
-            let params = if items.is_included() {
-                vec![("includeItems".into(), "true".into())]
-            } else {
-                Vec::new()
-            };
-            self.request_json(Method::GET, &path, &params, &[], None)
-                .await
+            self.request_json(Method::GET, &path, &[], &[], None).await
+        })
+    }
+
+    fn session_node<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        node_id: &'a ItemId,
+    ) -> BoxFuture<'a, Result<HistoryNode, ClientError>> {
+        Box::pin(async move {
+            let path = format!("/v1/sessions/{session_id}/nodes/{node_id}");
+            self.request_json(Method::GET, &path, &[], &[], None).await
         })
     }
 
@@ -663,12 +667,14 @@ impl RpiClient for HttpClient {
     fn list_steps<'a>(
         &'a self,
         session_id: &'a SessionId,
-        run_id: &'a RunId,
-        query: PageQuery,
+        query: ListStepsQuery,
     ) -> BoxFuture<'a, Result<ListPage<StepSummary>, ClientError>> {
         Box::pin(async move {
-            let path = format!("/v1/sessions/{session_id}/runs/{run_id}/steps");
-            let mut params = Vec::new();
+            let path = format!("/v1/sessions/{session_id}/steps");
+            let mut params = vec![("order".into(), order_to_str(query.order).into())];
+            if let Some(run_id) = query.run_id {
+                params.push(("runId".into(), run_id.to_string()));
+            }
             if let Some(cursor) = query.cursor {
                 params.push(("cursor".into(), cursor));
             }

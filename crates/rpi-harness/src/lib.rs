@@ -38,7 +38,7 @@ pub use permissions::{
     rule_config_from_dto, rule_config_to_dto,
 };
 pub use resources::InstructionSource;
-pub use rpi_session::{ArtifactBlob, ArtifactStore, ItemQuery, RunQuery, StoreError};
+pub use rpi_session::{ArtifactBlob, ArtifactStore, ItemQuery, RunQuery, StepQuery, StoreError};
 pub use runtime::Runtime;
 pub use session::{OpenSessionOverrides, SessionHandle, SessionStatus, SessionView};
 pub use skills::{ResourceCatalog, Skill};

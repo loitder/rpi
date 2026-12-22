@@ -126,6 +126,10 @@ pub fn build_router(core: Arc<ServerCore>) -> Router {
             get(routes::sessions::session_tree),
         )
         .route(
+            "/v1/sessions/{sessionId}/nodes/{nodeId}",
+            get(routes::sessions::session_node),
+        )
+        .route(
             "/v1/sessions/{sessionId}/checkout",
             post(routes::sessions::checkout_session),
         )
@@ -135,16 +139,16 @@ pub fn build_router(core: Arc<ServerCore>) -> Router {
             get(routes::runs::list_runs).post(routes::runs::start_run),
         )
         .route(
+            "/v1/sessions/{sessionId}/steps",
+            get(routes::runs::list_steps),
+        )
+        .route(
             "/v1/sessions/{sessionId}/runs/{runId}",
             get(routes::runs::get_run),
         )
         .route(
             "/v1/sessions/{sessionId}/runs/{runId}/wait",
             get(routes::runs::wait_run),
-        )
-        .route(
-            "/v1/sessions/{sessionId}/runs/{runId}/steps",
-            get(routes::runs::list_steps),
         )
         .route(
             "/v1/sessions/{sessionId}/runs/{runId}/inputs",

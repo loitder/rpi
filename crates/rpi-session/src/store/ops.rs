@@ -241,7 +241,7 @@ impl SessionStore {
                 ));
                 let payload = serde_json::json!({
                     "session": session,
-                    "tree": state.tree_view(false),
+                    "tree": state.tree_view(),
                     "items": state.active_items(),
                 });
                 serde_json::to_string_pretty(&payload)

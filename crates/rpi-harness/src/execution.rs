@@ -93,6 +93,8 @@ pub(crate) struct StepEndReport {
     pub finish_reason: StepFinishReason,
     pub usage: Usage,
     pub may_retry: bool,
+    pub model_duration_ms: Option<u64>,
+    pub tool_duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]

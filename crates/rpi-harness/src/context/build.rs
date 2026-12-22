@@ -21,9 +21,9 @@ use rpi_ai::{
 };
 use rpi_protocol::{
     ArtifactId, ContextBreakdownView, ContextBudgetView, ContextNodeStatus, ContextNodeView,
-    ContextToolGroupView, ContextToolsView, ItemId, PruneReason, SessionContextView,
-    StepCacheStatsView, SystemBlockKind, SystemBlockView, ThinkingStatus, ToolDeclaration,
-    ToolOrigin, ToolOriginKind, TreeNodeKind,
+    ContextToolGroupView, ContextToolsView, ItemId, PruneReason, RuntimeBlockKind,
+    RuntimeBlockView, SessionContextView, StepCacheStatsView, SystemBlockKind, SystemBlockView,
+    ThinkingStatus, ToolDeclaration, ToolOrigin, ToolOriginKind, TreeNodeKind,
 };
 use rpi_session::{
     ArtifactStore, AssistantBlock, CompactionNode, DiscoveredInstruction, EnvDelta,
@@ -179,6 +179,7 @@ pub(crate) fn build_session_context_impl(
     let mut raw_messages: Vec<Message> = Vec::with_capacity(effective.len() + 2);
     let mut injected_nested_paths: BTreeSet<String> = BTreeSet::new();
     let mut node_metrics: BTreeMap<ItemId, ProjectedNodeMetrics> = BTreeMap::new();
+    let mut runtime_views: Vec<RuntimeBlockView> = Vec::new();
     let mut pruned_count: usize = 0;
 
     let mut effective_iter = effective.iter().copied().peekable();
@@ -205,6 +206,14 @@ pub(crate) fn build_session_context_impl(
         if let Some(env_xml) = format_environment_context(state.cwd(), baseline_env) {
             let env_tok = estimate_text_tokens(&env_xml);
             breakdown.runtime_context = breakdown.runtime_context.saturating_add(env_tok);
+            runtime_views.push(RuntimeBlockView {
+                kind: RuntimeBlockKind::EnvironmentBaseline,
+                item_id: Some(first_node.id.clone()),
+                path: None,
+                tokens: env_tok,
+                bytes: env_xml.len(),
+                text: Some(env_xml.clone()),
+            });
             rehydration_parts.push(UserContent::Text(env_xml));
         }
         prepended_initial_env = true;
@@ -224,11 +233,27 @@ pub(crate) fn build_session_context_impl(
             if used_nested_budget.saturating_add(full_tok) <= REHYDRATION_NESTED_BUDGET_TOKENS {
                 used_nested_budget = used_nested_budget.saturating_add(full_tok);
                 breakdown.runtime_context = breakdown.runtime_context.saturating_add(full_tok);
+                runtime_views.push(RuntimeBlockView {
+                    kind: RuntimeBlockKind::NestedInstructions,
+                    item_id: Some(first_node.id.clone()),
+                    path: Some(disc.path.clone()),
+                    tokens: full_tok,
+                    bytes: full_tag.len(),
+                    text: Some(full_tag.clone()),
+                });
                 rehydration_parts.push(UserContent::Text(full_tag));
             } else {
                 let omitted_tag = format_nested_instruction_omitted(&disc.path, &disc.artifact_id);
                 let omitted_tok = estimate_text_tokens(&omitted_tag);
                 breakdown.runtime_context = breakdown.runtime_context.saturating_add(omitted_tok);
+                runtime_views.push(RuntimeBlockView {
+                    kind: RuntimeBlockKind::NestedInstructions,
+                    item_id: Some(first_node.id.clone()),
+                    path: Some(disc.path.clone()),
+                    tokens: omitted_tok,
+                    bytes: omitted_tag.len(),
+                    text: Some(omitted_tag.clone()),
+                });
                 rehydration_parts.push(UserContent::Text(omitted_tag));
             }
         }
@@ -266,6 +291,14 @@ pub(crate) fn build_session_context_impl(
                         breakdown.runtime_context =
                             breakdown.runtime_context.saturating_add(env_tok);
                         node_tokens = node_tokens.saturating_add(env_tok);
+                        runtime_views.push(RuntimeBlockView {
+                            kind: RuntimeBlockKind::EnvironmentBaseline,
+                            item_id: Some(node.id.clone()),
+                            path: None,
+                            tokens: env_tok,
+                            bytes: env_xml.len(),
+                            text: Some(env_xml.clone()),
+                        });
                         content.push(UserContent::Text(env_xml));
                     }
                 }
@@ -274,6 +307,14 @@ pub(crate) fn build_session_context_impl(
                     let delta_tok = estimate_text_tokens(delta_xml);
                     breakdown.runtime_context = breakdown.runtime_context.saturating_add(delta_tok);
                     node_tokens = node_tokens.saturating_add(delta_tok);
+                    runtime_views.push(RuntimeBlockView {
+                        kind: RuntimeBlockKind::EnvironmentDelta,
+                        item_id: Some(node.id.clone()),
+                        path: None,
+                        tokens: delta_tok,
+                        bytes: delta_xml.len(),
+                        text: Some(delta_xml.clone()),
+                    });
                     content.push(UserContent::Text(delta_xml.clone()));
                 }
 
@@ -481,6 +522,14 @@ pub(crate) fn build_session_context_impl(
                         let tok = estimate_text_tokens(&tag);
                         breakdown.runtime_context = breakdown.runtime_context.saturating_add(tok);
                         extra_nested_tokens = extra_nested_tokens.saturating_add(tok);
+                        runtime_views.push(RuntimeBlockView {
+                            kind: RuntimeBlockKind::NestedInstructions,
+                            item_id: Some(node.id.clone()),
+                            path: Some(disc.path.clone()),
+                            tokens: tok,
+                            bytes: tag.len(),
+                            text: Some(tag.clone()),
+                        });
                         pending_batch_nested_blocks.push(UserContent::Text(tag));
                     }
                 }
@@ -595,6 +644,7 @@ pub(crate) fn build_session_context_impl(
     let view = SessionContextView {
         session_id: state.session_id().clone(),
         loaded: env.loaded,
+        environment_source: env.environment_source,
         model_id,
         head_item_id: state.tree().head().cloned(),
         record_seq: state.record_seq(),
@@ -603,6 +653,7 @@ pub(crate) fn build_session_context_impl(
         breakdown,
         system: system_views,
         tools: tools_view,
+        runtime: runtime_views,
         nodes: node_views,
     };
 

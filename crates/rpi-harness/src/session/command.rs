@@ -1,12 +1,13 @@
 use crate::{ApprovalMode, ItemQuery, SessionError};
 use rpi_ai::{Client, Model, RequestOptions};
 use rpi_protocol::{
-    ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ExpandSkillResponse, Input,
-    InputDelivery, Item, ItemId, ListPage, ModelOptionsPatch, PruneSessionRequest,
-    PruneSessionResponse, Run, RunId, Sequence, Session, SessionCloseReason, SessionContextView,
-    SessionPermissionsView, SessionResources, SessionTreeView, SortOrder, StepSummary,
-    UpdateSessionRequest,
+    ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ExpandSkillResponse,
+    HistoryNode, Input, InputDelivery, Item, ItemId, ListPage, ModelOptionsPatch,
+    PruneSessionRequest, PruneSessionResponse, Run, RunId, Sequence, Session, SessionCloseReason,
+    SessionContextView, SessionPermissionsView, SessionResources, SessionTreeView, SortOrder,
+    StepSummary, UpdateSessionRequest,
 };
+use rpi_session::StepQuery;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::oneshot;
 
@@ -86,9 +87,7 @@ pub(crate) enum Command {
         reply: Reply<ListPage<Run>>,
     },
     Steps {
-        run_id: RunId,
-        cursor: Option<String>,
-        limit: Option<usize>,
+        query: StepQuery,
         reply: Reply<ListPage<StepSummary>>,
     },
     Items {
@@ -114,8 +113,11 @@ pub(crate) enum Command {
         reply: Reply<Run>,
     },
     Tree {
-        include_items: bool,
         reply: Reply<SessionTreeView>,
+    },
+    Node {
+        node_id: ItemId,
+        reply: Reply<HistoryNode>,
     },
     Context {
         reply: Reply<SessionContextView>,

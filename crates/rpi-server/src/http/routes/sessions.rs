@@ -129,15 +129,6 @@ pub(crate) struct ListItemsQuery {
     pub limit: Option<usize>,
 }
 
-/// Query parameters for `GET /v1/sessions/{sessionId}/tree`.
-#[derive(Debug, Default, Deserialize, IntoParams)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct TreeQuery {
-    /// Whether to include full `Item` payloads on each node (defaults to `false`).
-    #[serde(default)]
-    pub include_items: bool,
-}
-
 /// Paginated list of loaded and/or persisted sessions (`GET /v1/sessions`).
 #[utoipa::path(
     get,
@@ -654,17 +645,17 @@ pub(crate) async fn compact_session(
     Ok(Json(core.compact_session(&session_id, req).await?))
 }
 
-/// Reads the immutable conversation tree and active branch head (`GET /v1/sessions/{sessionId}/tree`).
+/// Reads the lightweight immutable conversation tree skeleton and active branch head
+/// (`GET /v1/sessions/{sessionId}/tree`).
 #[utoipa::path(
     get,
     path = "/v1/sessions/{sessionId}/tree",
     tag = "items",
     params(
-        ("sessionId" = SessionId, Path, description = "Session identifier (`ses_*`)"),
-        TreeQuery
+        ("sessionId" = SessionId, Path, description = "Session identifier (`ses_*`)")
     ),
     responses(
-        (status = 200, description = "Immutable conversation tree view", body = SessionTreeView),
+        (status = 200, description = "Lightweight immutable conversation tree skeleton", body = SessionTreeView),
         (status = 401, description = "Authentication failed", body = ApiErrorEnvelope),
         (status = 404, description = "Session not found", body = ApiErrorEnvelope)
     )
@@ -672,11 +663,30 @@ pub(crate) async fn compact_session(
 pub(crate) async fn session_tree(
     State(core): State<Arc<ServerCore>>,
     ApiPath(session_id): ApiPath<SessionId>,
-    ApiQuery(query): ApiQuery<TreeQuery>,
 ) -> Result<Json<SessionTreeView>, ServerError> {
-    Ok(Json(
-        core.session_tree(&session_id, query.include_items).await?,
-    ))
+    Ok(Json(core.session_tree(&session_id).await?))
+}
+
+/// Reads one immutable `HistoryNode` by node ID (`GET /v1/sessions/{sessionId}/nodes/{nodeId}`).
+#[utoipa::path(
+    get,
+    path = "/v1/sessions/{sessionId}/nodes/{nodeId}",
+    tag = "items",
+    params(
+        ("sessionId" = SessionId, Path, description = "Session identifier (`ses_*`)"),
+        ("nodeId" = rpi_protocol::ItemId, Path, description = "Tree node identifier (`itm_*`)")
+    ),
+    responses(
+        (status = 200, description = "Immutable conversation tree node", body = rpi_protocol::HistoryNode),
+        (status = 401, description = "Authentication failed", body = ApiErrorEnvelope),
+        (status = 404, description = "Session or node not found", body = ApiErrorEnvelope)
+    )
+)]
+pub(crate) async fn session_node(
+    State(core): State<Arc<ServerCore>>,
+    ApiPath((session_id, node_id)): ApiPath<(SessionId, rpi_protocol::ItemId)>,
+) -> Result<Json<rpi_protocol::HistoryNode>, ServerError> {
+    Ok(Json(core.session_node(&session_id, &node_id).await?))
 }
 
 /// Checks out an alternate branch head in place while idle (`POST /v1/sessions/{sessionId}/checkout`).

@@ -1,6 +1,6 @@
 //! Long-lived session snapshots, provenance/workspace metadata, conversation tree views, and resources.
 
-use crate::{ApiErrorBody, Item, ItemId, RunId, Sequence, SessionId, Timestamp, ToolOrigin, Usage};
+use crate::{ApiErrorBody, ItemId, RunId, Sequence, SessionId, Timestamp, ToolOrigin, Usage};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -230,7 +230,7 @@ pub struct Session {
     /// Total number of runs accepted in this session.
     #[serde(default)]
     pub run_count: u64,
-    /// Number of projected UI [`Item`]s on the currently active branch.
+    /// Number of projected UI [`crate::Item`]s on the currently active branch.
     #[serde(default)]
     pub item_count: u64,
     /// Number of active live event subscribers (`0` when unloaded).
@@ -256,18 +256,22 @@ pub struct Session {
     pub archived_at: Option<Timestamp>,
 }
 
-/// Single node in a session's immutable conversation tree.
+/// Single lightweight node in a session's immutable conversation tree skeleton.
+///
+/// Field names (`id`, `parentId`, `kind`) match [`crate::HistoryNode`] verbatim so list and
+/// detail responses stay 100% consistent. Fetch full node contents on demand via
+/// `GET /v1/sessions/{sessionId}/nodes/{nodeId}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionTreeNode {
-    /// Tree node identity (`itm_*`).
-    pub item_id: ItemId,
+    /// Tree node identity (`itm_*`), matching [`crate::HistoryNode::id`].
+    pub id: ItemId,
     /// Parent node identity, or `None` for root nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_item_id: Option<ItemId>,
+    pub parent_id: Option<ItemId>,
     /// Strongly typed conversation tree node kind (`user`, `assistant`, `tool_result`, `compaction`).
-    pub node_kind: TreeNodeKind,
+    pub kind: TreeNodeKind,
     /// Associated run identity, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<RunId>,
@@ -276,26 +280,25 @@ pub struct SessionTreeNode {
     pub step_index: Option<usize>,
     /// Whether this node lies on the currently checked-out active branch.
     pub on_active_path: bool,
+    /// Whether this node forms a complete tool boundary eligible for `POST /checkout` and `POST /fork`.
+    pub checkoutable: bool,
     /// UTC timestamp when this node was created.
     pub created_at: Timestamp,
-    /// Concise single-line preview (up to 120 chars) for tree UIs without expanding full items.
+    /// Concise single-line preview (up to 120 chars) for tree UIs without fetching full node payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
-    /// Full projected UI items for this node, populated when `includeItems=true`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub items: Vec<Item>,
 }
 
-/// Immutable conversation tree and active branch head pointer for a session.
+/// Immutable conversation tree skeleton and active branch head pointer for a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SessionTreeView {
     /// Owning session identity (`ses_*`).
     pub session_id: SessionId,
-    /// Current active branch head node item, or `None` for an empty context.
+    /// Current active branch head node identity, or `None` for an empty context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub head_item_id: Option<ItemId>,
+    pub head_id: Option<ItemId>,
     /// Durable commit sequence at which this tree snapshot was read.
     pub record_seq: Sequence,
     /// All immutable nodes in topological/creation order.

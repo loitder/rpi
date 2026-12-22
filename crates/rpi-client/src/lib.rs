@@ -33,7 +33,7 @@ pub use sdk_approval::{
 };
 pub use types::{
     ArtifactBytes, ArtifactLinesQuery, CloseMode, ExportSessionQuery, ListApprovalsQuery,
-    ListItemsQuery, ListRunsQuery, ListSessionsQuery, PageQuery, TreeItems,
+    ListItemsQuery, ListRunsQuery, ListSessionsQuery, ListStepsQuery, PageQuery,
 };
 
 use futures::Stream;
@@ -42,8 +42,8 @@ use rpi_protocol::{
     CheckoutResponse, ClearInputsResponse, CloseSessionResponse, CompactSessionRequest,
     CompactSessionResponse, CreateSessionRequest, DeleteSessionResponse, EnqueueInputRequest,
     EnqueueInputResponse, ExpandSkillRequest, ExpandSkillResponse, ExportedSession,
-    ForkSessionRequest, GcOptions, GcReport, HealthResponse, Item, ListPage, ModelInfo,
-    OpenSessionRequest, OpenSessionResponse, PruneSessionRequest, PruneSessionResponse,
+    ForkSessionRequest, GcOptions, GcReport, HealthResponse, HistoryNode, Item, ItemId, ListPage,
+    ModelInfo, OpenSessionRequest, OpenSessionResponse, PruneSessionRequest, PruneSessionResponse,
     PublicConfig, ReadyResponse, RepairReport, RepairTarget, ResolveSessionPrefixResponse,
     RevokeGrantResponse, Run, RunId, ServerEvent, ServerInfo, Session, SessionContextView,
     SessionId, SessionPermissionsView, SessionResources, SessionTreeView, StartRunRequest,
@@ -255,12 +255,18 @@ pub trait RpiClient: Send + Sync {
         req: CompactSessionRequest,
     ) -> BoxFuture<'a, Result<CompactSessionResponse, ClientError>>;
 
-    /// Reads the immutable conversation tree and active branch head (`GET /v1/sessions/{sessionId}/tree`).
+    /// Reads the lightweight immutable conversation tree skeleton (`GET /v1/sessions/{sessionId}/tree`).
     fn session_tree<'a>(
         &'a self,
         session_id: &'a SessionId,
-        items: TreeItems,
     ) -> BoxFuture<'a, Result<SessionTreeView, ClientError>>;
+
+    /// Reads one immutable [`HistoryNode`] by node ID (`GET /v1/sessions/{sessionId}/nodes/{nodeId}`).
+    fn session_node<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        node_id: &'a ItemId,
+    ) -> BoxFuture<'a, Result<HistoryNode, ClientError>>;
 
     /// Checks out an alternate branch head in place while idle (`POST /v1/sessions/{sessionId}/checkout`).
     fn checkout_session<'a>(
@@ -303,12 +309,12 @@ pub trait RpiClient: Send + Sync {
         timeout_ms: u64,
     ) -> BoxFuture<'a, Result<Run, ClientError>>;
 
-    /// Lists paginated per-step summaries for a run (`GET /v1/sessions/{sessionId}/runs/{runId}/steps`).
+    /// Lists paginated per-step summaries across a session or filtered to a single run
+    /// (`GET /v1/sessions/{sessionId}/steps`).
     fn list_steps<'a>(
         &'a self,
         session_id: &'a SessionId,
-        run_id: &'a RunId,
-        query: PageQuery,
+        query: ListStepsQuery,
     ) -> BoxFuture<'a, Result<ListPage<StepSummary>, ClientError>>;
 
     /// Injects `steer` or `follow_up` input into an active run (`POST /v1/sessions/{sessionId}/runs/{runId}/inputs`).
@@ -764,16 +770,27 @@ impl Client {
         self.inner.compact_session(session_id, req).await
     }
 
-    /// Reads the immutable conversation tree and active branch head (`GET /v1/sessions/{sessionId}/tree`).
+    /// Reads the lightweight immutable conversation tree skeleton (`GET /v1/sessions/{sessionId}/tree`).
     ///
     /// # Errors
     /// Returns [`ClientError`] on missing/corrupt session or transport failure.
     pub async fn session_tree(
         &self,
         session_id: &SessionId,
-        items: TreeItems,
     ) -> Result<SessionTreeView, ClientError> {
-        self.inner.session_tree(session_id, items).await
+        self.inner.session_tree(session_id).await
+    }
+
+    /// Reads one immutable [`HistoryNode`] by node ID (`GET /v1/sessions/{sessionId}/nodes/{nodeId}`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on missing session/node or transport failure.
+    pub async fn session_node(
+        &self,
+        session_id: &SessionId,
+        node_id: &ItemId,
+    ) -> Result<HistoryNode, ClientError> {
+        self.inner.session_node(session_id, node_id).await
     }
 
     /// Checks out an alternate branch head in place while idle (`POST /v1/sessions/{sessionId}/checkout`).
@@ -842,17 +859,17 @@ impl Client {
         self.inner.wait_run(session_id, run_id, timeout_ms).await
     }
 
-    /// Lists paginated per-step summaries for a run (`GET /v1/sessions/{sessionId}/runs/{runId}/steps`).
+    /// Lists paginated per-step summaries across a session or filtered to a single run
+    /// (`GET /v1/sessions/{sessionId}/steps`).
     ///
     /// # Errors
     /// Returns [`ClientError`] on missing session/run, invalid cursor, or transport failure.
     pub async fn list_steps(
         &self,
         session_id: &SessionId,
-        run_id: &RunId,
-        query: PageQuery,
+        query: ListStepsQuery,
     ) -> Result<ListPage<StepSummary>, ClientError> {
-        self.inner.list_steps(session_id, run_id, query).await
+        self.inner.list_steps(session_id, query).await
     }
 
     /// Injects `steer` or `follow_up` input into an active run (`POST /v1/sessions/{sessionId}/runs/{runId}/inputs`).
@@ -1177,9 +1194,16 @@ impl RpiClient for Client {
     fn session_tree<'a>(
         &'a self,
         session_id: &'a SessionId,
-        items: TreeItems,
     ) -> BoxFuture<'a, Result<SessionTreeView, ClientError>> {
-        self.inner.session_tree(session_id, items)
+        self.inner.session_tree(session_id)
+    }
+
+    fn session_node<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        node_id: &'a ItemId,
+    ) -> BoxFuture<'a, Result<HistoryNode, ClientError>> {
+        self.inner.session_node(session_id, node_id)
     }
 
     fn checkout_session<'a>(
@@ -1227,10 +1251,9 @@ impl RpiClient for Client {
     fn list_steps<'a>(
         &'a self,
         session_id: &'a SessionId,
-        run_id: &'a RunId,
-        query: PageQuery,
+        query: ListStepsQuery,
     ) -> BoxFuture<'a, Result<ListPage<StepSummary>, ClientError>> {
-        self.inner.list_steps(session_id, run_id, query)
+        self.inner.list_steps(session_id, query)
     }
 
     fn enqueue_input<'a>(

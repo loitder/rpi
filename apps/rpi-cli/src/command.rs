@@ -7,7 +7,7 @@ use crate::{
     tui::SessionScope,
 };
 use clap::{CommandFactory, Parser, Subcommand};
-use rpi_client::{Client, ListSessionsQuery, PageQuery, TreeItems};
+use rpi_client::{Client, ListSessionsQuery, PageQuery};
 use rpi_protocol::{
     ArchivedFilter, CheckoutRequest, CheckoutResponse, CompactSessionRequest,
     CompactSessionResponse, CreateSessionRequest, EnqueueInputRequest, ExpandSkillRequest,
@@ -372,11 +372,7 @@ pub(crate) async fn execute(ctx: CommandContext, input: Input) -> anyhow::Result
                 .await?;
             Outcome::Switched(Box::new(opened.session))
         }
-        Slash::Tree => Outcome::Tree(
-            ctx.client
-                .session_tree(&ctx.session_id, TreeItems::Omit)
-                .await?,
-        ),
+        Slash::Tree => Outcome::Tree(ctx.client.session_tree(&ctx.session_id).await?),
         Slash::Checkout { item } => {
             let item_id = if item == "root" {
                 None

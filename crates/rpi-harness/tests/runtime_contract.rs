@@ -437,7 +437,7 @@ async fn acceptance_is_durable_and_close_releases_ownership_with_clients_attache
     assert!(snapshot.session.record_seq > Sequence::ZERO);
     assert_eq!(snapshot.session.active_run_id, Some(run.id));
     assert_eq!(snapshot.items.len(), 1);
-    assert!(!handle.tree(false).await.unwrap().nodes.is_empty());
+    assert!(!handle.tree().await.unwrap().nodes.is_empty());
     handle.close().await.unwrap();
     // The handle still owns its final projection, but no longer holds the file lock.
     let reopened = runtime
@@ -474,20 +474,20 @@ async fn checkout_and_compaction_update_the_active_projection_and_preserve_branc
     .await;
     let first = session.submit(input("first task")).await.unwrap();
     session.wait(&first.id).await.unwrap();
-    let first_cursor = session.tree(false).await.unwrap().head_item_id.unwrap();
+    let first_cursor = session.tree().await.unwrap().head_id.unwrap();
     let second = session.submit(input("second task")).await.unwrap();
     session.wait(&second.id).await.unwrap();
     session.checkout(Some(first_cursor.clone())).await.unwrap();
     assert_eq!(session.snapshot().items.len(), 2);
     let alternate = session.submit(input("alternate task")).await.unwrap();
     session.wait(&alternate.id).await.unwrap();
-    let tree = session.tree(false).await.unwrap();
+    let tree = session.tree().await.unwrap();
     assert_eq!(tree.nodes.len(), 6);
     let requested = format!("{:?}", adapter.requests()[2].context.messages);
     assert!(requested.contains("first task"));
     assert!(requested.contains("alternate task"));
     assert!(!requested.contains("second task"));
-    let retained = tree.nodes[4].item_id.clone();
+    let retained = tree.nodes[4].id.clone();
     let (compaction_item, _) = session
         .compact(
             None,
@@ -504,7 +504,7 @@ async fn checkout_and_compaction_update_the_active_projection_and_preserve_branc
         .filter(|n| n.status != rpi_protocol::ContextNodeStatus::Compacted)
         .count();
     assert_eq!(non_compacted, 3);
-    assert_eq!(session.tree(false).await.unwrap().nodes.len(), 7);
+    assert_eq!(session.tree().await.unwrap().nodes.len(), 7);
     session.checkout(Some(first_cursor)).await.unwrap();
     assert_eq!(session.snapshot().items.len(), 2);
     runtime.shutdown().await.unwrap();

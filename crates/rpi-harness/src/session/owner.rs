@@ -39,7 +39,7 @@ use rpi_ai::{
 };
 use rpi_protocol::{
     ApiErrorBody, ApprovalOutcome, ContextTrigger, ExpandSkillResponse, IncompleteDetails,
-    IncompleteReason, Input, InputDelivery, Item, ItemId, PageQuery, PruneSessionRequest,
+    IncompleteReason, Input, InputDelivery, Item, ItemId, PruneSessionRequest,
     PruneSessionResponse, RecoverySummary, ResourceEntry, Run, RunId, RunStatus, Sequence,
     ServerEvent, ServerEventPayload, Session as ProtocolSession, SessionCloseReason,
     SessionContextView, SessionId, SessionModelRef, SessionResources, SessionStorage,
@@ -1177,16 +1177,8 @@ impl Session {
                     .map_err(SessionError::from);
                 let _ = reply.send(result);
             }
-            Command::Steps {
-                run_id,
-                cursor,
-                limit,
-                reply,
-            } => {
-                let result = self
-                    .state()
-                    .query_steps(&run_id, PageQuery { cursor, limit })
-                    .map_err(SessionError::from);
+            Command::Steps { query, reply } => {
+                let result = self.state().query_steps(query).map_err(SessionError::from);
                 let _ = reply.send(result);
             }
             Command::Items { query, reply } => {
@@ -1232,11 +1224,16 @@ impl Session {
                 });
                 let _ = reply.send(response);
             }
-            Command::Tree {
-                include_items,
-                reply,
-            } => {
-                let _ = reply.send(Ok(self.state().tree_view(include_items)));
+            Command::Tree { reply } => {
+                let _ = reply.send(Ok(self.state().tree_view()));
+            }
+            Command::Node { node_id, reply } => {
+                let result = self
+                    .state()
+                    .get_node(&node_id)
+                    .cloned()
+                    .map_err(SessionError::from);
+                let _ = reply.send(result);
             }
             Command::Context { reply } => {
                 let result = self.context_view().await;
@@ -2712,6 +2709,15 @@ impl Session {
         run_id: RunId,
         report: StepEndReport,
     ) -> Result<(), SessionError> {
+        let (head_before, step_context) = match self
+            .active
+            .as_mut()
+            .and_then(|active| active.prepared_step.take())
+        {
+            Some((hb, ctx)) => (hb, Some(ctx)),
+            None => (self.state().tree().head().cloned(), None),
+        };
+
         let existing = self
             .state()
             .step_summary(&run_id, report.step_index)
@@ -2723,6 +2729,9 @@ impl Session {
             step.usage = report.usage;
             step.retry_count = self.current_step_retries;
             step.completed_at = Some(now);
+            step.model_duration_ms = report.model_duration_ms;
+            step.tool_duration_ms = report.tool_duration_ms;
+            step.context.clone_from(&step_context);
             step
         } else {
             StepSummary {
@@ -2737,16 +2746,10 @@ impl Session {
                 retry_count: self.current_step_retries,
                 started_at: now.clone(),
                 completed_at: Some(now),
+                model_duration_ms: report.model_duration_ms,
+                tool_duration_ms: report.tool_duration_ms,
+                context: step_context.clone(),
             }
-        };
-
-        let (head_before, step_context) = match self
-            .active
-            .as_mut()
-            .and_then(|active| active.prepared_step.take())
-        {
-            Some((hb, ctx)) => (hb, Some(ctx)),
-            None => (self.state().tree().head().cloned(), None),
         };
 
         if report.status == StepStatus::Completed
@@ -2946,6 +2949,8 @@ impl Session {
                             finish_reason,
                             usage: Usage::default(),
                             may_retry: false,
+                            model_duration_ms: None,
+                            tool_duration_ms: None,
                         },
                         head_before,
                         step_ctx,
@@ -2988,6 +2993,9 @@ impl Session {
             step.usage = report.usage;
             step.retry_count = self.current_step_retries;
             step.completed_at = Some(now);
+            step.model_duration_ms = report.model_duration_ms;
+            step.tool_duration_ms = report.tool_duration_ms;
+            step.context.clone_from(&step_context);
             step
         } else {
             StepSummary {
@@ -3002,6 +3010,9 @@ impl Session {
                 retry_count: self.current_step_retries,
                 started_at: now.clone(),
                 completed_at: Some(now),
+                model_duration_ms: report.model_duration_ms,
+                tool_duration_ms: report.tool_duration_ms,
+                context: step_context.clone(),
             }
         };
         self.commit(LogEvent::StepCompleted(StepCompletedEvent {

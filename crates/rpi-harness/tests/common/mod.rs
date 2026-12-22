@@ -131,7 +131,7 @@ impl Fixture {
     ) -> Result<Self, RuntimeError> {
         let resources = handle.resources().await?;
         let context = handle.context_view().await?;
-        let tree = handle.tree(true).await?;
+        let tree = handle.tree().await?;
         let pending = handle.pending_inputs().await?;
         let snap = handle.snapshot();
         Ok(Self {
@@ -150,7 +150,7 @@ impl Fixture {
     pub async fn refresh(&mut self) -> Result<(), SessionError> {
         self.resources = self.handle.resources().await?;
         self.context = self.handle.context_view().await?;
-        self.tree = self.handle.tree(true).await?;
+        self.tree = self.handle.tree().await?;
         self.pending = self.handle.pending_inputs().await?;
         let snap = self.handle.snapshot();
         self.items = snap.items;

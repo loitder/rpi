@@ -143,6 +143,8 @@ pub struct BuildEnvironment<'a> {
     pub target_model: &'a ResolvedModel,
     /// Whether the session is currently loaded in a live in-memory owner.
     pub loaded: bool,
+    /// Provenance of the static `system` and `tools` blocks.
+    pub environment_source: rpi_protocol::EnvironmentSource,
     /// Active context governance options.
     pub options: &'a ContextOptions,
     /// Optional explicit system block override installed by a persistent extension hook.
@@ -162,9 +164,24 @@ impl<'a> BuildEnvironment<'a> {
             frozen,
             target_model,
             loaded,
+            environment_source: if loaded {
+                rpi_protocol::EnvironmentSource::Live
+            } else {
+                rpi_protocol::EnvironmentSource::FrozenSnapshot
+            },
             options,
             system_override: None,
         }
+    }
+
+    /// Overrides the reported [`rpi_protocol::EnvironmentSource`] for offline fallback inspection.
+    #[must_use]
+    pub const fn with_environment_source(
+        mut self,
+        environment_source: rpi_protocol::EnvironmentSource,
+    ) -> Self {
+        self.environment_source = environment_source;
+        self
     }
 
     /// Attaches an explicit system prompt block override installed by an extension hook.
@@ -217,7 +234,13 @@ pub fn inspect_offline(
     };
 
     let resolved = resolve_offline_model(state, fallback_model);
-    let env = BuildEnvironment::new(&frozen, &resolved, false, options);
+    let env_source = if latest_env.is_some() {
+        rpi_protocol::EnvironmentSource::FrozenSnapshot
+    } else {
+        rpi_protocol::EnvironmentSource::Unavailable
+    };
+    let env = BuildEnvironment::new(&frozen, &resolved, false, options)
+        .with_environment_source(env_source);
     let compiled = build_session_context(state, artifacts, &env)?;
     Ok(compiled.view)
 }

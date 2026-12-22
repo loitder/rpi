@@ -345,6 +345,7 @@ impl Session {
 
         Ok(SessionPermissionsView {
             session_id: self.state().session_id().clone(),
+            live: true,
             mode: self.settings.permissions.mode.to_dto(),
             sandbox_mode: sandbox_mode.to_string(),
             sandbox_active,

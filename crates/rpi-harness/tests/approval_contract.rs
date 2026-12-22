@@ -161,7 +161,7 @@ async fn approval_is_durable_before_display_and_wait_does_not_block_controls() {
         SessionStatus::RequiresAction
     );
     assert!(!target.exists());
-    assert!(session.tree(false).await.is_ok());
+    assert!(session.tree().await.is_ok());
     let journal = std::fs::read_to_string(&events_path).unwrap();
     let records: Vec<Value> = journal
         .lines()

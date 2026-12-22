@@ -18,6 +18,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::Instant,
 };
 use tokio::sync::broadcast;
 
@@ -36,11 +37,32 @@ pub(crate) struct StreamingState {
     pub blocks: Vec<StreamingBlock>,
     pub call_item_ids: BTreeMap<String, ItemId>,
     pub started_tool_calls: BTreeMap<String, bool>,
+    pub step_started_at: Option<Instant>,
+    pub model_ended_at: Option<Instant>,
+    pub tool_started_at: Option<Instant>,
+    pub tool_ended_at: Option<Instant>,
 }
 
 impl StreamingState {
     pub fn reset_attempt(&mut self) {
         self.blocks.clear();
+        self.step_started_at = Some(Instant::now());
+        self.model_ended_at = None;
+        self.tool_started_at = None;
+        self.tool_ended_at = None;
+    }
+
+    pub fn take_step_durations(&mut self) -> (Option<u64>, Option<u64>) {
+        let now = Instant::now();
+        let model_ms = self.step_started_at.take().map(|start| {
+            let end = self.model_ended_at.take().unwrap_or(now);
+            u64::try_from(end.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX)
+        });
+        let tool_ms = self.tool_started_at.take().map(|start| {
+            let end = self.tool_ended_at.take().unwrap_or(now);
+            u64::try_from(end.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX)
+        });
+        (model_ms, tool_ms)
     }
 
     pub fn take_block_item_ids(&mut self) -> Vec<ItemId> {
@@ -129,6 +151,10 @@ impl EventSink for DisplayAdapter {
                     step_index,
                     outcome,
                 } => {
+                    let (model_duration_ms, tool_duration_ms) = {
+                        let mut guard = self.streaming.lock().expect("streaming lock poisoned");
+                        guard.take_step_durations()
+                    };
                     let report = match outcome {
                         StepOutcome::Completed {
                             assistant,
@@ -149,6 +175,8 @@ impl EventSink for DisplayAdapter {
                                 finish_reason,
                                 usage: protocol_usage(&assistant.usage),
                                 may_retry: false,
+                                model_duration_ms,
+                                tool_duration_ms,
                             }
                         }
                         StepOutcome::Cancelled { .. } => StepEndReport {
@@ -157,6 +185,8 @@ impl EventSink for DisplayAdapter {
                             finish_reason: StepFinishReason::Cancelled,
                             usage: Usage::default(),
                             may_retry: false,
+                            model_duration_ms,
+                            tool_duration_ms,
                         },
                         StepOutcome::Failed(err) => {
                             let may_retry =
@@ -167,6 +197,8 @@ impl EventSink for DisplayAdapter {
                                 finish_reason: StepFinishReason::Error,
                                 usage: Usage::default(),
                                 may_retry,
+                                model_duration_ms,
+                                tool_duration_ms,
                             }
                         }
                         _ => StepEndReport {
@@ -175,6 +207,8 @@ impl EventSink for DisplayAdapter {
                             finish_reason: StepFinishReason::Error,
                             usage: Usage::default(),
                             may_retry: false,
+                            model_duration_ms,
+                            tool_duration_ms,
                         },
                     };
                     self.port
@@ -380,6 +414,22 @@ impl EventSink for DisplayAdapter {
                     if let Some(payload) = maybe_start {
                         self.emit(payload);
                     }
+                }
+                AgentEvent::MessageEnd(rpi_agent::AgentMessage::Model(
+                    rpi_ai::Message::Assistant(_),
+                )) => {
+                    let mut guard = self.streaming.lock().expect("streaming lock poisoned");
+                    guard.model_ended_at = Some(Instant::now());
+                }
+                AgentEvent::ToolExecutionStart { .. } => {
+                    let mut guard = self.streaming.lock().expect("streaming lock poisoned");
+                    let now = Instant::now();
+                    guard.model_ended_at.get_or_insert(now);
+                    guard.tool_started_at.get_or_insert(now);
+                }
+                AgentEvent::ToolExecutionEnd { .. } => {
+                    let mut guard = self.streaming.lock().expect("streaming lock poisoned");
+                    guard.tool_ended_at = Some(Instant::now());
                 }
                 AgentEvent::ToolExecutionUpdate { call, update } => {
                     let (step_index, item_id) = {

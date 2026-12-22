@@ -21,6 +21,7 @@ mod error;
 mod event;
 mod id;
 mod item;
+mod node;
 mod page;
 mod run;
 mod session;
@@ -47,9 +48,9 @@ pub use approval::{
 pub use content::{ContentPart, Input, InputDelivery};
 pub use context::{
     BudgetSource, ContextBreakdownView, ContextBudgetView, ContextNodeStatus, ContextNodeView,
-    ContextToolGroupView, ContextToolsView, PruneReason, PruneSessionRequest, PruneSessionResponse,
-    SessionContextView, StepCacheStatsView, SystemBlockKind, SystemBlockView, ThinkingStatus,
-    ToolOriginKind,
+    ContextToolGroupView, ContextToolsView, EnvironmentSource, PruneReason, PruneSessionRequest,
+    PruneSessionResponse, RuntimeBlockKind, RuntimeBlockView, SessionContextView,
+    StepCacheStatsView, SystemBlockKind, SystemBlockView, ThinkingStatus, ToolOriginKind,
 };
 pub use error::{
     ApiErrorBody, ApiErrorEnvelope, ErrorCode, ErrorType, ParseErrorCodeError, ParseIdError,
@@ -58,6 +59,11 @@ pub use error::{
 pub use event::{EventEnvelope, ResyncReason, ServerEvent, ServerEventPayload, SessionCloseReason};
 pub use id::{ApprovalId, ArtifactId, ItemId, RunId, Sequence, SessionId, Timestamp};
 pub use item::{Item, ItemDelta, ItemStatus, MessagePhase};
+pub use node::{
+    AssistantBlock, AssistantNode, CompactionNode, DiscoveredInstruction, EnvDelta, HistoryNode,
+    ModelOrigin, NodeKind, PREVIEW_MAX_CHARS, SkillRef, StoredPart, ToolResultNode, UserNode,
+    WorkingSet, single_line_preview,
+};
 pub use page::{ListMeta, ListPage, PageQuery, SortOrder};
 pub use run::{IncompleteDetails, IncompleteReason, RequiredAction, Run, RunStatus};
 pub use session::{
@@ -65,5 +71,7 @@ pub use session::{
     SessionResources, SessionStatus, SessionStorage, SessionTreeNode, SessionTreeView, TitleSource,
     ToolDeclaration, TreeNodeKind, WorkspaceIdentity,
 };
-pub use step::{StepFinishReason, StepStatus, StepSummary};
+pub use step::{
+    ContextTokenBreakdown, StepContextSummary, StepFinishReason, StepStatus, StepSummary,
+};
 pub use usage::Usage;

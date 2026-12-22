@@ -20,9 +20,7 @@ use rpi_ai::{
     api::scripted::{ScriptStep, ScriptedAdapter},
     stream::AdapterEvent,
 };
-use rpi_client::{
-    ArtifactLinesQuery, Client, CloseMode, ExportSessionQuery, ListSessionsQuery, TreeItems,
-};
+use rpi_client::{ArtifactLinesQuery, Client, CloseMode, ExportSessionQuery, ListSessionsQuery};
 use rpi_protocol::{
     ArchivedFilter, CheckoutRequest, CreateSessionRequest, ExportFormat, ForkSessionRequest,
     GcOptions, Input, RepairTarget, StartRunRequest, UpdateSessionRequest,
@@ -245,8 +243,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = client.wait_run(&sid, &run2.id, 10_000).await?;
 
     // Inspect tree and checkout back to Run 1's assistant node to explore Branch B.
-    let tree_before = client.session_tree(&sid, TreeItems::Omit).await?;
-    let branch_point = tree_before.nodes[1].item_id.clone();
+    let tree_before = client.session_tree(&sid).await?;
+    let branch_point = tree_before.nodes[1].id.clone();
     let checked = client
         .checkout_session(
             &sid,
@@ -271,14 +269,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     let _ = client.wait_run(&sid, &run3.id, 10_000).await?;
 
-    let tree_after = client.session_tree(&sid, TreeItems::Omit).await?;
+    let tree_after = client.session_tree(&sid).await?;
     println!(
         "Tree now has {} nodes (head={:?}):",
         tree_after.nodes.len(),
-        tree_after.head_item_id
+        tree_after.head_id
     );
     for node in &tree_after.nodes {
-        let mark = if tree_after.head_item_id.as_ref() == Some(&node.item_id) {
+        let mark = if tree_after.head_id.as_ref() == Some(&node.id) {
             "●"
         } else if node.on_active_path {
             "◆"
@@ -287,11 +285,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         println!(
             "  {mark} {} <- {:?} [{:?}] {}",
-            node.item_id,
-            node.parent_item_id
-                .as_ref()
-                .map_or("root", |id| id.as_str()),
-            node.node_kind,
+            node.id,
+            node.parent_id.as_ref().map_or("root", |id| id.as_str()),
+            node.kind,
             node.preview.as_deref().unwrap_or("")
         );
     }

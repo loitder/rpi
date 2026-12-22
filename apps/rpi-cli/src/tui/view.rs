@@ -807,6 +807,7 @@ mod tests {
         let mut quiet = UiSession::new(session.clone());
         quiet.permissions = Some(rpi_protocol::SessionPermissionsView {
             session_id: id.clone(),
+            live: true,
             mode: PermissionModeDto::Auto,
             sandbox_mode: "workspace-write".into(),
             sandbox_active: true,
@@ -837,6 +838,7 @@ mod tests {
         let mut first = UiSession::new(session.clone());
         first.permissions = Some(rpi_protocol::SessionPermissionsView {
             session_id: id.clone(),
+            live: true,
             mode: PermissionModeDto::ReadOnly,
             sandbox_mode: "read-only".into(),
             sandbox_active: false,

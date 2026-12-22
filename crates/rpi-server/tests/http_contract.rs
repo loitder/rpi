@@ -465,10 +465,10 @@ async fn scenario_1_multistep_reasoning_and_approval_loop_over_http_and_sse() {
         "hello from rpi-server"
     );
 
-    // 8. Verify GET /runs/{runId}/steps pagination
+    // 8. Verify GET /steps pagination (session-level & runId-filtered)
     let steps_p1: ListPage<StepSummary> = http
         .get(format!(
-            "{}/v1/sessions/{sid}/runs/{run_id}/steps?limit=1",
+            "{}/v1/sessions/{sid}/steps?runId={run_id}&limit=1",
             server.base_url
         ))
         .send()
@@ -484,7 +484,7 @@ async fn scenario_1_multistep_reasoning_and_approval_loop_over_http_and_sse() {
 
     let steps_p2: ListPage<StepSummary> = http
         .get(format!(
-            "{}/v1/sessions/{sid}/runs/{run_id}/steps?limit=1&cursor={cursor}",
+            "{}/v1/sessions/{sid}/steps?runId={run_id}&limit=1&cursor={cursor}",
             server.base_url
         ))
         .send()
@@ -1677,7 +1677,8 @@ fn validate_openapi_3_1_document(doc: &Value) {
         "/v1/sessions/{sessionId}/runs",
         "/v1/sessions/{sessionId}/runs/{runId}",
         "/v1/sessions/{sessionId}/runs/{runId}/wait",
-        "/v1/sessions/{sessionId}/runs/{runId}/steps",
+        "/v1/sessions/{sessionId}/steps",
+        "/v1/sessions/{sessionId}/nodes/{nodeId}",
         "/v1/sessions/{sessionId}/runs/{runId}/inputs",
         "/v1/sessions/{sessionId}/runs/{runId}/cancel",
         "/v1/approvals",

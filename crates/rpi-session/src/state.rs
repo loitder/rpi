@@ -5,18 +5,17 @@ use crate::{
     LogRecord, NodeKind, PruneTarget, RecordedToolCall, SessionHeader, SessionMeta, SessionTree,
     StepContextSummary, StoreError, StoredPart, ToolResultNode, ToolSettledEvent,
     identity::{item_id_for_number, parse_item_number, parse_run_number, run_id_for_number},
-    node::single_line,
     record::{ArchiveUpdate, SCHEMA_VERSION, SessionMetadataPatch},
     tree::{pending_calls_in_slice, validate_compaction_against_effective},
 };
 use rpi_protocol::{
     ApiErrorBody, ApprovalId, ApprovalOutcome, ApprovalRequest, ApprovalStatus,
     ApprovalStatusFilter, ArtifactId, ContentPart, IncompleteDetails, IncompleteReason,
-    InputDelivery, Item, ItemId, ItemStatus, ListMeta, ListPage, MessagePhase, PageQuery,
-    RecoverySummary, RequiredAction, Run, RunId, RunStatus, Sequence, Session, SessionId,
-    SessionModelRef, SessionOrigin, SessionStatus, SessionStorage, SessionTreeNode,
-    SessionTreeView, SortOrder, StepStatus, StepSummary, Timestamp, TitleSource, ToolOrigin, Usage,
-    WorkspaceIdentity,
+    InputDelivery, Item, ItemId, ItemStatus, ListMeta, ListPage, MessagePhase, RecoverySummary,
+    RequiredAction, Run, RunId, RunStatus, Sequence, Session, SessionId, SessionModelRef,
+    SessionOrigin, SessionStatus, SessionStorage, SessionTreeNode, SessionTreeView, SortOrder,
+    StepStatus, StepSummary, Timestamp, TitleSource, ToolOrigin, Usage, WorkspaceIdentity,
+    single_line_preview,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -86,6 +85,30 @@ impl Default for RunQuery {
     fn default() -> Self {
         Self {
             order: SortOrder::Desc,
+            cursor: None,
+            limit: None,
+        }
+    }
+}
+
+/// Filtering, ordering, and pagination parameters for [`SessionState::query_steps`] and `SessionStore::read_steps`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepQuery {
+    /// Optional run filter (`run_*`). When omitted, steps across all runs are returned in chronological order.
+    pub run_id: Option<RunId>,
+    /// Sort order (`asc` by default, oldest first).
+    pub order: SortOrder,
+    /// Opaque pagination cursor formatted as `<runId>:<stepIndex>`.
+    pub cursor: Option<String>,
+    /// Maximum number of steps to return (default 50, capped at 200).
+    pub limit: Option<usize>,
+}
+
+impl Default for StepQuery {
+    fn default() -> Self {
+        Self {
+            run_id: None,
+            order: SortOrder::Asc,
             cursor: None,
             limit: None,
         }
@@ -910,28 +933,43 @@ impl SessionState {
         })
     }
 
-    /// Queries paginated [`StepSummary`] records for `run_id`.
+    /// Queries paginated [`StepSummary`] records across the session or filtered to a single run.
     ///
     /// # Errors
     /// Fails with [`StoreError::UnknownRun`], [`StoreError::Invalid`], or [`StoreError::InvalidCursor`].
-    pub fn query_steps(
-        &self,
-        run_id: &RunId,
-        page: PageQuery,
-    ) -> Result<ListPage<StepSummary>, StoreError> {
-        let run = self
-            .runs
-            .get(run_id)
-            .ok_or_else(|| StoreError::UnknownRun(run_id.clone()))?;
-        let steps: Vec<StepSummary> = run.steps.values().cloned().collect();
-        let limit = resolve_limit(page.limit)?;
-        let start = if let Some(cursor) = &page.cursor {
-            let step_index: usize = cursor.parse().ok().filter(|n| *n > 0).ok_or_else(|| {
+    pub fn query_steps(&self, query: StepQuery) -> Result<ListPage<StepSummary>, StoreError> {
+        let mut steps: Vec<StepSummary> = if let Some(run_id) = &query.run_id {
+            let run = self
+                .runs
+                .get(run_id)
+                .ok_or_else(|| StoreError::UnknownRun(run_id.clone()))?;
+            run.steps.values().cloned().collect()
+        } else {
+            let mut all = Vec::new();
+            for run_id in &self.run_order {
+                if let Some(run) = self.runs.get(run_id) {
+                    all.extend(run.steps.values().cloned());
+                }
+            }
+            all
+        };
+        if query.order == SortOrder::Desc {
+            steps.reverse();
+        }
+        let limit = resolve_limit(query.limit)?;
+        let start = if let Some(cursor) = &query.cursor {
+            let (raw_run, raw_step) = cursor.split_once(':').ok_or_else(|| {
+                StoreError::InvalidCursor(format!("invalid step cursor: {cursor}"))
+            })?;
+            let cursor_run: RunId = raw_run
+                .parse()
+                .map_err(|_| StoreError::InvalidCursor(format!("invalid step cursor: {cursor}")))?;
+            let cursor_step: usize = raw_step.parse().ok().filter(|n| *n > 0).ok_or_else(|| {
                 StoreError::InvalidCursor(format!("invalid step cursor: {cursor}"))
             })?;
             let pos = steps
                 .iter()
-                .position(|step| step.step_index == step_index)
+                .position(|step| step.run_id == cursor_run && step.step_index == cursor_step)
                 .ok_or_else(|| {
                     StoreError::InvalidCursor(format!("step cursor not found: {cursor}"))
                 })?;
@@ -943,7 +981,8 @@ impl SessionState {
         let has_more = slice.len() > limit;
         let data: Vec<StepSummary> = slice.into_iter().take(limit).collect();
         let next_cursor = if has_more {
-            data.last().map(|step| step.step_index.to_string())
+            data.last()
+                .map(|step| format!("{}:{}", step.run_id, step.step_index))
         } else {
             None
         };
@@ -957,36 +996,46 @@ impl SessionState {
         })
     }
 
-    /// Projects the full immutable conversation tree view (`GET /v1/sessions/{id}/tree`).
+    /// Projects the lightweight immutable conversation tree skeleton (`GET /v1/sessions/{id}/tree`).
     #[must_use]
-    pub fn tree_view(&self, include_items: bool) -> SessionTreeView {
+    pub fn tree_view(&self) -> SessionTreeView {
         let active_ids = self.tree.active_node_ids();
         let nodes = self
             .tree
             .all_nodes()
             .into_iter()
             .map(|node| SessionTreeNode {
-                item_id: node.id.clone(),
-                parent_item_id: node.parent_id.clone(),
-                node_kind: node.node_kind(),
+                id: node.id.clone(),
+                parent_id: node.parent_id.clone(),
+                kind: node.node_kind(),
                 run_id: node.run_id.clone(),
                 step_index: node.step_index,
                 on_active_path: active_ids.contains(&node.id),
+                checkoutable: self.resolve_boundary_node(Some(&node.id), false).is_ok(),
                 created_at: node.created_at.clone(),
                 preview: node.preview(),
-                items: if include_items {
-                    self.project_node_items(node)
-                } else {
-                    Vec::new()
-                },
             })
             .collect();
         SessionTreeView {
             session_id: self.session_id.clone(),
-            head_item_id: self.tree.head().cloned(),
+            head_id: self.tree.head().cloned(),
             record_seq: self.record_seq,
             nodes,
         }
+    }
+
+    /// Returns the authoritative immutable [`HistoryNode`] by node ID (or any projected child `ItemId`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError::UnknownItem`] if `node_id` does not match any tree node.
+    pub fn get_node(&self, node_id: &ItemId) -> Result<&HistoryNode, StoreError> {
+        let resolved = self
+            .tree
+            .resolve_node_id(node_id)
+            .ok_or_else(|| StoreError::UnknownItem(node_id.clone()))?;
+        self.tree
+            .get(resolved)
+            .ok_or_else(|| StoreError::UnknownItem(node_id.clone()))
     }
 
     // -------------------------------------------------------------------------
@@ -2067,6 +2116,9 @@ impl SessionState {
                             retry_count: 0,
                             started_at,
                             completed_at: None,
+                            model_duration_ms: None,
+                            tool_duration_ms: None,
+                            context: None,
                         },
                     );
                 }
@@ -2080,15 +2132,20 @@ impl SessionState {
                         .completed_at
                         .clone()
                         .unwrap_or_else(|| timestamp.clone());
+                    let mut summary = evt.summary;
+                    // Backfill `summary.context` from older Schema v4 logs that only wrote `evt.context`.
+                    if summary.context.is_none() {
+                        summary.context.clone_from(&evt.context);
+                    }
                     self.last_step_telemetry = Some(LastStepTelemetry {
                         head_before: evt.head_before,
-                        model_id: evt.summary.model_id.clone(),
-                        usage: evt.summary.usage,
+                        model_id: summary.model_id.clone(),
+                        usage: summary.usage,
                         completed_at,
-                        context: evt.context,
+                        context: evt.context.or_else(|| summary.context.clone()),
                         record_seq,
                     });
-                    run.steps.insert(evt.summary.step_index, evt.summary);
+                    run.steps.insert(summary.step_index, summary);
                 }
             }
             LogEvent::InputQueued(evt) => {
@@ -2390,7 +2447,7 @@ fn derive_fallback_title(parts: &[StoredPart]) -> Option<String> {
             combined.push_str(text);
         }
     }
-    let title = single_line(&combined, AUTO_TITLE_MAX_CHARS);
+    let title = single_line_preview(&combined, AUTO_TITLE_MAX_CHARS);
     (!title.is_empty()).then_some(title)
 }
 

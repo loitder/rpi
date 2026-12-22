@@ -7,12 +7,12 @@ use rpi_agent::CancellationToken;
 use rpi_ai::{Client, Model, RequestOptions};
 use rpi_protocol::{
     ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ArtifactId,
-    ArtifactLinesPage, ExpandSkillResponse, Input, InputDelivery, Item, ItemId, ListPage,
-    PruneSessionRequest, PruneSessionResponse, Run, RunId, Sequence, ServerEvent, Session,
-    SessionCloseReason, SessionContextView, SessionId, SessionPermissionsView, SessionResources,
-    SessionTreeView, SortOrder, StepSummary, UpdateSessionRequest,
+    ArtifactLinesPage, ExpandSkillResponse, HistoryNode, Input, InputDelivery, Item, ItemId,
+    ListPage, PruneSessionRequest, PruneSessionResponse, Run, RunId, Sequence, ServerEvent,
+    Session, SessionCloseReason, SessionContextView, SessionId, SessionPermissionsView,
+    SessionResources, SessionTreeView, SortOrder, StepSummary, UpdateSessionRequest,
 };
-use rpi_session::{ArtifactBlob, ArtifactStore};
+use rpi_session::{ArtifactBlob, ArtifactStore, StepQuery};
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
@@ -205,24 +205,13 @@ impl SessionHandle {
         receive.await.map_err(|_| SessionError::Closed)?
     }
 
-    /// Lists paginated [`StepSummary`] entries for a run.
+    /// Lists paginated [`StepSummary`] entries across the session or filtered to a single run.
     ///
     /// # Errors
     /// Rejects unknown runs, invalid cursors, zero limits, or a closed session.
-    pub async fn steps(
-        &self,
-        run_id: &RunId,
-        cursor: Option<&str>,
-        limit: Option<usize>,
-    ) -> Result<ListPage<StepSummary>, SessionError> {
+    pub async fn steps(&self, query: StepQuery) -> Result<ListPage<StepSummary>, SessionError> {
         let (reply, receive) = oneshot::channel();
-        self.send(Command::Steps {
-            run_id: run_id.clone(),
-            cursor: cursor.map(str::to_owned),
-            limit,
-            reply,
-        })
-        .await?;
+        self.send(Command::Steps { query, reply }).await?;
         receive.await.map_err(|_| SessionError::Closed)?
     }
 
@@ -297,14 +286,25 @@ impl SessionHandle {
         receive.await.map_err(|_| SessionError::Closed)?
     }
 
-    /// Reads the complete immutable conversation tree without waiting for execution.
+    /// Reads the lightweight immutable conversation tree skeleton without waiting for execution.
     ///
     /// # Errors
     /// Returns [`SessionError::Closed`] if the owner has stopped accepting commands.
-    pub async fn tree(&self, include_items: bool) -> Result<SessionTreeView, SessionError> {
+    pub async fn tree(&self) -> Result<SessionTreeView, SessionError> {
         let (reply, receive) = oneshot::channel();
-        self.send(Command::Tree {
-            include_items,
+        self.send(Command::Tree { reply }).await?;
+        receive.await.map_err(|_| SessionError::Closed)?
+    }
+
+    /// Reads one immutable [`HistoryNode`] by node ID without waiting for execution.
+    ///
+    /// # Errors
+    /// Returns [`SessionError::Store`] (`UnknownItem`) if `node_id` does not exist, or
+    /// [`SessionError::Closed`] if the owner has stopped accepting commands.
+    pub async fn node(&self, node_id: &ItemId) -> Result<HistoryNode, SessionError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::Node {
+            node_id: node_id.clone(),
             reply,
         })
         .await?;

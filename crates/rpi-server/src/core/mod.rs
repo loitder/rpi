@@ -25,28 +25,28 @@ use rpi_config::{
 use rpi_harness::{
     ApprovalChannel, ApprovalOptions, ArtifactBlob, ContextOptions, ItemQuery,
     OpenSessionOverrides, ResourceCatalog, RunQuery, Runtime, SessionHandle, SessionOptions,
-    SessionPersistence, WorkspaceOptions, apply_model_options_patch, reasoning_level_from_effort,
-    tools::BuiltinTool,
+    SessionPersistence, StepQuery, WorkspaceOptions, apply_model_options_patch,
+    reasoning_level_from_effort, tools::BuiltinTool,
 };
 use rpi_policy::CliPolicyArgs;
 use rpi_protocol::{
     ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ArchivedFilter, ArtifactId,
     ArtifactLinesPage, CheckoutRequest, CheckoutResponse, ClearInputsResponse, CloseSessionRequest,
     CloseSessionResponse, CompactSessionRequest, CompactSessionResponse, CreateSessionRequest,
-    DeleteSessionResponse, EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest,
-    ExpandSkillResponse, ExportFormat, ExportedSession, ForkSessionRequest, GcOptions, GcReport,
-    HealthResponse, InputDelivery, Item, ListPage, ModelInfo, OpenSessionRequest,
-    OpenSessionResponse, PageQuery, PermissionsConfigDto, PruneSessionRequest,
-    PruneSessionResponse, PublicConfig, ReadyResponse, RepairReport, RepairTarget,
-    ResolveSessionPrefixResponse, ResourceEntry, RevokeGrantResponse, Run, RunId, ServerInfo,
-    Session, SessionCloseReason, SessionContextView, SessionId, SessionKind,
+    DeleteSessionResponse, EffectiveRuleDto, EnqueueInputRequest, EnqueueInputResponse,
+    ExpandSkillRequest, ExpandSkillResponse, ExportFormat, ExportedSession, ForkSessionRequest,
+    GcOptions, GcReport, HealthResponse, HistoryNode, InputDelivery, Item, ItemId, ListPage,
+    ModelInfo, OpenSessionRequest, OpenSessionResponse, PermissionEffectDto, PermissionsConfigDto,
+    PruneSessionRequest, PruneSessionResponse, PublicConfig, ReadyResponse, RepairReport,
+    RepairTarget, ResolveSessionPrefixResponse, ResourceEntry, RevokeGrantResponse, Run, RunId,
+    ServerInfo, Session, SessionCloseReason, SessionContextView, SessionId, SessionKind,
     SessionPermissionsView, SessionResources, SessionScopeFilter, SessionStatus, SessionStorage,
     SessionTreeView, SortOrder, StartRunRequest, StepSummary, UpdateSessionPermissionsRequest,
     UpdateSessionRequest, WorkspaceTrustActionDto,
 };
 use rpi_session::{
-    ForkOptions, OfflineMetadataPatch, SessionListQuery, SessionStore, StoreError,
-    detect_workspace_identity, fresh_session_id,
+    ForkOptions, FrozenEnvironment, OfflineMetadataPatch, SessionListQuery, SessionStore,
+    StoreError, detect_workspace_identity, fresh_session_id,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -815,16 +815,111 @@ impl ServerCore {
     /// Queries the live `/permissions` diagnostic view for a loaded session
     /// (`GET /v1/sessions/{sessionId}/permissions`).
     ///
+    /// Returns effective permissions, OS sandbox diagnostics, rules, and live grants for a session
+    /// (`GET /v1/sessions/{sessionId}/permissions`).
+    ///
+    /// For unloaded persisted sessions, resolves effective policy and sandbox diagnostics lock-free
+    /// from the session's `cwd` and host `WorkspaceConfig` (`live: false`, `sessionGrants: []`).
+    ///
     /// # Errors
-    /// Returns [`ServerError::SessionNotFound`] or [`ServerError::InvalidParameter`] if the
-    /// session does not exist or is not currently loaded.
+    /// Returns [`ServerError::SessionNotFound`] if the session does not exist.
     pub async fn get_session_permissions(
         &self,
         session_id: &SessionId,
     ) -> Result<SessionPermissionsView, ServerError> {
-        let handle = self.require_loaded_handle(session_id).await?;
-        self.events.touch_activity(session_id);
-        handle.permissions_view().await.map_err(ServerError::from)
+        if let Ok(handle) = self.loaded_handle(session_id).await {
+            self.events.touch_activity(session_id);
+            return handle.permissions_view().await.map_err(ServerError::from);
+        }
+        let persisted = self.store.read_session(session_id)?;
+        let cwd = PathBuf::from(&persisted.cwd);
+        let resolved_ws = self.resolve_workspace_for_cwd(&cwd)?;
+        let (trust, trust_known, policy_snapshot, repo_policy_summary) =
+            if let Some(state) = resolved_ws {
+                (
+                    state.trust,
+                    state.trust_known,
+                    state.resolved.snapshot,
+                    state.resolved.repo_summary.map(|s| s.to_dto()),
+                )
+            } else {
+                let trust = rpi_policy::WorkspaceTrust::Untrusted;
+                (
+                    trust,
+                    false,
+                    rpi_policy::PolicySnapshot::empty(cwd, trust),
+                    None,
+                )
+            };
+        let host_rules_in_snapshot = self.config.workspace_config.is_some();
+        let permissions =
+            self.resolve_session_permissions(None, &policy_snapshot, host_rules_in_snapshot)?;
+        let policy_mode = permissions.mode.to_policy_mode();
+        let sandbox_mode = match policy_mode {
+            rpi_policy::PermissionMode::ReadOnly => rpi_policy::SandboxMode::ReadOnly,
+            rpi_policy::PermissionMode::Auto => policy_snapshot.default_sandbox.clone(),
+            rpi_policy::PermissionMode::FullAccess => rpi_policy::SandboxMode::Unrestricted,
+        };
+        let (sandbox_active, sandbox_unavailable_reason) =
+            if sandbox_mode == rpi_policy::SandboxMode::Unrestricted {
+                (false, None)
+            } else {
+                let availability = rpi_policy::default_sandbox_runtime().probe_capabilities();
+                let active = availability.is_enforced_with_network_isolation();
+                let reason = match availability {
+                    rpi_policy::SandboxAvailability::Full { .. } => None,
+                    rpi_policy::SandboxAvailability::FilesystemOnly { reason, .. }
+                    | rpi_policy::SandboxAvailability::Unavailable { reason } => Some(reason),
+                };
+                (active, reason)
+            };
+        let diag = rpi_policy::inspect_policy_snapshot(
+            &policy_snapshot,
+            policy_mode,
+            sandbox_mode.clone(),
+            &[],
+        );
+        let effective_rules = diag
+            .effective_rules
+            .into_iter()
+            .map(|r| EffectiveRuleDto {
+                tier: r.tier.to_string(),
+                id: r.rule_id,
+                effect: match r.effect {
+                    rpi_policy::PolicyDecision::Allow => PermissionEffectDto::Allow,
+                    rpi_policy::PolicyDecision::Ask => PermissionEffectDto::Ask,
+                    rpi_policy::PolicyDecision::Deny => PermissionEffectDto::Deny,
+                },
+                priority: r.priority,
+                summary: r.summary,
+                shadowed_by: r.shadowed_by.map(|s| format!("{}:{}", s.tier, s.rule_id)),
+            })
+            .collect();
+        let shadowed_warnings = diag
+            .shadowed_warnings
+            .into_iter()
+            .map(|w| w.reason)
+            .collect();
+        let workspace_trust = match trust {
+            rpi_policy::WorkspaceTrust::Trusted => "trusted",
+            rpi_policy::WorkspaceTrust::Untrusted => "untrusted",
+        };
+        Ok(SessionPermissionsView {
+            session_id: session_id.clone(),
+            live: false,
+            mode: permissions.mode.to_dto(),
+            sandbox_mode: sandbox_mode.to_string(),
+            sandbox_active,
+            sandbox_unavailable_reason,
+            allow_full_access: self.config.policy_ceiling.allow_full_access,
+            workspace_trust: workspace_trust.to_owned(),
+            workspace_trust_known: trust_known,
+            ignored_untrusted_count: diag.ignored_untrusted.len(),
+            repo_policy_summary,
+            effective_rules,
+            shadowed_warnings,
+            session_grants: Vec::new(),
+        })
     }
 
     /// Updates a loaded session's permission mode or workspace trust while enforcing the server
@@ -1302,8 +1397,20 @@ impl ServerCore {
         if let Ok(handle) = self.loaded_handle(session_id).await {
             return handle.resources().await.map_err(ServerError::from);
         }
-        let persisted = self.store.read_session(session_id)?;
-        let mut workspace = WorkspaceOptions::new(&persisted.cwd);
+        let state = self.store.read_state(session_id)?;
+        if let Some(snap) = state.latest_environment_snapshot()
+            && let Ok(frozen) = self
+                .store
+                .artifacts(session_id)
+                .read_json::<FrozenEnvironment>(&snap.snapshot_artifact_id)
+        {
+            return Ok(SessionResources {
+                instructions: frozen.instructions.into_iter().map(|i| i.path).collect(),
+                skills: frozen.skills,
+                tools: frozen.tools,
+            });
+        }
+        let mut workspace = WorkspaceOptions::new(state.cwd());
         workspace.skill_directories = self.config.skill_directories.clone();
         let catalog = ResourceCatalog::discover(&workspace).await?;
         Ok(SessionResources {
@@ -1473,21 +1580,41 @@ impl ServerCore {
         })
     }
 
-    /// Reads the immutable conversation tree and active branch head (lock-free for unloaded sessions).
+    /// Reads the lightweight immutable conversation tree skeleton and active branch head
+    /// (lock-free for unloaded sessions).
     ///
     /// # Errors
     /// Returns [`ServerError::SessionNotFound`] or [`ServerError::SessionCorrupt`].
     pub async fn session_tree(
         &self,
         session_id: &SessionId,
-        include_items: bool,
     ) -> Result<SessionTreeView, ServerError> {
         if let Ok(handle) = self.loaded_handle(session_id).await {
-            return handle.tree(include_items).await.map_err(ServerError::from);
+            return handle.tree().await.map_err(ServerError::from);
         }
-        self.store
-            .read_tree(session_id, include_items)
-            .map_err(ServerError::from)
+        self.store.read_tree(session_id).map_err(ServerError::from)
+    }
+
+    /// Reads one immutable [`HistoryNode`] by node ID (lock-free for unloaded sessions).
+    ///
+    /// Strips opaque provider-internal `Thinking.signature` blobs before wire serialization.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::SessionNotFound`], [`ServerError::ItemNotFound`], or
+    /// [`ServerError::SessionCorrupt`].
+    pub async fn session_node(
+        &self,
+        session_id: &SessionId,
+        node_id: &ItemId,
+    ) -> Result<HistoryNode, ServerError> {
+        let node = if let Ok(handle) = self.loaded_handle(session_id).await {
+            handle.node(node_id).await.map_err(ServerError::from)?
+        } else {
+            self.store
+                .read_node(session_id, node_id)
+                .map_err(ServerError::from)?
+        };
+        Ok(node.sanitized_for_wire())
     }
 
     /// Moves the active branch pointer in place while idle (`POST /v1/sessions/{id}/checkout`).
@@ -1670,7 +1797,8 @@ impl ServerCore {
         }
     }
 
-    /// Lists paginated [`StepSummary`] entries for a run (`GET /runs/{runId}/steps`).
+    /// Lists paginated [`StepSummary`] entries across a session or filtered to a single run
+    /// (`GET /v1/sessions/{sessionId}/steps`).
     ///
     /// # Errors
     /// Returns [`ServerError::SessionNotFound`], [`ServerError::RunNotFound`],
@@ -1678,25 +1806,13 @@ impl ServerCore {
     pub async fn list_steps(
         &self,
         session_id: &SessionId,
-        run_id: &RunId,
-        cursor: Option<&str>,
-        limit: Option<usize>,
+        query: StepQuery,
     ) -> Result<ListPage<StepSummary>, ServerError> {
         if let Ok(handle) = self.loaded_handle(session_id).await {
-            return handle
-                .steps(run_id, cursor, limit)
-                .await
-                .map_err(ServerError::from);
+            return handle.steps(query).await.map_err(ServerError::from);
         }
         self.store
-            .read_steps(
-                session_id,
-                run_id,
-                PageQuery {
-                    cursor: cursor.map(str::to_owned),
-                    limit,
-                },
-            )
+            .read_steps(session_id, query)
             .map_err(ServerError::from)
     }
 

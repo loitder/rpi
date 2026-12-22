@@ -630,6 +630,9 @@ impl RepoPolicySummaryDto {
 pub struct SessionPermissionsView {
     /// Owning session identity (`ses_*`).
     pub session_id: SessionId,
+    /// Whether this view reflects a live in-memory session (`true`) or a lock-free offline resolution (`false`).
+    #[serde(default)]
+    pub live: bool,
     /// Active effective permission mode (`read_only`, `auto`, or `full_access`).
     pub mode: PermissionModeDto,
     /// Active OS sandbox mode derived from `mode` (`read-only`, `workspace-write`, or `unrestricted`).

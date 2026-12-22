@@ -39,7 +39,7 @@ pub(super) struct TreePanel {
 impl TreePanel {
     pub fn open(&mut self, tree: SessionTreeView) {
         self.open = true;
-        self.head_item_id = tree.head_item_id.clone();
+        self.head_item_id = tree.head_id.clone();
         self.rows = flatten_tree(&tree);
         self.selected = self
             .head_item_id
@@ -227,21 +227,21 @@ fn flatten_tree(tree: &SessionTreeView) -> Vec<TreeRow> {
     let mut by_id: BTreeMap<ItemId, &SessionTreeNode> = BTreeMap::new();
     let mut children: BTreeMap<Option<ItemId>, Vec<&SessionTreeNode>> = BTreeMap::new();
     for node in &tree.nodes {
-        by_id.insert(node.item_id.clone(), node);
+        by_id.insert(node.id.clone(), node);
         children
-            .entry(node.parent_item_id.clone())
+            .entry(node.parent_id.clone())
             .or_default()
             .push(node);
     }
 
-    // Collect active path by walking from head_item_id back to root.
+    // Collect active path by walking from head_id back to root.
     let mut active_path = BTreeSet::new();
-    let mut cursor = tree.head_item_id.clone();
+    let mut cursor = tree.head_id.clone();
     while let Some(id) = cursor {
         if !active_path.insert(id.clone()) {
             break;
         }
-        cursor = by_id.get(&id).and_then(|n| n.parent_item_id.clone());
+        cursor = by_id.get(&id).and_then(|n| n.parent_id.clone());
     }
 
     let mut out = Vec::with_capacity(tree.nodes.len());
@@ -255,7 +255,7 @@ fn flatten_tree(tree: &SessionTreeView) -> Vec<TreeRow> {
                 roots.len() > 1,
                 is_last,
                 &children,
-                tree.head_item_id.as_ref(),
+                tree.head_id.as_ref(),
                 &active_path,
                 &mut visited,
                 &mut out,
@@ -264,11 +264,11 @@ fn flatten_tree(tree: &SessionTreeView) -> Vec<TreeRow> {
     }
     // Safety net: append any disconnected nodes so none are ever dropped.
     for node in &tree.nodes {
-        if visited.insert(node.item_id.clone()) {
+        if visited.insert(node.id.clone()) {
             out.push(build_row(
                 node,
                 String::new(),
-                tree.head_item_id.as_ref(),
+                tree.head_id.as_ref(),
                 &active_path,
             ));
         }
@@ -288,7 +288,7 @@ fn dfs_visit(
     visited: &mut BTreeSet<ItemId>,
     out: &mut Vec<TreeRow>,
 ) {
-    if !visited.insert(node.item_id.clone()) {
+    if !visited.insert(node.id.clone()) {
         return;
     }
     let prefix = if show_connector {
@@ -308,7 +308,7 @@ fn dfs_visit(
     } else {
         indent.to_owned()
     };
-    if let Some(kids) = children.get(&Some(node.item_id.clone())) {
+    if let Some(kids) = children.get(&Some(node.id.clone())) {
         let multi = kids.len() > 1;
         for (idx, child) in kids.iter().enumerate() {
             let child_last = idx + 1 == kids.len();
@@ -333,18 +333,18 @@ fn build_row(
     head: Option<&ItemId>,
     active_path: &BTreeSet<ItemId>,
 ) -> TreeRow {
-    let is_head = head == Some(&node.item_id);
-    let on_active_path = active_path.contains(&node.item_id);
+    let is_head = head == Some(&node.id);
+    let on_active_path = active_path.contains(&node.id);
     let preview = node
         .preview
         .as_deref()
         .map(sanitize)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("{:?}", node.node_kind));
+        .unwrap_or_else(|| format!("{:?}", node.kind));
     TreeRow {
-        item_id: node.item_id.clone(),
+        item_id: node.id.clone(),
         prefix,
-        node_kind: node.node_kind,
+        node_kind: node.kind,
         preview,
         is_head,
         on_active_path,
@@ -438,41 +438,41 @@ mod tests {
         let n3: ItemId = "itm_000003".parse().unwrap();
         SessionTreeView {
             session_id: "ses_tree01".parse().unwrap(),
-            head_item_id: Some(n2.clone()),
+            head_id: Some(n2.clone()),
             record_seq: Sequence::new(3),
             nodes: vec![
                 SessionTreeNode {
-                    item_id: n1.clone(),
-                    parent_item_id: None,
-                    node_kind: TreeNodeKind::User,
+                    id: n1.clone(),
+                    parent_id: None,
+                    kind: TreeNodeKind::User,
                     run_id: None,
                     step_index: None,
                     on_active_path: true,
+                    checkoutable: true,
                     preview: Some("Initial prompt".into()),
                     created_at: ts.clone(),
-                    items: Vec::new(),
                 },
                 SessionTreeNode {
-                    item_id: n2.clone(),
-                    parent_item_id: Some(n1.clone()),
-                    node_kind: TreeNodeKind::Assistant,
+                    id: n2.clone(),
+                    parent_id: Some(n1.clone()),
+                    kind: TreeNodeKind::Assistant,
                     run_id: None,
                     step_index: None,
                     on_active_path: true,
+                    checkoutable: true,
                     preview: Some("Active reply".into()),
                     created_at: ts.clone(),
-                    items: Vec::new(),
                 },
                 SessionTreeNode {
-                    item_id: n3,
-                    parent_item_id: Some(n1),
-                    node_kind: TreeNodeKind::Assistant,
+                    id: n3,
+                    parent_id: Some(n1),
+                    kind: TreeNodeKind::Assistant,
                     run_id: None,
                     step_index: None,
                     on_active_path: false,
+                    checkoutable: true,
                     preview: Some("Alternate branch reply".into()),
                     created_at: ts,
-                    items: Vec::new(),
                 },
             ],
         }

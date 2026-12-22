@@ -10,7 +10,7 @@ use rpi_ai::{
 };
 use rpi_client::{
     Client, ClientError, CloseMode, Endpoint, ExportSessionQuery, HttpClient, ListApprovalsQuery,
-    ListItemsQuery, ListRunsQuery, ListSessionsQuery, PageQuery, RpiClient, TreeItems,
+    ListItemsQuery, ListRunsQuery, ListSessionsQuery, ListStepsQuery, PageQuery, RpiClient,
 };
 use rpi_protocol::{
     ApprovalDecision, ApprovalReply, CheckoutRequest, CompactSessionRequest, ContextNodeStatus,
@@ -385,10 +385,14 @@ async fn run_contract_suite(client: Client, workspace: &Path, expected_local: bo
     assert!(items_page.data.len() >= 3);
 
     let steps_page = client
-        .list_steps(&session.id, &run.id, PageQuery::new())
+        .list_steps(
+            &session.id,
+            ListStepsQuery::new().with_run_id(run.id.clone()),
+        )
         .await
         .expect("list_steps");
     assert_eq!(steps_page.data.len(), 2);
+    assert!(steps_page.data[0].context.is_some());
 
     let runs_page = client
         .list_runs(&session.id, ListRunsQuery::new())
@@ -447,25 +451,21 @@ async fn run_contract_suite(client: Client, workspace: &Path, expected_local: bo
         .expect("idle model switch");
     assert_eq!(updated.model.id, "model-b");
 
-    // Tree omit vs include items.
-    let tree_omit = client
-        .session_tree(&session.id, TreeItems::Omit)
+    // Tree skeleton + on-demand HistoryNode inspection (Assistant vs ToolResult strictly decoupled).
+    let tree = client
+        .session_tree(&session.id)
         .await
-        .expect("session_tree omit");
-    assert!(!tree_omit.nodes.is_empty());
-    assert!(tree_omit.nodes.iter().all(|n| n.items.is_empty()));
-
-    let tree_include = client
-        .session_tree(&session.id, TreeItems::Include)
-        .await
-        .expect("session_tree include");
-    assert_eq!(tree_include.nodes.len(), tree_omit.nodes.len());
-    assert!(
-        tree_include.nodes.iter().all(|n| {
-            n.node_kind == rpi_protocol::TreeNodeKind::ToolResult || !n.items.is_empty()
-        })
-    );
-    assert!(tree_include.nodes.iter().any(|n| !n.items.is_empty()));
+        .expect("session_tree");
+    assert!(!tree.nodes.is_empty());
+    assert!(tree.head_id.is_some());
+    for tree_node in &tree.nodes {
+        let full_node = client
+            .session_node(&session.id, &tree_node.id)
+            .await
+            .expect("session_node");
+        assert_eq!(full_node.id, tree_node.id);
+        assert_eq!(full_node.node_kind(), tree_node.kind);
+    }
 
     // Fork session.
     let forked = client

@@ -1,8 +1,12 @@
 //! Strongly typed immutable conversation tree nodes (`HistoryNode` and 4 mutually exclusive variants).
+//!
+//! These types are shared verbatim between Schema v4 `events.jsonl` persistence (`rpi-session`)
+//! and the control-plane HTTP API (`GET /v1/sessions/{sessionId}/nodes/{nodeId}`), eliminating
+//! shadow wrapper DTOs and translation drift.
 
-use rpi_protocol::{
-    ApprovalId, ApprovalOutcome, ArtifactId, InputDelivery, ItemId, RunId, Timestamp, ToolOrigin,
-    TreeNodeKind,
+use crate::{
+    ApprovalId, ApprovalOutcome, ArtifactId, ContextTrigger, InputDelivery, ItemId, RunId,
+    Timestamp, ToolOrigin, TreeNodeKind,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -15,6 +19,7 @@ pub const PREVIEW_MAX_CHARS: usize = 120;
 /// Reuses `ItemId` (`itm_*`) as the node identifier; `SessionTree` maintains a reverse index from
 /// every projected UI child `ItemId` (for multi-block `Assistant` nodes) back to its owning node.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryNode {
     /// Unique tree node identity (`itm_*`).
@@ -86,6 +91,21 @@ impl HistoryNode {
         out
     }
 
+    /// Returns a clone with opaque provider-internal `Thinking.signature` blobs stripped
+    /// for lean HTTP inspection responses while preserving full fidelity on disk.
+    #[must_use]
+    pub fn sanitized_for_wire(&self) -> Self {
+        let mut cloned = self.clone();
+        if let NodeKind::Assistant(assistant) = &mut cloned.kind {
+            for block in &mut assistant.content {
+                if let AssistantBlock::Thinking { signature, .. } = block {
+                    *signature = None;
+                }
+            }
+        }
+        cloned
+    }
+
     /// Produces a compact single-line preview (up to 120 chars) for tree and session list UIs.
     #[must_use]
     pub fn preview(&self) -> Option<String> {
@@ -151,7 +171,7 @@ impl HistoryNode {
             }
             NodeKind::ToolResult(result) => {
                 let status = if result.is_error { " error" } else { "" };
-                let snippet = single_line(&result.content, 80);
+                let snippet = single_line_preview(&result.content, 80);
                 if snippet.is_empty() {
                     format!("[{}{status}]", result.tool_name)
                 } else {
@@ -159,17 +179,18 @@ impl HistoryNode {
                 }
             }
             NodeKind::Compaction(compaction) => {
-                let snippet = single_line(&compaction.summary, 96);
+                let snippet = single_line_preview(&compaction.summary, 96);
                 format!("[compaction] {snippet}")
             }
         };
-        let normalized = single_line(&raw, PREVIEW_MAX_CHARS);
+        let normalized = single_line_preview(&raw, PREVIEW_MAX_CHARS);
         (!normalized.is_empty()).then_some(normalized)
     }
 }
 
 /// Four mutually exclusive conversation tree node variants (zero `rpi-ai`/`rpi-agent` dependency).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NodeKind {
     /// User input node (`prompt`, `steer`, or `follow_up`).
@@ -184,6 +205,7 @@ pub enum NodeKind {
 
 /// Persisted user input node payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct UserNode {
     /// How this user message entered the run (`prompt`, `steer`, or `follow_up`).
@@ -205,6 +227,7 @@ pub struct UserNode {
 ///
 /// Images are atomically written into `artifacts/` first and referenced only by [`ArtifactId`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StoredPart {
     /// UTF-8 text fragment.
@@ -235,6 +258,7 @@ pub enum StoredPart {
 
 /// Reference to a skill expanded for a user turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct SkillRef {
     /// Skill name.
@@ -245,6 +269,7 @@ pub struct SkillRef {
 
 /// Dynamic runtime environment fields that changed since the previous turn or snapshot.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct EnvDelta {
     /// Updated Git branch name, if changed.
@@ -260,6 +285,7 @@ pub struct EnvDelta {
 
 /// Persisted assistant inference node payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct AssistantNode {
     /// Originating provider, API dialect, and model identifier for cross-model handoff.
@@ -276,6 +302,7 @@ pub struct AssistantNode {
 
 /// Originating model identity recorded on each [`AssistantNode`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ModelOrigin {
     /// Provider name (for example `"anthropic"` or `"openai"`).
@@ -291,6 +318,7 @@ pub struct ModelOrigin {
 
 /// Individual content block inside an [`AssistantNode`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AssistantBlock {
     /// Plain assistant response text.
@@ -324,6 +352,7 @@ pub enum AssistantBlock {
 
 /// Persisted tool execution result node payload.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ToolResultNode {
     /// Tool call correlation identifier matching the preceding [`AssistantBlock::ToolCall`].
@@ -367,6 +396,7 @@ pub struct ToolResultNode {
 
 /// Nested instruction file discovered during tool execution and frozen in `artifacts/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoveredInstruction {
     /// Canonical path to the discovered instruction file.
@@ -379,10 +409,11 @@ pub struct DiscoveredInstruction {
 
 /// First-class compaction checkpoint node (never deletes original history nodes).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct CompactionNode {
     /// What triggered this compaction (`auto`, `manual`, or `overflow_recovery`).
-    pub trigger: rpi_protocol::ContextTrigger,
+    pub trigger: ContextTrigger,
     /// Whether compaction occurred mid-run (split-run compaction).
     #[serde(default)]
     pub is_split_run: bool,
@@ -408,6 +439,7 @@ pub struct CompactionNode {
 
 /// Structured working set carried across compaction checkpoints.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct WorkingSet {
     /// Files modified prior to compaction.
@@ -424,7 +456,9 @@ pub struct WorkingSet {
     pub nested_instructions: Vec<String>,
 }
 
-pub(crate) fn single_line(text: &str, max_chars: usize) -> String {
+/// Collapses arbitrary text into a single line bounded to `max_chars` Unicode scalar values.
+#[must_use]
+pub fn single_line_preview(text: &str, max_chars: usize) -> String {
     let mut normalized = String::new();
     let mut char_count = 0usize;
     for word in text.split_whitespace() {

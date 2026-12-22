@@ -46,11 +46,20 @@ pub(crate) struct WaitRunQuery {
     pub timeout_ms: Option<u64>,
 }
 
-/// Query parameters for `GET /v1/sessions/{sessionId}/runs/{runId}/steps`.
+fn default_steps_order() -> SortOrder {
+    SortOrder::Asc
+}
+
+/// Query parameters for `GET /v1/sessions/{sessionId}/steps`.
 #[derive(Debug, Default, Deserialize, IntoParams)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ListStepsQuery {
-    /// Opaque pagination cursor (1-based step index string).
+    /// Optional run filter (`run_*`).
+    pub run_id: Option<RunId>,
+    /// Sort order (`asc` by default, oldest first).
+    #[serde(default = "default_steps_order")]
+    pub order: SortOrder,
+    /// Opaque pagination cursor (`<runId>:<stepIndex>`).
     pub cursor: Option<String>,
     /// Page size limit (1..=200).
     pub limit: Option<usize>,
@@ -178,32 +187,40 @@ pub(crate) async fn wait_run(
     Ok(Json(core.wait_run(&session_id, &run_id, timeout_ms).await?))
 }
 
-/// Lists paginated per-step summaries and token usage for a run (`GET /runs/{runId}/steps`).
+/// Lists paginated per-step summaries, timing, and context telemetry across a session or
+/// filtered to a single run (`GET /v1/sessions/{sessionId}/steps`).
 #[utoipa::path(
     get,
-    path = "/v1/sessions/{sessionId}/runs/{runId}/steps",
+    path = "/v1/sessions/{sessionId}/steps",
     tag = "runs",
     params(
         ("sessionId" = SessionId, Path, description = "Session identifier (`ses_*`)"),
-        ("runId" = RunId, Path, description = "Run identifier (`run_*`)"),
         ListStepsQuery
     ),
     responses(
         (status = 200, description = "Paginated step summaries", body = ListPage<StepSummary>),
         (status = 400, description = "Invalid query parameter", body = ApiErrorEnvelope),
         (status = 401, description = "Authentication failed", body = ApiErrorEnvelope),
-        (status = 404, description = "Session or run not found", body = ApiErrorEnvelope),
+        (status = 404, description = "Session or filtered run not found", body = ApiErrorEnvelope),
         (status = 422, description = "Invalid pagination cursor", body = ApiErrorEnvelope)
     )
 )]
 pub(crate) async fn list_steps(
     State(core): State<Arc<ServerCore>>,
-    ApiPath((session_id, run_id)): ApiPath<(SessionId, RunId)>,
+    ApiPath(session_id): ApiPath<SessionId>,
     ApiQuery(query): ApiQuery<ListStepsQuery>,
 ) -> Result<Json<ListPage<StepSummary>>, ServerError> {
     Ok(Json(
-        core.list_steps(&session_id, &run_id, query.cursor.as_deref(), query.limit)
-            .await?,
+        core.list_steps(
+            &session_id,
+            rpi_harness::StepQuery {
+                run_id: query.run_id,
+                order: query.order,
+                cursor: query.cursor,
+                limit: query.limit,
+            },
+        )
+        .await?,
     ))
 }
 

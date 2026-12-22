@@ -11,8 +11,8 @@ use crate::{
     storage::{ARTIFACTS_DIR, EVENTS_FILE, FileLog, read_fresh_meta},
 };
 use rpi_protocol::{
-    ArchivedFilter, ArtifactId, ArtifactLinesPage, ExportFormat, Item, ItemId, ListPage, PageQuery,
-    Run, RunId, Session, SessionId, SessionKind, SessionStorage, SessionTreeView, StepSummary,
+    ArchivedFilter, ArtifactId, ArtifactLinesPage, ExportFormat, Item, ItemId, ListPage, Run,
+    Session, SessionId, SessionKind, SessionStorage, SessionTreeView, StepSummary,
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -343,7 +343,7 @@ impl SessionStore {
         self.read_state(id)?.query_runs(query)
     }
 
-    /// Reads paginated [`StepSummary`] records for `run_id` without write locks.
+    /// Reads paginated [`StepSummary`] records across a session (or filtered to one run) without write locks.
     ///
     /// # Errors
     /// Returns [`StoreError::NotFound`], [`StoreError::UnknownRun`], [`StoreError::Corrupt`], or
@@ -351,22 +351,29 @@ impl SessionStore {
     pub fn read_steps(
         &self,
         id: &SessionId,
-        run_id: &RunId,
-        page: PageQuery,
+        query: crate::StepQuery,
     ) -> Result<ListPage<StepSummary>, StoreError> {
-        self.read_state(id)?.query_steps(run_id, page)
+        self.read_state(id)?.query_steps(query)
     }
 
-    /// Reads the complete immutable [`SessionTreeView`] without write locks.
+    /// Reads the lightweight immutable [`SessionTreeView`] skeleton without write locks.
     ///
     /// # Errors
     /// Returns [`StoreError::NotFound`] or [`StoreError::Corrupt`].
-    pub fn read_tree(
+    pub fn read_tree(&self, id: &SessionId) -> Result<SessionTreeView, StoreError> {
+        Ok(self.read_state(id)?.tree_view())
+    }
+
+    /// Reads one immutable [`crate::HistoryNode`] by node ID without write locks.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`], [`StoreError::UnknownItem`], or [`StoreError::Corrupt`].
+    pub fn read_node(
         &self,
         id: &SessionId,
-        include_items: bool,
-    ) -> Result<SessionTreeView, StoreError> {
-        Ok(self.read_state(id)?.tree_view(include_items))
+        node_id: &ItemId,
+    ) -> Result<crate::HistoryNode, StoreError> {
+        self.read_state(id)?.get_node(node_id).cloned()
     }
 
     /// Reads approval requests recorded in `id` matching `filter` without write locks.

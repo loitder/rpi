@@ -16,9 +16,9 @@ use rpi_harness::{
 use rpi_protocol::{
     ApprovalDecision, ApprovalKind, ApprovalReply, ApprovalStatus, ApprovalStatusFilter,
     ArchivedFilter, ContentPart, IncompleteReason, Input, Item, ItemDelta, ItemStatus,
-    ModelOptionsPatch, PageQuery, PermissionEffectDto, PermissionModeDto, PermissionsConfigDto,
-    PolicyRuleDto, ReasoningEffort, RunStatus, ServerEventPayload, SessionId, SortOrder,
-    StepStatus, UpdateSessionRequest,
+    ModelOptionsPatch, PermissionEffectDto, PermissionModeDto, PermissionsConfigDto, PolicyRuleDto,
+    ReasoningEffort, RunStatus, ServerEventPayload, SessionId, SortOrder, StepStatus,
+    UpdateSessionRequest,
 };
 use rpi_session::{ForkOptions, OfflineMetadataPatch, SessionListQuery, SessionStore};
 use serde_json::{Value, json};
@@ -161,7 +161,15 @@ async fn multistep_persists_steps_and_recovers_exact_usage_and_steps_on_reopen()
     assert_eq!(step_completed, [1, 2]);
 
     // Verify live steps() and items() filtering & pagination.
-    let steps_page = handle.steps(&run.id, None, Some(10)).await.unwrap();
+    let steps_page = handle
+        .steps(rpi_harness::StepQuery {
+            run_id: Some(run.id.clone()),
+            order: SortOrder::Asc,
+            cursor: None,
+            limit: Some(10),
+        })
+        .await
+        .unwrap();
     assert_eq!(steps_page.data.len(), 2);
     assert_eq!(steps_page.data[0].step_index, 1);
     assert_eq!(steps_page.data[0].status, StepStatus::Completed);
@@ -205,7 +213,15 @@ async fn multistep_persists_steps_and_recovers_exact_usage_and_steps_on_reopen()
     let recovered_session = reopened.session_snapshot();
     assert_eq!(recovered_session.usage, live_session.usage);
     assert_eq!(recovered_session.title.as_deref(), Some("Multi-step run"));
-    let recovered_steps = reopened.steps(&run.id, None, Some(10)).await.unwrap();
+    let recovered_steps = reopened
+        .steps(rpi_harness::StepQuery {
+            run_id: Some(run.id.clone()),
+            order: SortOrder::Asc,
+            cursor: None,
+            limit: Some(10),
+        })
+        .await
+        .unwrap();
     assert_eq!(recovered_steps.data, steps_page.data);
     let recovered_run = reopened.run(&run.id).await.unwrap();
     assert_eq!(recovered_run.usage, completed.usage);
@@ -270,7 +286,13 @@ async fn max_steps_settles_incomplete_and_retries_do_not_consume_step_budget() {
     assert!(root.path().join("step1").exists());
     assert!(root.path().join("step2").exists());
 
-    let steps = handle.steps(&run.id, None, None).await.unwrap();
+    let steps = handle
+        .steps(rpi_harness::StepQuery {
+            run_id: Some(run.id.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     assert_eq!(steps.data.len(), 2);
     assert_eq!(steps.data[0].retry_count, 1);
     assert_eq!(steps.data[1].retry_count, 1);
@@ -563,18 +585,21 @@ async fn lock_free_session_store_reads_unloaded_and_live_locked_sessions_without
     assert_eq!(runs_a.data.len(), 1);
     assert_eq!(runs_a.data[0].id, run_a.id);
     let steps_a = store
-        .read_steps(&id_a, &run_a.id, PageQuery::default())
+        .read_steps(
+            &id_a,
+            rpi_harness::StepQuery {
+                run_id: Some(run_a.id.clone()),
+                ..Default::default()
+            },
+        )
         .unwrap();
     assert_eq!(steps_a.data.len(), 2);
-    let tree_a = store.read_tree(&id_a, true).unwrap();
+    let tree_a = store.read_tree(&id_a).unwrap();
     assert_eq!(tree_a.nodes.len(), 4); // user, assistant(tool_call), tool_result, assistant(text)
-    assert!(
-        tree_a
-            .nodes
-            .iter()
-            .filter(|n| n.node_kind != rpi_protocol::TreeNodeKind::ToolResult)
-            .all(|n| !n.items.is_empty())
-    );
+    for node in &tree_a.nodes {
+        let full = store.read_node(&id_a, &node.id).unwrap();
+        assert_eq!(full.node_kind(), node.kind);
+    }
 
     // Reading live-locked session B also succeeds without conflicting with Runtime's lock.
     let read_b = store.read_session(&id_b).unwrap();

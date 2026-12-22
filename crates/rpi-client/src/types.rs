@@ -23,21 +23,63 @@ impl CloseMode {
     }
 }
 
-/// Controls whether [`crate::RpiClient::session_tree`] embeds full `Item` payloads on each node.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum TreeItems {
-    /// Omit full item payloads and return lightweight tree node metadata only.
-    #[default]
-    Omit,
-    /// Include the full [`rpi_protocol::Item`] payload on each tree node.
-    Include,
+/// Query parameters for [`crate::RpiClient::list_steps`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListStepsQuery {
+    /// Optional run filter (`run_*`). When omitted, returns steps across all runs in the session.
+    pub run_id: Option<RunId>,
+    /// Sort order (`asc` by default, oldest first).
+    pub order: SortOrder,
+    /// Opaque pagination cursor (`<runId>:<stepIndex>`).
+    pub cursor: Option<String>,
+    /// Maximum number of steps to return (`1..=200`).
+    pub limit: Option<usize>,
 }
 
-impl TreeItems {
-    /// Returns `true` when full item payloads are requested.
+impl Default for ListStepsQuery {
+    fn default() -> Self {
+        Self {
+            run_id: None,
+            order: SortOrder::Asc,
+            cursor: None,
+            limit: None,
+        }
+    }
+}
+
+impl ListStepsQuery {
+    /// Creates a default session steps query (`order = asc`).
     #[must_use]
-    pub const fn is_included(self) -> bool {
-        matches!(self, Self::Include)
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Filters steps to a single run (`run_*`).
+    #[must_use]
+    pub fn with_run_id(mut self, run_id: RunId) -> Self {
+        self.run_id = Some(run_id);
+        self
+    }
+
+    /// Sets the sort order (`asc` or `desc`).
+    #[must_use]
+    pub const fn with_order(mut self, order: SortOrder) -> Self {
+        self.order = order;
+        self
+    }
+
+    /// Sets the pagination cursor (`<runId>:<stepIndex>`).
+    #[must_use]
+    pub fn with_cursor(mut self, cursor: impl Into<String>) -> Self {
+        self.cursor = Some(cursor.into());
+        self
+    }
+
+    /// Sets the page size limit (`1..=200`).
+    #[must_use]
+    pub const fn with_limit(mut self, limit: usize) -> Self {
+        self.limit = Some(limit);
+        self
     }
 }
 

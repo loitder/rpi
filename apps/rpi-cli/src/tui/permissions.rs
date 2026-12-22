@@ -662,6 +662,7 @@ mod tests {
     fn fixture_view() -> SessionPermissionsView {
         SessionPermissionsView {
             session_id: SessionId::try_new("ses_01").unwrap(),
+            live: true,
             mode: PermissionModeDto::Auto,
             sandbox_mode: "workspace-write".into(),
             sandbox_active: true,

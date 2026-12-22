@@ -1191,7 +1191,7 @@ async fn resume_branch_and_compaction_preserve_source_history() {
         .unwrap();
     let run = session.submit(Input::from("go")).await.unwrap();
     session.wait(&run.id).await.unwrap();
-    let tree = session.tree(false).await.unwrap();
+    let tree = session.tree().await.unwrap();
     let sources: Vec<ItemId> = session
         .context_view()
         .await
@@ -1223,7 +1223,7 @@ async fn resume_branch_and_compaction_preserve_source_history() {
         .count();
     assert_eq!(non_compacted, 2);
     assert_eq!(
-        session.tree(false).await.unwrap().nodes.len(),
+        session.tree().await.unwrap().nodes.len(),
         tree.nodes.len() + 1
     );
     session.close().await.unwrap();
@@ -1241,7 +1241,7 @@ async fn resume_branch_and_compaction_preserve_source_history() {
     let mut resumed_ctx = resumed.context_view().await.unwrap();
     resumed_ctx.loaded = compacted.loaded;
     assert_eq!(resumed_ctx, compacted);
-    resumed.checkout(tree.head_item_id.clone()).await.unwrap();
+    resumed.checkout(tree.head_id.clone()).await.unwrap();
     assert_eq!(
         resumed.context_view().await.unwrap().nodes.len(),
         sources.len()

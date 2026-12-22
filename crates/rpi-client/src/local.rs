@@ -5,7 +5,7 @@ use crate::{
     error::ClientError,
     types::{
         ArtifactBytes, ArtifactLinesQuery, CloseMode, ExportSessionQuery, ListApprovalsQuery,
-        ListItemsQuery, ListRunsQuery, ListSessionsQuery, PageQuery, TreeItems,
+        ListItemsQuery, ListRunsQuery, ListSessionsQuery, ListStepsQuery, PageQuery,
     },
 };
 use futures::StreamExt;
@@ -14,14 +14,14 @@ use rpi_protocol::{
     CheckoutResponse, ClearInputsResponse, CloseSessionRequest, CloseSessionResponse,
     CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, DeleteSessionResponse,
     EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest, ExpandSkillResponse,
-    ExportedSession, ForkSessionRequest, GcOptions, GcReport, HealthResponse, Item, ListPage,
-    ModelInfo, OpenSessionRequest, OpenSessionResponse, PruneSessionRequest, PruneSessionResponse,
-    PublicConfig, ReadyResponse, RepairReport, RepairTarget, ResolveSessionPrefixResponse,
-    RevokeGrantResponse, Run, RunId, ServerInfo, Session, SessionContextView, SessionId,
-    SessionPermissionsView, SessionResources, SessionTreeView, StartRunRequest, StepSummary,
-    UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    ExportedSession, ForkSessionRequest, GcOptions, GcReport, HealthResponse, HistoryNode, Item,
+    ItemId, ListPage, ModelInfo, OpenSessionRequest, OpenSessionResponse, PruneSessionRequest,
+    PruneSessionResponse, PublicConfig, ReadyResponse, RepairReport, RepairTarget,
+    ResolveSessionPrefixResponse, RevokeGrantResponse, Run, RunId, ServerInfo, Session,
+    SessionContextView, SessionId, SessionPermissionsView, SessionResources, SessionTreeView,
+    StartRunRequest, StepSummary, UpdateSessionPermissionsRequest, UpdateSessionRequest,
 };
-use rpi_server::{ItemQuery, ListSessionsFilter, RunQuery, ServerCore, ServerError};
+use rpi_server::{ItemQuery, ListSessionsFilter, RunQuery, ServerCore, ServerError, StepQuery};
 use std::sync::Arc;
 
 /// Zero-network in-process client invoking [`ServerCore`] directly.
@@ -414,11 +414,23 @@ impl RpiClient for LocalClient {
     fn session_tree<'a>(
         &'a self,
         session_id: &'a SessionId,
-        items: TreeItems,
     ) -> BoxFuture<'a, Result<SessionTreeView, ClientError>> {
         Box::pin(async move {
             self.core
-                .session_tree(session_id, items.is_included())
+                .session_tree(session_id)
+                .await
+                .map_err(map_server_error)
+        })
+    }
+
+    fn session_node<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        node_id: &'a ItemId,
+    ) -> BoxFuture<'a, Result<HistoryNode, ClientError>> {
+        Box::pin(async move {
+            self.core
+                .session_node(session_id, node_id)
                 .await
                 .map_err(map_server_error)
         })
@@ -501,12 +513,19 @@ impl RpiClient for LocalClient {
     fn list_steps<'a>(
         &'a self,
         session_id: &'a SessionId,
-        run_id: &'a RunId,
-        query: PageQuery,
+        query: ListStepsQuery,
     ) -> BoxFuture<'a, Result<ListPage<StepSummary>, ClientError>> {
         Box::pin(async move {
             self.core
-                .list_steps(session_id, run_id, query.cursor.as_deref(), query.limit)
+                .list_steps(
+                    session_id,
+                    StepQuery {
+                        run_id: query.run_id,
+                        order: query.order,
+                        cursor: query.cursor,
+                        limit: query.limit,
+                    },
+                )
                 .await
                 .map_err(map_server_error)
         })

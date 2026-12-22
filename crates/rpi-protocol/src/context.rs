@@ -55,6 +55,54 @@ impl ToolOrigin {
     }
 }
 
+/// Provenance of the static environment (`system` + `tools`) used to compile a [`SessionContextView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum EnvironmentSource {
+    /// Compiled from the live in-memory session owner.
+    Live,
+    /// Compiled lock-free offline from the latest persisted `FrozenEnvironment` artifact.
+    FrozenSnapshot,
+    /// Session is unloaded and has no persisted `FrozenEnvironment` snapshot; static prefix is unavailable.
+    Unavailable,
+}
+
+/// Kind of dynamic Block 3 runtime context segment inside [`SessionContextView::runtime`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeBlockKind {
+    /// Frozen window-start `<environment_context>` baseline block.
+    EnvironmentBaseline,
+    /// Incremental `<environment_delta>` injected on a later user turn when runtime state changed.
+    EnvironmentDelta,
+    /// Subdirectory `<nested_instructions>` (`AGENTS.md`) discovered dynamically during tool execution.
+    NestedInstructions,
+}
+
+/// Observability descriptor for one dynamic Block 3 runtime context segment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeBlockView {
+    /// Runtime segment classification.
+    pub kind: RuntimeBlockKind,
+    /// Associated tree node identity (`itm_*`), when injected on a specific user or tool node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<ItemId>,
+    /// Source file path when [`Self::kind`] is [`RuntimeBlockKind::NestedInstructions`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Estimated token count of this segment.
+    pub tokens: u64,
+    /// UTF-8 byte length of this segment.
+    pub bytes: usize,
+    /// Rendered XML/text content sent to the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
 /// Authoritative context observability view returned by `GET /v1/sessions/{sessionId}/context`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -64,6 +112,8 @@ pub struct SessionContextView {
     pub session_id: SessionId,
     /// Whether the session is currently loaded in a live in-memory owner.
     pub loaded: bool,
+    /// Provenance of the static `system` and `tools` blocks (`live`, `frozen_snapshot`, or `unavailable`).
+    pub environment_source: EnvironmentSource,
     /// Bound model profile identifier.
     pub model_id: String,
     /// Active branch head item (`itm_*`), or `None` for an empty conversation tree.
@@ -77,11 +127,14 @@ pub struct SessionContextView {
     pub budget: ContextBudgetView,
     /// Twelve-way input token breakdown across system, tools, and conversation history.
     pub breakdown: ContextBreakdownView,
-    /// Ordered static system prompt segments.
+    /// Ordered static system prompt segments (Block 1).
     pub system: Vec<SystemBlockView>,
-    /// Deterministically grouped tool declarations and token totals.
+    /// Deterministically grouped tool declarations and token totals (Block 2).
     pub tools: ContextToolsView,
-    /// Chronological active-branch conversation tree nodes and their context disposition.
+    /// Ordered dynamic runtime environment and nested instruction segments (Block 3).
+    #[serde(default)]
+    pub runtime: Vec<RuntimeBlockView>,
+    /// Chronological active-branch conversation tree nodes and their context disposition (Block 4).
     pub nodes: Vec<ContextNodeView>,
 }
 
