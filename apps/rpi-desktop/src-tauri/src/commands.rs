@@ -17,20 +17,21 @@ use crate::{
 };
 use futures_util::StreamExt;
 use rpi_client::{
-    CloseMode, ListApprovalsQuery, ListItemsQuery, ListRunsQuery, ListSessionsQuery, PageQuery,
-    TreeItems,
+    ArtifactLinesQuery, CloseMode, ListApprovalsQuery, ListItemsQuery, ListRunsQuery,
+    ListSessionsQuery, ListStepsQuery, PageQuery,
     daemon::{DaemonStatus, StopDaemonOutcome},
 };
 use rpi_protocol::{
-    ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ArchivedFilter,
-    CheckoutRequest, CheckoutResponse, ClearInputsResponse, CloseSessionResponse,
-    CompactSessionRequest, CompactSessionResponse, CreateSessionRequest, DeleteSessionResponse,
-    EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest, ExpandSkillResponse,
-    ForkSessionRequest, Item, ListPage, ModelInfo, OpenSessionRequest, OpenSessionResponse,
-    PruneSessionRequest, PruneSessionResponse, PublicConfig, RevokeGrantResponse, Run, RunId,
-    ServerEvent, ServerInfo, Session, SessionContextView, SessionId, SessionPermissionsView,
-    SessionResources, SessionScopeFilter, SessionTreeView, SortOrder, StartRunRequest, StepSummary,
-    UpdateSessionPermissionsRequest, UpdateSessionRequest,
+    ApprovalId, ApprovalReply, ApprovalRequest, ApprovalStatusFilter, ArchivedFilter, ArtifactId,
+    ArtifactLinesPage, CheckoutRequest, CheckoutResponse, ClearInputsResponse,
+    CloseSessionResponse, CompactSessionRequest, CompactSessionResponse, CreateSessionRequest,
+    DeleteSessionResponse, EnqueueInputRequest, EnqueueInputResponse, ExpandSkillRequest,
+    ExpandSkillResponse, ForkSessionRequest, HistoryNode, Item, ItemId, ListPage, ModelInfo,
+    OpenSessionRequest, OpenSessionResponse, PruneSessionRequest, PruneSessionResponse,
+    PublicConfig, RevokeGrantResponse, Run, RunId, ServerEvent, ServerInfo, Session,
+    SessionContextView, SessionId, SessionPermissionsView, SessionResources, SessionScopeFilter,
+    SessionTreeView, SortOrder, StartRunRequest, StepSummary, UpdateSessionPermissionsRequest,
+    UpdateSessionRequest,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State, ipc::Channel};
@@ -60,6 +61,16 @@ fn parse_run_id(raw: &str) -> Result<RunId, DesktopError> {
 fn parse_approval_id(raw: &str) -> Result<ApprovalId, DesktopError> {
     raw.parse()
         .map_err(|err| DesktopError::InvalidInput(format!("invalid approval id `{raw}`: {err}")))
+}
+
+fn parse_artifact_id(raw: &str) -> Result<ArtifactId, DesktopError> {
+    raw.parse()
+        .map_err(|err| DesktopError::InvalidInput(format!("invalid artifact id `{raw}`: {err}")))
+}
+
+fn parse_item_id(raw: &str) -> Result<ItemId, DesktopError> {
+    raw.parse()
+        .map_err(|err| DesktopError::InvalidInput(format!("invalid node id `{raw}`: {err}")))
 }
 
 // =============================================================================
@@ -711,6 +722,27 @@ pub async fn get_session_context(
 }
 
 #[tauri::command]
+pub async fn read_artifact_lines(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    artifact_id: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<ArtifactLinesPage, DesktopError> {
+    let client = state.client().await?;
+    let sid = parse_session_id(&session_id)?;
+    let aid = parse_artifact_id(&artifact_id)?;
+    let mut query = ArtifactLinesQuery::new();
+    if let Some(offset) = offset {
+        query = query.with_offset(offset);
+    }
+    if let Some(limit) = limit {
+        query = query.with_limit(limit);
+    }
+    Ok(client.read_artifact_lines(&sid, &aid, query).await?)
+}
+
+#[tauri::command]
 pub async fn prune_session(
     state: State<'_, DesktopState>,
     session_id: String,
@@ -736,16 +768,22 @@ pub async fn compact_session(
 pub async fn session_tree(
     state: State<'_, DesktopState>,
     session_id: String,
-    include_items: Option<bool>,
 ) -> Result<SessionTreeView, DesktopError> {
     let client = state.client().await?;
     let id = parse_session_id(&session_id)?;
-    let mode = if include_items.unwrap_or(false) {
-        TreeItems::Include
-    } else {
-        TreeItems::Omit
-    };
-    Ok(client.session_tree(&id, mode).await?)
+    Ok(client.session_tree(&id).await?)
+}
+
+#[tauri::command]
+pub async fn session_node(
+    state: State<'_, DesktopState>,
+    session_id: String,
+    node_id: String,
+) -> Result<HistoryNode, DesktopError> {
+    let client = state.client().await?;
+    let sid = parse_session_id(&session_id)?;
+    let nid = parse_item_id(&node_id)?;
+    Ok(client.session_node(&sid, &nid).await?)
 }
 
 #[tauri::command]
@@ -796,21 +834,27 @@ pub async fn start_run(
 pub async fn list_steps(
     state: State<'_, DesktopState>,
     session_id: String,
-    run_id: String,
+    run_id: Option<String>,
+    order: Option<SortOrder>,
     cursor: Option<String>,
     limit: Option<usize>,
 ) -> Result<ListPage<StepSummary>, DesktopError> {
     let client = state.client().await?;
     let sid = parse_session_id(&session_id)?;
-    let rid = parse_run_id(&run_id)?;
-    let mut query = PageQuery::new();
+    let mut query = ListStepsQuery::new();
+    if let Some(raw_run) = run_id {
+        query = query.with_run_id(parse_run_id(&raw_run)?);
+    }
+    if let Some(ord) = order {
+        query = query.with_order(ord);
+    }
     if let Some(c) = cursor {
         query = query.with_cursor(c);
     }
     if let Some(l) = limit {
         query = query.with_limit(l);
     }
-    Ok(client.list_steps(&sid, &rid, query).await?)
+    Ok(client.list_steps(&sid, query).await?)
 }
 
 #[tauri::command]

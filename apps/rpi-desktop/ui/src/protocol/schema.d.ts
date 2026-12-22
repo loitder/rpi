@@ -441,6 +441,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sessions/{sessionId}/nodes/{nodeId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Reads one immutable `HistoryNode` by node ID (`GET /v1/sessions/{sessionId}/nodes/{nodeId}`). */
+        get: operations["session_node"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sessions/{sessionId}/open": {
         parameters: {
             query?: never;
@@ -623,23 +640,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/sessions/{sessionId}/runs/{runId}/steps": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Lists paginated per-step summaries and token usage for a run (`GET /runs/{runId}/steps`). */
-        get: operations["list_steps"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/v1/sessions/{sessionId}/runs/{runId}/wait": {
         parameters: {
             query?: never;
@@ -674,6 +674,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sessions/{sessionId}/steps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Lists paginated per-step summaries, timing, and context telemetry across a session or
+         *     filtered to a single run (`GET /v1/sessions/{sessionId}/steps`).
+         */
+        get: operations["list_steps"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sessions/{sessionId}/tree": {
         parameters: {
             query?: never;
@@ -681,7 +701,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Reads the immutable conversation tree and active branch head (`GET /v1/sessions/{sessionId}/tree`). */
+        /**
+         * Reads the lightweight immutable conversation tree skeleton and active branch head
+         *     (`GET /v1/sessions/{sessionId}/tree`).
+         */
         get: operations["session_tree"];
         put?: never;
         post?: never;
@@ -868,6 +891,47 @@ export interface components {
             /** @description Total number of lines in the full artifact. */
             totalLines: number;
         };
+        /** @description Individual content block inside an [`AssistantNode`]. */
+        AssistantBlock: {
+            /** @description Text content. */
+            text: string;
+            /** @enum {string} */
+            type: "text";
+        } | {
+            /** @description Optional opaque signature required by providers (such as Anthropic) for round-trips. */
+            signature?: string | null;
+            /** @description Plain reasoning text. */
+            thinking: string;
+            /** @enum {string} */
+            type: "thinking";
+        } | {
+            /** @description Opaque encrypted reasoning payload. */
+            data: string;
+            /** @enum {string} */
+            type: "redacted_thinking";
+        } | {
+            /** @description Structured JSON tool arguments. */
+            arguments: unknown;
+            /** @description Model-assigned correlation identifier. */
+            id: string;
+            /** @description Model-facing tool name. */
+            name: string;
+            /** @enum {string} */
+            type: "tool_call";
+        };
+        /** @description Persisted assistant inference node payload. */
+        AssistantNode: {
+            /** @description Ordered content blocks produced by the model step. */
+            content: components["schemas"]["AssistantBlock"][];
+            /** @description Ordered projected UI [`ItemId`]s corresponding 1:1 to [`Self::content`] blocks. */
+            itemIds?: components["schemas"]["ItemId"][];
+            /** @description Originating provider, API dialect, and model identifier for cross-model handoff. */
+            origin: components["schemas"]["ModelOrigin"];
+            /** @description Trusted tool registration provenance per `call_id`, kept separate from model output. */
+            toolOrigins?: {
+                [key: string]: components["schemas"]["ToolOrigin"];
+            };
+        };
         /**
          * @description Source of pre-step input token accounting shared across storage records and control-plane views.
          * @enum {string}
@@ -914,6 +978,33 @@ export interface components {
             compactionItem: components["schemas"]["Item"];
             /** @description Durable commit sequence after appending the compaction record. */
             recordSeq: components["schemas"]["Sequence"];
+        };
+        /** @description First-class compaction checkpoint node (never deletes original history nodes). */
+        CompactionNode: {
+            /** @description Optional user-supplied focus instructions used to produce the summary. */
+            focusInstructions?: string | null;
+            /** @description Whether compaction occurred mid-run (split-run compaction). */
+            isSplitRun?: boolean;
+            /** @description First node retained verbatim after this compaction boundary. */
+            retainedFrom: components["schemas"]["ItemId"];
+            /** @description Last node covered by [`Self::summary`]. */
+            summarizedThrough: components["schemas"]["ItemId"];
+            /** @description Factual continuation summary replacing earlier history in compiled prompts. */
+            summary: string;
+            /**
+             * Format: int64
+             * @description Optional estimated token count after compaction.
+             */
+            tokensAfter?: number | null;
+            /**
+             * Format: int64
+             * @description Optional estimated token count before compaction.
+             */
+            tokensBefore?: number | null;
+            /** @description What triggered this compaction (`auto`, `manual`, or `overflow_recovery`). */
+            trigger: components["schemas"]["ContextTrigger"];
+            /** @description Structured working set extracted from compacted history. */
+            workingSet?: components["schemas"]["WorkingSet"];
         };
         /** @description One multimodal content fragment inside a message, user input, or tool output. */
         ContentPart: {
@@ -1106,6 +1197,24 @@ export interface components {
             /** @description Executed tool name when [`Self::node_kind`] is [`TreeNodeKind::ToolResult`]. */
             toolName?: string | null;
         };
+        /** @description Three-way token distribution across prompt components recorded per step. */
+        ContextTokenBreakdown: {
+            /**
+             * Format: int64
+             * @description Tokens consumed by active conversation history and runtime context.
+             */
+            history: number;
+            /**
+             * Format: int64
+             * @description Tokens consumed by system prompt and instructions.
+             */
+            system: number;
+            /**
+             * Format: int64
+             * @description Tokens consumed by tool declarations and schemas.
+             */
+            tools: number;
+        };
         /** @description One provenance group inside [`ContextToolsView::groups`]. */
         ContextToolGroupView: {
             /** @description Number of tools in this group. */
@@ -1176,6 +1285,15 @@ export interface components {
             /** @description Permanently deleted session identity (`ses_*`). */
             id: components["schemas"]["SessionId"];
         };
+        /** @description Nested instruction file discovered during tool execution and frozen in `artifacts/`. */
+        DiscoveredInstruction: {
+            /** @description Frozen instruction content artifact stored in the session's `artifacts/` directory. */
+            artifactId: components["schemas"]["ArtifactId"];
+            /** @description Canonical path to the discovered instruction file. */
+            path: string;
+            /** @description SHA-256 content hash for change detection. */
+            sha256: string;
+        };
         /** @description Summary of one merged effective permission rule in exact evaluation precedence order. */
         EffectiveRuleDto: {
             /** @description Verdict effect (`allow`, `ask`, or `deny`). */
@@ -1208,6 +1326,20 @@ export interface components {
             /** @description Durable commit sequence after recording the queued input. */
             recordSeq: components["schemas"]["Sequence"];
         };
+        /** @description Dynamic runtime environment fields that changed since the previous turn or snapshot. */
+        EnvDelta: {
+            /** @description Updated Git branch name, if changed. */
+            gitBranch?: string | null;
+            /** @description Updated permission mode, if changed. */
+            permissionMode?: string | null;
+            /** @description Updated OS sandbox status, if changed. */
+            sandbox?: string | null;
+        };
+        /**
+         * @description Provenance of the static environment (`system` + `tools`) used to compile a [`SessionContextView`].
+         * @enum {string}
+         */
+        EnvironmentSource: "live" | "frozen_snapshot" | "unavailable";
         /**
          * @description Canonical machine-readable error codes defined by the `rpi-server` contract.
          * @enum {string}
@@ -1296,6 +1428,22 @@ export interface components {
         HealthResponse: {
             /** @description Process health status (for example `"ok"`). */
             status: string;
+        };
+        /**
+         * @description One immutable node in a session's conversation tree.
+         *
+         *     Reuses `ItemId` (`itm_*`) as the node identifier; `SessionTree` maintains a reverse index from
+         *     every projected UI child `ItemId` (for multi-block `Assistant` nodes) back to its owning node.
+         */
+        HistoryNode: components["schemas"]["NodeKind"] & {
+            /** @description UTC timestamp when this node was created. */
+            createdAt: components["schemas"]["Timestamp"];
+            /** @description Unique tree node identity (`itm_*`). */
+            id: components["schemas"]["ItemId"];
+            parentId?: null | components["schemas"]["ItemId"];
+            runId?: null | components["schemas"]["RunId"];
+            /** @description One-based step index within [`Self::run_id`], if applicable. */
+            stepIndex?: number | null;
         };
         /** @description Structured explanation attached when [`Run::status`] is [`RunStatus::Incomplete`]. */
         IncompleteDetails: {
@@ -1745,7 +1893,7 @@ export interface components {
                 id: components["schemas"]["SessionId"];
                 /**
                  * Format: int64
-                 * @description Number of projected UI [`Item`]s on the currently active branch.
+                 * @description Number of projected UI [`crate::Item`]s on the currently active branch.
                  */
                 itemCount?: number;
                 lastError?: null | components["schemas"]["ApiErrorBody"];
@@ -1793,9 +1941,15 @@ export interface components {
             /** @description Page items in the requested sort order. */
             data: {
                 completedAt?: null | components["schemas"]["Timestamp"];
+                context?: null | components["schemas"]["StepContextSummary"];
                 finishReason?: null | components["schemas"]["StepFinishReason"];
                 /** @description Ordered identifiers of items produced during this step. */
                 itemIds?: components["schemas"]["ItemId"][];
+                /**
+                 * Format: int64
+                 * @description Elapsed wall-clock milliseconds spent waiting on model inference during this step.
+                 */
+                modelDurationMs?: number | null;
                 /** @description Model identifier used for this step's inference request. */
                 modelId: string;
                 /** @description Number of transient model retries performed during this step. */
@@ -1810,6 +1964,11 @@ export interface components {
                 status: components["schemas"]["StepStatus"];
                 /** @description One-based step index within the owning run. */
                 stepIndex: number;
+                /**
+                 * Format: int64
+                 * @description Elapsed wall-clock milliseconds spent executing the tool batch during this step.
+                 */
+                toolDurationMs?: number | null;
                 /** @description Token usage accounted to this step. */
                 usage: components["schemas"]["Usage"];
             }[];
@@ -1870,6 +2029,31 @@ export interface components {
              */
             temperature?: number | null;
         };
+        /** @description Originating model identity recorded on each [`AssistantNode`]. */
+        ModelOrigin: {
+            /** @description Wire API dialect (for example `"anthropic-messages"` or `"openai-chat"`). */
+            api: string;
+            /** @description Optional provider base URL or endpoint identifier. */
+            endpoint?: string | null;
+            /** @description Upstream model identifier. */
+            model: string;
+            /** @description Provider name (for example `"anthropic"` or `"openai"`). */
+            provider: string;
+        };
+        /** @description Four mutually exclusive conversation tree node variants (zero `rpi-ai`/`rpi-agent` dependency). */
+        NodeKind: (components["schemas"]["UserNode"] & {
+            /** @enum {string} */
+            kind: "user";
+        }) | (components["schemas"]["AssistantNode"] & {
+            /** @enum {string} */
+            kind: "assistant";
+        }) | (components["schemas"]["ToolResultNode"] & {
+            /** @enum {string} */
+            kind: "tool_result";
+        }) | (components["schemas"]["CompactionNode"] & {
+            /** @enum {string} */
+            kind: "compaction";
+        });
         /** @description Request body for `POST /v1/sessions/{sessionId}/open`. */
         OpenSessionRequest: {
             /**
@@ -2128,6 +2312,28 @@ export interface components {
          */
         RunStatus: "queued" | "in_progress" | "requires_action" | "cancelling" | "completed" | "cancelled" | "failed" | "incomplete";
         /**
+         * @description Kind of dynamic Block 3 runtime context segment inside [`SessionContextView::runtime`].
+         * @enum {string}
+         */
+        RuntimeBlockKind: "environment_baseline" | "environment_delta" | "nested_instructions";
+        /** @description Observability descriptor for one dynamic Block 3 runtime context segment. */
+        RuntimeBlockView: {
+            /** @description UTF-8 byte length of this segment. */
+            bytes: number;
+            itemId?: null | components["schemas"]["ItemId"];
+            /** @description Runtime segment classification. */
+            kind: components["schemas"]["RuntimeBlockKind"];
+            /** @description Source file path when [`Self::kind`] is [`RuntimeBlockKind::NestedInstructions`]. */
+            path?: string | null;
+            /** @description Rendered XML/text content sent to the model. */
+            text?: string | null;
+            /**
+             * Format: int64
+             * @description Estimated token count of this segment.
+             */
+            tokens: number;
+        };
+        /**
          * @description Monotonic 64-bit sequence cursor (`recordSeq` or `eventSeq`), serialized strictly as a base-10 string.
          * @example 42
          */
@@ -2304,7 +2510,7 @@ export interface components {
             id: components["schemas"]["SessionId"];
             /**
              * Format: int64
-             * @description Number of projected UI [`Item`]s on the currently active branch.
+             * @description Number of projected UI [`crate::Item`]s on the currently active branch.
              */
             itemCount?: number;
             lastError?: null | components["schemas"]["ApiErrorBody"];
@@ -2352,22 +2558,26 @@ export interface components {
             breakdown: components["schemas"]["ContextBreakdownView"];
             /** @description Window capacity, threshold watermarks, and previous-step prompt cache hit metrics. */
             budget: components["schemas"]["ContextBudgetView"];
+            /** @description Provenance of the static `system` and `tools` blocks (`live`, `frozen_snapshot`, or `unavailable`). */
+            environmentSource: components["schemas"]["EnvironmentSource"];
             headItemId?: null | components["schemas"]["ItemId"];
             /** @description Whether the session is currently loaded in a live in-memory owner. */
             loaded: boolean;
             /** @description Bound model profile identifier. */
             modelId: string;
-            /** @description Chronological active-branch conversation tree nodes and their context disposition. */
+            /** @description Chronological active-branch conversation tree nodes and their context disposition (Block 4). */
             nodes: components["schemas"]["ContextNodeView"][];
             /** @description Deterministic hash (`sha256:...`) of the static `system + tools` cache prefix. */
             prefixHash: string;
             /** @description Durable commit sequence at which this context view was built. */
             recordSeq: components["schemas"]["Sequence"];
+            /** @description Ordered dynamic runtime environment and nested instruction segments (Block 3). */
+            runtime?: components["schemas"]["RuntimeBlockView"][];
             /** @description Owning session identity (`ses_*`). */
             sessionId: components["schemas"]["SessionId"];
-            /** @description Ordered static system prompt segments. */
+            /** @description Ordered static system prompt segments (Block 1). */
             system: components["schemas"]["SystemBlockView"][];
-            /** @description Deterministically grouped tool declarations and token totals. */
+            /** @description Deterministically grouped tool declarations and token totals (Block 2). */
             tools: components["schemas"]["ContextToolsView"];
         };
         /** @description Summary of a single live session-scoped approval grant returned by `/permissions` introspection. */
@@ -2427,6 +2637,8 @@ export interface components {
             effectiveRules?: components["schemas"]["EffectiveRuleDto"][];
             /** @description Number of repository-shared rules or relaxations currently ignored because the workspace is untrusted. */
             ignoredUntrustedCount?: number;
+            /** @description Whether this view reflects a live in-memory session (`true`) or a lock-free offline resolution (`false`). */
+            live?: boolean;
             /** @description Active effective permission mode (`read_only`, `auto`, or `full_access`). */
             mode: components["schemas"]["PermissionModeDto"];
             repoPolicySummary?: null | components["schemas"]["RepoPolicySummaryDto"];
@@ -2477,34 +2689,47 @@ export interface components {
          * @enum {string}
          */
         SessionStorage: "memory" | "draft" | "persisted";
-        /** @description Single node in a session's immutable conversation tree. */
+        /**
+         * @description Single lightweight node in a session's immutable conversation tree skeleton.
+         *
+         *     Field names (`id`, `parentId`, `kind`) match [`crate::HistoryNode`] verbatim so list and
+         *     detail responses stay 100% consistent. Fetch full node contents on demand via
+         *     `GET /v1/sessions/{sessionId}/nodes/{nodeId}`.
+         */
         SessionTreeNode: {
+            /** @description Whether this node forms a complete tool boundary eligible for `POST /checkout` and `POST /fork`. */
+            checkoutable: boolean;
             /** @description UTC timestamp when this node was created. */
             createdAt: components["schemas"]["Timestamp"];
-            /** @description Tree node identity (`itm_*`). */
-            itemId: components["schemas"]["ItemId"];
-            /** @description Full projected UI items for this node, populated when `includeItems=true`. */
-            items?: components["schemas"]["Item"][];
+            /** @description Tree node identity (`itm_*`), matching [`crate::HistoryNode::id`]. */
+            id: components["schemas"]["ItemId"];
             /** @description Strongly typed conversation tree node kind (`user`, `assistant`, `tool_result`, `compaction`). */
-            nodeKind: components["schemas"]["TreeNodeKind"];
+            kind: components["schemas"]["TreeNodeKind"];
             /** @description Whether this node lies on the currently checked-out active branch. */
             onActivePath: boolean;
-            parentItemId?: null | components["schemas"]["ItemId"];
-            /** @description Concise single-line preview (up to 120 chars) for tree UIs without expanding full items. */
+            parentId?: null | components["schemas"]["ItemId"];
+            /** @description Concise single-line preview (up to 120 chars) for tree UIs without fetching full node payloads. */
             preview?: string | null;
             runId?: null | components["schemas"]["RunId"];
             /** @description Associated one-based step index, if any. */
             stepIndex?: number | null;
         };
-        /** @description Immutable conversation tree and active branch head pointer for a session. */
+        /** @description Immutable conversation tree skeleton and active branch head pointer for a session. */
         SessionTreeView: {
-            headItemId?: null | components["schemas"]["ItemId"];
+            headId?: null | components["schemas"]["ItemId"];
             /** @description All immutable nodes in topological/creation order. */
             nodes: components["schemas"]["SessionTreeNode"][];
             /** @description Durable commit sequence at which this tree snapshot was read. */
             recordSeq: components["schemas"]["Sequence"];
             /** @description Owning session identity (`ses_*`). */
             sessionId: components["schemas"]["SessionId"];
+        };
+        /** @description Reference to a skill expanded for a user turn. */
+        SkillRef: {
+            /** @description Skill name. */
+            name: string;
+            /** @description Path to the skill definition file. */
+            path: string;
         };
         /**
          * @description Ordering direction for paginated list queries.
@@ -2537,6 +2762,24 @@ export interface components {
              */
             hitRate: number;
         };
+        /** @description Compiled context summary recorded on each step for cache and budget trend observability. */
+        StepContextSummary: {
+            /** @description Three-way token breakdown across system prompt, tool schemas, and history. */
+            breakdown: components["schemas"]["ContextTokenBreakdown"];
+            /** @description How token usage was calculated for this step. */
+            budgetSource: components["schemas"]["BudgetSource"];
+            /**
+             * Format: int64
+             * @description Total estimated or anchored input tokens for this step.
+             */
+            inputTokens: number;
+            /** @description Hash of the cacheable prompt prefix (`system + tools`) sent to the model. */
+            prefixHash: string;
+            /** @description Number of pruned tool outputs in this step's compiled context. */
+            prunedCount: number;
+            /** @description Number of prior thinking blocks stripped for cross-model or budget reasons. */
+            thinkingStrippedCount: number;
+        };
         /**
          * @description Reason a step concluded its model inference + tool phase.
          * @enum {string}
@@ -2550,9 +2793,15 @@ export interface components {
         /** @description Durable summary for one 1-based step inside a [`Run`](crate::Run). */
         StepSummary: {
             completedAt?: null | components["schemas"]["Timestamp"];
+            context?: null | components["schemas"]["StepContextSummary"];
             finishReason?: null | components["schemas"]["StepFinishReason"];
             /** @description Ordered identifiers of items produced during this step. */
             itemIds?: components["schemas"]["ItemId"][];
+            /**
+             * Format: int64
+             * @description Elapsed wall-clock milliseconds spent waiting on model inference during this step.
+             */
+            modelDurationMs?: number | null;
             /** @description Model identifier used for this step's inference request. */
             modelId: string;
             /** @description Number of transient model retries performed during this step. */
@@ -2567,8 +2816,43 @@ export interface components {
             status: components["schemas"]["StepStatus"];
             /** @description One-based step index within the owning run. */
             stepIndex: number;
+            /**
+             * Format: int64
+             * @description Elapsed wall-clock milliseconds spent executing the tool batch during this step.
+             */
+            toolDurationMs?: number | null;
             /** @description Token usage accounted to this step. */
             usage: components["schemas"]["Usage"];
+        };
+        /**
+         * @description Persisted content fragment inside [`UserNode`], `RunAccepted`, and `InputQueued`.
+         *
+         *     Images are atomically written into `artifacts/` first and referenced only by [`ArtifactId`].
+         */
+        StoredPart: {
+            /** @description Text content. */
+            text: string;
+            /** @enum {string} */
+            type: "text";
+        } | {
+            /** @description Artifact identifier (`art_*`). */
+            artifactId: components["schemas"]["ArtifactId"];
+            /**
+             * Format: int64
+             * @description Exact byte size of the stored image binary.
+             */
+            bytes: number;
+            /** @description Validated image IANA media type (for example `"image/png"`). */
+            mediaType: string;
+            /** @enum {string} */
+            type: "image";
+        } | {
+            /** @description Optional IANA media type. */
+            mediaType?: string | null;
+            /** @description Path to the referenced file. */
+            path: string;
+            /** @enum {string} */
+            type: "file";
         };
         /**
          * @description Kind of static system prompt segment inside [`SessionContextView::system`].
@@ -2649,6 +2933,39 @@ export interface components {
          * @enum {string}
          */
         ToolOriginKind: "builtin" | "extension" | "mcp" | "dynamic";
+        /** @description Persisted tool execution result node payload. */
+        ToolResultNode: {
+            approvalId?: null | components["schemas"]["ApprovalId"];
+            approvalOutcome?: null | components["schemas"]["ApprovalOutcome"];
+            artifactId?: null | components["schemas"]["ArtifactId"];
+            /** @description Tool call correlation identifier matching the preceding [`AssistantBlock::ToolCall`]. */
+            callId: string;
+            /** @description Bounded model-visible tool output (truncated at the unified output boundary if oversized). */
+            content: string;
+            /** @description Application-only structured diagnostic metadata (aligned with `Item::ToolCall.metadata`). */
+            details?: {
+                [key: string]: unknown;
+            } | null;
+            /** @description Nested `AGENTS.md` instruction files discovered when accessing subdirectories. */
+            discoveredInstructions?: components["schemas"]["DiscoveredInstruction"][];
+            /** @description Whether the tool returned an error outcome. */
+            isError: boolean;
+            /** @description Trusted registration provenance of the tool. */
+            origin: components["schemas"]["ToolOrigin"];
+            /**
+             * Format: int64
+             * @description Original byte length of the full output before truncation.
+             */
+            originalBytes?: number | null;
+            /** @description Original line count of the full output before truncation. */
+            originalLines?: number | null;
+            /** @description Target file path touched by the tool (enables superseded-read pruning). */
+            targetPath?: string | null;
+            /** @description Tool name that executed. */
+            toolName: string;
+            /** @description Whether [`Self::content`] was truncated relative to the raw tool output. */
+            truncated?: boolean;
+        };
         /**
          * @description Kind of immutable node stored in a session's conversation tree.
          * @enum {string}
@@ -2710,6 +3027,28 @@ export interface components {
              * @description Total token count (`input_tokens + output_tokens`), when known.
              */
             totalTokens?: number | null;
+        };
+        /** @description Persisted user input node payload. */
+        UserNode: {
+            /** @description How this user message entered the run (`prompt`, `steer`, or `follow_up`). */
+            delivery: components["schemas"]["InputDelivery"];
+            envDelta?: null | components["schemas"]["EnvDelta"];
+            /** @description Optional queued-input correlation identifier for deduplicating accepted inputs. */
+            inputId?: string | null;
+            /** @description Stored content fragments (images reference `artifacts/` instead of inline base64). */
+            parts: components["schemas"]["StoredPart"][];
+            skill?: null | components["schemas"]["SkillRef"];
+        };
+        /** @description Structured working set carried across compaction checkpoints. */
+        WorkingSet: {
+            /** @description Active skills referenced prior to compaction. */
+            activeSkills?: string[];
+            /** @description Files modified prior to compaction. */
+            modifiedFiles?: string[];
+            /** @description Nested instruction files discovered prior to compaction. */
+            nestedInstructions?: string[];
+            /** @description Files read prior to compaction. */
+            readFiles?: string[];
         };
         /**
          * @description Project affiliation orthogonal to the session's top-level `cwd`.
@@ -4206,6 +4545,49 @@ export interface operations {
             };
         };
     };
+    session_node: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier (`ses_*`) */
+                sessionId: components["schemas"]["SessionId"];
+                /** @description Tree node identifier (`itm_*`) */
+                nodeId: components["schemas"]["ItemId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Immutable conversation tree node */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HistoryNode"];
+                };
+            };
+            /** @description Authentication failed */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Session or node not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
     open_session: {
         parameters: {
             query?: never;
@@ -4949,71 +5331,6 @@ export interface operations {
             };
         };
     };
-    list_steps: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Session identifier (`ses_*`) */
-                sessionId: components["schemas"]["SessionId"];
-                /** @description Run identifier (`run_*`) */
-                runId: components["schemas"]["RunId"];
-                /** @description Opaque pagination cursor (1-based step index string). */
-                cursor: string | null;
-                /** @description Page size limit (1..=200). */
-                limit: number | null;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Paginated step summaries */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ListPage_StepSummary"];
-                };
-            };
-            /** @description Invalid query parameter */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
-                };
-            };
-            /** @description Authentication failed */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
-                };
-            };
-            /** @description Session or run not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
-                };
-            };
-            /** @description Invalid pagination cursor */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorEnvelope"];
-                };
-            };
-        };
-    };
     wait_run: {
         parameters: {
             query?: never;
@@ -5133,6 +5450,73 @@ export interface operations {
             };
         };
     };
+    list_steps: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Session identifier (`ses_*`) */
+                sessionId: components["schemas"]["SessionId"];
+                /** @description Optional run filter (`run_*`). */
+                runId: null | components["schemas"]["RunId"];
+                /** @description Sort order (`asc` by default, oldest first). */
+                order: components["schemas"]["SortOrder"];
+                /** @description Opaque pagination cursor (`<runId>:<stepIndex>`). */
+                cursor: string | null;
+                /** @description Page size limit (1..=200). */
+                limit: number | null;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Paginated step summaries */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListPage_StepSummary"];
+                };
+            };
+            /** @description Invalid query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Authentication failed */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Session or filtered run not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+            /** @description Invalid pagination cursor */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorEnvelope"];
+                };
+            };
+        };
+    };
     session_tree: {
         parameters: {
             query?: never;
@@ -5140,14 +5524,12 @@ export interface operations {
             path: {
                 /** @description Session identifier (`ses_*`) */
                 sessionId: components["schemas"]["SessionId"];
-                /** @description Whether to include full `Item` payloads on each node (defaults to `false`). */
-                includeItems: boolean;
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description Immutable conversation tree view */
+            /** @description Lightweight immutable conversation tree skeleton */
             200: {
                 headers: {
                     [name: string]: unknown;

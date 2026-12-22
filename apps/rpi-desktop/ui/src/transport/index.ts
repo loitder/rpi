@@ -3,6 +3,7 @@ import type {
   ApprovalRequest,
   ApprovalStatusFilter,
   ArchivedFilter,
+  ArtifactLinesPage,
   CheckoutRequest,
   CheckoutResponse,
   ClearInputsResponse,
@@ -22,6 +23,7 @@ import type {
   ExpandSkillResponse,
   FetchProviderModelsInput,
   ForkSessionRequest,
+  HistoryNode,
   HostSettingsUpdate,
   HostSettingsView,
   Item,
@@ -144,12 +146,19 @@ export interface RpiTransport {
 
   listItems(sessionId: string, params?: ListItemsParams): Promise<ListPage<Item>>;
   getSessionContext(sessionId: string): Promise<SessionContextView>;
+  readArtifactLines(
+    sessionId: string,
+    artifactId: string,
+    offset?: number,
+    limit?: number
+  ): Promise<ArtifactLinesPage>;
   pruneSession(sessionId: string, req?: PruneSessionRequest): Promise<PruneSessionResponse>;
   compactSession(
     sessionId: string,
     req?: CompactSessionRequest
   ): Promise<CompactSessionResponse>;
-  sessionTree(sessionId: string, includeItems?: boolean): Promise<SessionTreeView>;
+  sessionTree(sessionId: string): Promise<SessionTreeView>;
+  sessionNode(sessionId: string, nodeId: string): Promise<HistoryNode>;
   checkoutSession(sessionId: string, req: CheckoutRequest): Promise<CheckoutResponse>;
 
   listRuns(sessionId: string, cursor?: string, limit?: number): Promise<ListPage<Run>>;
@@ -160,9 +169,7 @@ export interface RpiTransport {
   ): Promise<Run>;
   listSteps(
     sessionId: string,
-    runId: string,
-    cursor?: string,
-    limit?: number
+    params?: { runId?: string; order?: SortOrder; cursor?: string; limit?: number }
   ): Promise<ListPage<StepSummary>>;
   enqueueInput(
     sessionId: string,

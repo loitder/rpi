@@ -56,12 +56,24 @@ export function TopBar({ session, context, permissions, lockedReadOnly }: TopBar
       ));
 
   const sidebarCollapsed = prefs?.sidebarCollapsed ?? false;
+  const utilization = context?.budget.utilization ?? null;
   const contextBadge =
-    context?.budget.utilization !== null && context?.budget.utilization !== undefined
-      ? `${Math.min(100, Math.round(context.budget.utilization * 100))}%`
+    utilization !== null && utilization !== undefined
+      ? `${Math.min(100, Math.round(utilization * 100))}%`
       : context
       ? formatCompactTokens(context.budget.currentInputTokens)
       : null;
+  const contextTooltip = context
+    ? `Inspector (⌘2 / ⌘.) · ${formatCompactTokens(context.budget.currentInputTokens)}${
+        context.budget.usableInputTokens
+          ? ` / ${formatCompactTokens(context.budget.usableInputTokens)} usable`
+          : " tok"
+      }${
+        context.budget.lastStepCache
+          ? ` · cache ${Math.round(context.budget.lastStepCache.hitRate * 100)}%`
+          : ""
+      } · ${context.budget.source}`
+    : "Context anatomy, telemetry & policy (⌘2 / ⌘.)";
 
   const commitTitle = async () => {
     setEditingTitle(false);
@@ -162,8 +174,8 @@ export function TopBar({ session, context, permissions, lockedReadOnly }: TopBar
               {(
                 [
                   { id: "chat", label: "Chat", icon: MessageSquare, title: "Conversation timeline (⌘1)" },
-                  { id: "context", label: "Context", icon: Gauge, title: "Context observability & budget (⌘2 / ⌘.)" },
-                  { id: "tree", label: "Tree", icon: GitBranch, title: "Conversation DAG & branches (⌘3)" },
+                  { id: "context", label: "Inspector", icon: Gauge, title: contextTooltip },
+                  { id: "tree", label: "Tree", icon: GitBranch, title: "Context-aware conversation DAG (⌘3)" },
                 ] as Array<{ id: StageView; label: string; icon: typeof MessageSquare; title: string }>
               ).map((tab) => {
                 const Icon = tab.icon;

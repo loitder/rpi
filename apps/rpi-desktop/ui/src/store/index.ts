@@ -2,12 +2,14 @@ import { create } from "zustand";
 import type {
   ApprovalDecision,
   ApprovalRequest,
+  ArtifactLinesPage,
   ConnectionProfileView,
   ConnectionSnapshot,
   ContentPart,
   DaemonStatus,
   DesktopPreferences,
   DesktopPreferencesPatch,
+  HistoryNode,
   IpcErrorPayload,
   Item,
   ModelInfo,
@@ -37,7 +39,9 @@ export interface SessionViewState {
   streamingToolArgs: Record<string, string>;
   streamingToolOutput: Record<string, unknown[]>;
   context: SessionContextView | null;
+  contextError: string | null;
   tree: SessionTreeView | null;
+  nodeCache: Record<string, HistoryNode>;
   permissions: SessionPermissionsView | null;
   resources: SessionResources | null;
   runs: Run[];
@@ -54,7 +58,9 @@ function emptySessionView(): SessionViewState {
     streamingToolArgs: {},
     streamingToolOutput: {},
     context: null,
+    contextError: null,
     tree: null,
+    nodeCache: {},
     permissions: null,
     resources: null,
     runs: [],
@@ -110,6 +116,9 @@ export interface DesktopStore {
   // Stage View, Modals & Drawers
   activeStageView: StageView;
   highlightedItemId: string | null;
+  focusedTreeItemId: string | null;
+  focusedInspectorStep: number | null;
+  artifactViewer: { sessionId: string; artifactId: string; title?: string } | null;
   commandPaletteOpen: boolean;
   approvalDrawerOpen: boolean;
   settingsModalOpen: boolean;
@@ -161,6 +170,7 @@ export interface DesktopStore {
   revokeSessionGrant: (sessionId: string, grantId: string) => Promise<void>;
   clearSessionGrants: (sessionId: string) => Promise<void>;
   loadSessionTree: (sessionId: string) => Promise<void>;
+  fetchSessionNode: (sessionId: string, nodeId: string) => Promise<HistoryNode | null>;
   checkoutBranch: (sessionId: string, itemId: string | null) => Promise<void>;
   pruneSession: (sessionId: string, protectRecentTokens?: number) => Promise<void>;
   compactSession: (
@@ -182,6 +192,17 @@ export interface DesktopStore {
   // UI toggles
   setActiveStageView: (view: StageView) => void;
   jumpToChatItem: (itemId: string) => void;
+  jumpToTreeNode: (itemId: string) => void;
+  jumpToInspectorStep: (globalStepIndex: number) => void;
+  clearFocusedInspectorStep: () => void;
+  openArtifactViewer: (sessionId: string, artifactId: string, title?: string) => void;
+  closeArtifactViewer: () => void;
+  readArtifactLines: (
+    sessionId: string,
+    artifactId: string,
+    offset?: number,
+    limit?: number
+  ) => Promise<ArtifactLinesPage>;
   setCommandPaletteOpen: (open: boolean) => void;
   setApprovalDrawerOpen: (open: boolean) => void;
   openSettings: (tab?: SettingsTab) => void;
@@ -319,6 +340,9 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
 
     activeStageView: "chat",
     highlightedItemId: null,
+    focusedTreeItemId: null,
+    focusedInspectorStep: null,
+    artifactViewer: null,
     commandPaletteOpen: false,
     approvalDrawerOpen: false,
     settingsModalOpen: false,
@@ -529,13 +553,16 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
       }));
 
       try {
-        // Lock-free offline-capable endpoints: session, items, tree, context, runs, and pending approvals.
-        const [session, itemsPage, tree, context, runsPage, approvalsPage] = await Promise.all([
+        // Lock-free offline-capable endpoints: session, items, tree, context, runs, steps, permissions, resources, approvals.
+        const [session, itemsPage, tree, context, runsPage, stepsPage, permissions, resources, approvalsPage] = await Promise.all([
           transport.getSession(sessionId),
           transport.listItems(sessionId, { limit: 200, order: "asc" }),
-          transport.sessionTree(sessionId, false).catch(() => null),
+          transport.sessionTree(sessionId).catch(() => null),
           transport.getSessionContext(sessionId).catch(() => null),
-          transport.listRuns(sessionId, undefined, 50).catch(() => ({ data: [], hasMore: false })),
+          transport.listRuns(sessionId, undefined, 100).catch(() => ({ data: [], hasMore: false })),
+          transport.listSteps(sessionId, { order: "asc", limit: 200 }).catch(() => ({ data: [], hasMore: false, nextCursor: null })),
+          transport.getSessionPermissions(sessionId).catch(() => null),
+          transport.sessionResources(sessionId).catch(() => null),
           transport
             .listApprovals({ sessionId, status: "pending", limit: 100 })
             .catch(() => ({ data: [], hasMore: false })),
@@ -554,30 +581,23 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
           cursor = next.hasMore ? next.nextCursor ?? undefined : undefined;
         }
 
-        // Fetch steps for recent runs (up to 10) lock-free so ContextDashboard shows full history even unloaded.
-        const runs = runsPage.data;
-        const recentRuns = runs.slice(0, 10);
-        const stepResults = await Promise.all(
-          recentRuns.map((r) =>
-            transport
-              .listSteps(sessionId, r.id, undefined, 100)
-              .then((p) => [r.id, p.data] as const)
-              .catch(() => [r.id, [] as StepSummary[]] as const)
-          )
-        );
-        const stepsByRun = Object.fromEntries(stepResults);
-
-        // Only query live permissions/resources when session is already loaded in daemon memory.
-        let permissions: SessionPermissionsView | null = null;
-        let resources: SessionResources | null = null;
-        if (session.loaded) {
-          const [perm, res] = await Promise.all([
-            transport.getSessionPermissions(sessionId).catch(() => null),
-            transport.sessionResources(sessionId).catch(() => null),
-          ]);
-          permissions = perm;
-          resources = res;
+        // Load full pages if session exceeds 200 steps (single session-level endpoint, zero N+1).
+        const allSteps = [...stepsPage.data];
+        let stepCursor = stepsPage.hasMore ? stepsPage.nextCursor ?? undefined : undefined;
+        while (stepCursor) {
+          const next = await transport.listSteps(sessionId, {
+            order: "asc",
+            cursor: stepCursor,
+            limit: 200,
+          });
+          allSteps.push(...next.data);
+          stepCursor = next.hasMore ? next.nextCursor ?? undefined : undefined;
         }
+        const stepsByRun: Record<string, StepSummary[]> = {};
+        for (const step of allSteps) {
+          (stepsByRun[step.runId] ??= []).push(step);
+        }
+        const runs = runsPage.data;
 
         set((state) => {
           const nextSessions = { ...state.sessions, [session.id]: session };
@@ -935,7 +955,7 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
 
     loadSessionTree: async (sessionId) => {
       try {
-        const tree = await get().transport.sessionTree(sessionId, true);
+        const tree = await get().transport.sessionTree(sessionId);
         set((state) => ({
           sessionData: {
             ...state.sessionData,
@@ -947,6 +967,30 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
         }));
       } catch (err) {
         get().showToast("error", parseIpcError(err).message);
+      }
+    },
+
+    fetchSessionNode: async (sessionId, nodeId) => {
+      const cached = get().sessionData[sessionId]?.nodeCache[nodeId];
+      if (cached) return cached;
+      try {
+        const node = await get().transport.sessionNode(sessionId, nodeId);
+        set((state) => {
+          const prev = state.sessionData[sessionId] ?? emptySessionView();
+          return {
+            sessionData: {
+              ...state.sessionData,
+              [sessionId]: {
+                ...prev,
+                nodeCache: { ...prev.nodeCache, [nodeId]: node },
+              },
+            },
+          };
+        });
+        return node;
+      } catch (err) {
+        get().showToast("error", parseIpcError(err).message);
+        return null;
       }
     },
 
@@ -1009,42 +1053,63 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
             [sessionId]: {
               ...(state.sessionData[sessionId] ?? emptySessionView()),
               context,
+              contextError: null,
             },
           },
         }));
-      } catch {
-        // Best-effort background context refresh.
+      } catch (err) {
+        const message = parseIpcError(err).message;
+        set((state) => ({
+          sessionData: {
+            ...state.sessionData,
+            [sessionId]: {
+              ...(state.sessionData[sessionId] ?? emptySessionView()),
+              contextError: message,
+            },
+          },
+        }));
       }
     },
 
     refreshInspectorData: async (sessionId) => {
       const { transport } = get();
-      const session = get().sessions[sessionId];
-      const [context, runsPage, permissions, resources] = await Promise.all([
-        transport.getSessionContext(sessionId).catch(() => null),
-        transport.listRuns(sessionId, undefined, 50).catch(() => ({ data: [], hasMore: false })),
-        session?.loaded ? transport.getSessionPermissions(sessionId).catch(() => null) : Promise.resolve(null),
-        session?.loaded ? transport.sessionResources(sessionId).catch(() => null) : Promise.resolve(null),
+      let contextError: string | null = null;
+      const [context, runsPage, stepsPage, permissions, resources] = await Promise.all([
+        transport.getSessionContext(sessionId).catch((err) => {
+          contextError = parseIpcError(err).message;
+          return null;
+        }),
+        transport.listRuns(sessionId, undefined, 100).catch(() => ({ data: [], hasMore: false })),
+        transport.listSteps(sessionId, { order: "asc", limit: 200 }).catch(() => ({ data: [], hasMore: false, nextCursor: null })),
+        transport.getSessionPermissions(sessionId).catch(() => null),
+        transport.sessionResources(sessionId).catch(() => null),
       ]);
-      const recentRuns = runsPage.data.slice(0, 10);
-      const stepResults = await Promise.all(
-        recentRuns.map((r) =>
-          transport
-            .listSteps(sessionId, r.id, undefined, 100)
-            .then((p) => [r.id, p.data] as const)
-            .catch(() => [r.id, [] as StepSummary[]] as const)
-        )
-      );
+      const allSteps = [...stepsPage.data];
+      let stepCursor = stepsPage.hasMore ? stepsPage.nextCursor ?? undefined : undefined;
+      while (stepCursor) {
+        const next = await transport.listSteps(sessionId, {
+          order: "asc",
+          cursor: stepCursor,
+          limit: 200,
+        });
+        allSteps.push(...next.data);
+        stepCursor = next.hasMore ? next.nextCursor ?? undefined : undefined;
+      }
+      const stepsByRun: Record<string, StepSummary[]> = {};
+      for (const step of allSteps) {
+        (stepsByRun[step.runId] ??= []).push(step);
+      }
       set((state) => ({
         sessionData: {
           ...state.sessionData,
           [sessionId]: {
             ...(state.sessionData[sessionId] ?? emptySessionView()),
             context: context ?? state.sessionData[sessionId]?.context ?? null,
+            contextError: context ? null : contextError,
             permissions: permissions ?? state.sessionData[sessionId]?.permissions ?? null,
             resources: resources ?? state.sessionData[sessionId]?.resources ?? null,
             runs: runsPage.data,
-            stepsByRun: Object.fromEntries(stepResults),
+            stepsByRun,
           },
         },
       }));
@@ -1090,6 +1155,33 @@ export const useDesktopStore = create<DesktopStore>((set, get) => {
         }
       }, 3000);
     },
+
+    jumpToTreeNode: (itemId) => {
+      set({ activeStageView: "tree", focusedTreeItemId: itemId });
+      const activeId = get().activeSessionId;
+      if (activeId) {
+        void get().loadSessionTree(activeId);
+        void get().refreshSessionContext(activeId);
+      }
+    },
+
+    jumpToInspectorStep: (globalStepIndex) => {
+      set({ activeStageView: "context", focusedInspectorStep: globalStepIndex });
+      const activeId = get().activeSessionId;
+      if (activeId) {
+        void get().refreshInspectorData(activeId);
+      }
+    },
+
+    clearFocusedInspectorStep: () => set({ focusedInspectorStep: null }),
+
+    openArtifactViewer: (sessionId, artifactId, title) =>
+      set({ artifactViewer: { sessionId, artifactId, title } }),
+
+    closeArtifactViewer: () => set({ artifactViewer: null }),
+
+    readArtifactLines: (sessionId, artifactId, offset, limit) =>
+      get().transport.readArtifactLines(sessionId, artifactId, offset, limit),
 
     setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
     setApprovalDrawerOpen: (open) => set({ approvalDrawerOpen: open }),

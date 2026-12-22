@@ -8,6 +8,7 @@ import {
 import type {
   ApprovalReply,
   ApprovalRequest,
+  ArtifactLinesPage,
   CheckoutRequest,
   CheckoutResponse,
   ClearInputsResponse,
@@ -27,6 +28,7 @@ import type {
   ExpandSkillResponse,
   FetchProviderModelsInput,
   ForkSessionRequest,
+  HistoryNode,
   HostSettingsUpdate,
   HostSettingsView,
   Item,
@@ -45,6 +47,7 @@ import type {
   SessionPermissionsView,
   SessionResources,
   SessionTreeView,
+  SortOrder,
   StartRunRequest,
   StepSummary,
   StopDaemonOutcome,
@@ -264,6 +267,15 @@ export class TauriIpcTransport implements RpiTransport {
     return invoke("get_session_context", { sessionId });
   }
 
+  readArtifactLines(
+    sessionId: string,
+    artifactId: string,
+    offset?: number,
+    limit?: number
+  ): Promise<ArtifactLinesPage> {
+    return invoke("read_artifact_lines", { sessionId, artifactId, offset, limit });
+  }
+
   pruneSession(sessionId: string, req?: PruneSessionRequest): Promise<PruneSessionResponse> {
     return invoke("prune_session", { sessionId, req: req ?? null });
   }
@@ -275,8 +287,12 @@ export class TauriIpcTransport implements RpiTransport {
     return invoke("compact_session", { sessionId, req: req ?? null });
   }
 
-  sessionTree(sessionId: string, includeItems?: boolean): Promise<SessionTreeView> {
-    return invoke("session_tree", { sessionId, includeItems });
+  sessionTree(sessionId: string): Promise<SessionTreeView> {
+    return invoke("session_tree", { sessionId });
+  }
+
+  sessionNode(sessionId: string, nodeId: string): Promise<HistoryNode> {
+    return invoke("session_node", { sessionId, nodeId });
   }
 
   checkoutSession(sessionId: string, req: CheckoutRequest): Promise<CheckoutResponse> {
@@ -297,11 +313,15 @@ export class TauriIpcTransport implements RpiTransport {
 
   listSteps(
     sessionId: string,
-    runId: string,
-    cursor?: string,
-    limit?: number
+    params?: { runId?: string; order?: SortOrder; cursor?: string; limit?: number }
   ): Promise<ListPage<StepSummary>> {
-    return invoke("list_steps", { sessionId, runId, cursor, limit });
+    return invoke("list_steps", {
+      sessionId,
+      runId: params?.runId,
+      order: params?.order,
+      cursor: params?.cursor,
+      limit: params?.limit,
+    });
   }
 
   enqueueInput(

@@ -2,9 +2,10 @@ import { AlertCircle, FolderPlus, Loader2, RefreshCw, Settings, Terminal, X } fr
 import { useEffect, useMemo } from "react";
 import { ApprovalCard } from "./components/ApprovalCard";
 import { ApprovalDrawer } from "./components/ApprovalDrawer";
+import { ArtifactViewerDrawer } from "./components/ArtifactViewerDrawer";
 import { CommandPalette } from "./components/CommandPalette";
 import { Composer } from "./components/Composer";
-import { ContextDashboard } from "./components/context/ContextDashboard";
+import { InspectorWorkbench } from "./components/context/InspectorWorkbench";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { Timeline } from "./components/Timeline";
@@ -207,7 +208,7 @@ export function App() {
             </div>
           </div>
         ) : activeStageView === "context" && activeView ? (
-          <ContextDashboard session={activeSession} view={activeView} />
+          <InspectorWorkbench session={activeSession} view={activeView} />
         ) : activeStageView === "tree" && activeView ? (
           <TreeWorkbench session={activeSession} view={activeView} />
         ) : (
@@ -259,6 +260,7 @@ export function App() {
 
       {/* Overlays & Modals */}
       <ApprovalDrawer />
+      <ArtifactViewerDrawer />
       <CommandPalette />
       <SettingsModal />
 
